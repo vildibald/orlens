@@ -1,0 +1,478 @@
+//! "Sidebar Sections" dialog: edit the `[[sections]]` of settings.toml
+//! (name, order and resource matchers of each section), with each matcher
+//! checked as it is typed and its matches in the current cluster shown.
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::dialog::{DialogAction, DialogClose, DialogFooter};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::{Disableable as _, Icon, WindowExt as _};
+#[allow(unused_imports)]
+use gpui_kit::component::{Sizable as _, StyledExt as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use super::theme::tokens;
+use crate::app::{ApiResources, AppShell};
+use crate::backend::discovery::group_label;
+use crate::backend::sections::{self, CompiledMatcher};
+use crate::settings::{AppSettings, ResourceMatcher, SidebarSection};
+
+/// At most this many matched kinds are named under a matcher.
+const SHOWN_MATCHES: usize = 6;
+
+/// What the editor opens on.
+#[derive(Clone, Debug)]
+pub enum Start {
+    All,
+    /// Focus the name of the first section with this name.
+    Section(String),
+    /// Add a new section holding this matcher and focus its name.
+    New(ResourceMatcher),
+}
+
+struct MatcherRow {
+    group: Entity<InputState>,
+    version: Entity<InputState>,
+    kind: Entity<InputState>,
+}
+
+struct SectionRow {
+    name: Entity<InputState>,
+    resources: Vec<MatcherRow>,
+}
+
+pub struct SectionsEditor {
+    shell: WeakEntity<AppShell>,
+    sections: Vec<SectionRow>,
+    /// Why the last save was refused.
+    error: Option<String>,
+    /// Name input to focus on the first frame.
+    focus: Option<Entity<InputState>>,
+    subs: Vec<Subscription>,
+}
+
+/// An input's value; blank = `None`.
+fn value(input: &Entity<InputState>, cx: &App) -> Option<String> {
+    let v = input.read(cx).value().trim().to_owned();
+    (!v.is_empty()).then_some(v)
+}
+
+impl MatcherRow {
+    fn matcher(&self, cx: &App) -> ResourceMatcher {
+        ResourceMatcher {
+            group: value(&self.group, cx),
+            version: value(&self.version, cx),
+            kind: value(&self.kind, cx),
+        }
+    }
+}
+
+impl SectionsEditor {
+    pub fn new(
+        shell: WeakEntity<AppShell>,
+        start: Start,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut this = Self {
+            shell,
+            sections: Vec::new(),
+            error: None,
+            focus: None,
+            subs: Vec::new(),
+        };
+        for s in AppSettings::get(cx).sections.clone() {
+            this.push_section(&s, window, cx);
+        }
+        this.focus = match start {
+            Start::All => None,
+            Start::Section(name) => this
+                .sections
+                .iter()
+                .find(|s| s.name.read(cx).value().trim() == name)
+                .map(|s| s.name.clone()),
+            Start::New(m) => {
+                this.push_section(
+                    &SidebarSection {
+                        name: String::new(),
+                        resources: vec![m],
+                    },
+                    window,
+                    cx,
+                );
+                this.sections.last().map(|s| s.name.clone())
+            }
+        };
+        this
+    }
+
+    /// An input that re-renders the editor as it changes.
+    fn input(
+        &mut self,
+        text: Option<&str>,
+        placeholder: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(placeholder)
+                .default_value(text.unwrap_or_default().to_owned())
+        });
+        self.subs
+            .push(cx.subscribe(&input, |this, _, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    this.error = None;
+                    cx.notify();
+                }
+            }));
+        input
+    }
+
+    fn matcher_row(
+        &mut self,
+        m: &ResourceMatcher,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> MatcherRow {
+        MatcherRow {
+            group: self.input(
+                m.group.as_deref(),
+                "Group, e.g. *.cert-manager.io",
+                window,
+                cx,
+            ),
+            version: self.input(m.version.as_deref(), "Version", window, cx),
+            kind: self.input(m.kind.as_deref(), "Kind", window, cx),
+        }
+    }
+
+    fn push_section(&mut self, s: &SidebarSection, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.input(Some(&s.name), "Section name", window, cx);
+        let resources = s
+            .resources
+            .iter()
+            .map(|m| self.matcher_row(m, window, cx))
+            .collect();
+        self.sections.push(SectionRow { name, resources });
+    }
+
+    /// The sections as edited; matchers with every field blank are left out.
+    fn value(&self, cx: &App) -> Vec<SidebarSection> {
+        self.sections
+            .iter()
+            .map(|s| SidebarSection {
+                name: value(&s.name, cx).unwrap_or_default(),
+                resources: s
+                    .resources
+                    .iter()
+                    .map(|m| m.matcher(cx))
+                    .filter(|m| m.group.is_some() || m.version.is_some() || m.kind.is_some())
+                    .collect(),
+            })
+            .collect()
+    }
+
+    /// Why the sections can't be saved, if they can't.
+    fn problem(sections: &[SidebarSection]) -> Option<String> {
+        if sections.iter().any(|s| s.name.trim().is_empty()) {
+            return Some("Every section needs a name.".to_owned());
+        }
+        let (_, errors) = sections::compile(sections);
+        errors.into_iter().next()
+    }
+
+    /// Save the sections; returns whether the dialog may close.
+    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let sections = self.value(cx);
+        if let Some(e) = Self::problem(&sections) {
+            self.error = Some(e);
+            cx.notify();
+            return false;
+        }
+        let res = AppSettings::set_sections(cx, sections);
+        let _ = self.shell.update(cx, |shell, cx| {
+            shell.sections_changed(res, window, cx);
+        });
+        true
+    }
+
+    fn render_matcher(
+        &self,
+        si: usize,
+        mi: usize,
+        row: &MatcherRow,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let t = tokens(cx);
+        let m = row.matcher(cx);
+        let blank = m.group.is_none() && m.version.is_none() && m.kind.is_none();
+        let status: Option<(String, Hsla)> = if blank {
+            None
+        } else {
+            match CompiledMatcher::compile(&m) {
+                Err(e) => Some((e, t.danger)),
+                Ok(m) => self.matches_text(&m, cx).map(|s| (s, t.text_muted)),
+            }
+        };
+        let field =
+            |input: &Entity<InputState>| div().flex_1().min_w_0().child(Input::new(input).small());
+        v_flex()
+            .gap_1()
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(field(&row.group))
+                    .child(div().w(px(90.)).child(Input::new(&row.version).small()))
+                    .child(field(&row.kind))
+                    .child(
+                        Button::new(("remove-matcher", si * 1000 + mi))
+                            .small()
+                            .ghost()
+                            .icon(IconName::Close)
+                            .tooltip("Remove resource")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.sections[si].resources.remove(mi);
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .when_some(status, |d, (text, color)| {
+                d.child(div().pl_1().text_xs().text_color(color).child(text))
+            })
+    }
+
+    /// What `m` matches in the active cluster, if discovery is done.
+    fn matches_text(&self, m: &CompiledMatcher, cx: &App) -> Option<String> {
+        let shell = self.shell.upgrade()?;
+        let ApiResources::Loaded(list) = &shell.read(cx).api_resources else {
+            return None;
+        };
+        let hits: Vec<String> = list
+            .iter()
+            .filter(|r| m.matches(r))
+            .map(|r| format!("{} ({})", r.kind, group_label(&r.group)))
+            .collect();
+        Some(match hits.len() {
+            0 => "Matches nothing in this cluster".to_owned(),
+            n if n <= SHOWN_MATCHES => format!("Matches {}", hits.join(", ")),
+            n => format!(
+                "Matches {}, … ({n} in all)",
+                hits[..SHOWN_MATCHES].join(", ")
+            ),
+        })
+    }
+
+    fn render_section(&self, si: usize, s: &SectionRow, cx: &Context<Self>) -> impl IntoElement {
+        let t = tokens(cx);
+        let last = self.sections.len() - 1;
+        let icon_button = |id: &'static str, icon: IconName, tip: &'static str| {
+            Button::new((id, si))
+                .small()
+                .ghost()
+                .icon(Icon::new(icon))
+                .tooltip(tip)
+        };
+        v_flex()
+            .gap_2()
+            .p_2()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(t.separator)
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(div().flex_1().min_w_0().child(Input::new(&s.name).small()))
+                    .child(
+                        icon_button("section-up", IconName::ArrowUp, "Move up")
+                            .disabled(si == 0)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.sections.swap(si, si - 1);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        icon_button("section-down", IconName::ArrowDown, "Move down")
+                            .disabled(si == last)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.sections.swap(si, si + 1);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        icon_button("section-remove", IconName::Delete, "Remove section").on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.sections.remove(si);
+                                cx.notify();
+                            }),
+                        ),
+                    ),
+            )
+            .children(
+                s.resources
+                    .iter()
+                    .enumerate()
+                    .map(|(mi, row)| self.render_matcher(si, mi, row, cx)),
+            )
+            .child(
+                h_flex().child(
+                    Button::new(("add-matcher", si))
+                        .small()
+                        .ghost()
+                        .icon(IconName::Plus)
+                        .label("Add resource")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            let row = this.matcher_row(&ResourceMatcher::default(), window, cx);
+                            row.kind.update(cx, |s, cx| s.focus(window, cx));
+                            this.sections[si].resources.push(row);
+                            cx.notify();
+                        })),
+                ),
+            )
+    }
+}
+
+impl Render for SectionsEditor {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(input) = self.focus.take() {
+            input.update(cx, |s, cx| s.focus(window, cx));
+        }
+        let t = tokens(cx);
+        v_flex()
+            .gap_2()
+            .child(div().text_color(t.text_muted).child(
+                "Each field takes a wildcard pattern (*, ?) or a /regex/; a blank field \
+                 matches anything, and the core group is \"core\". A resource is listed in \
+                 the first section that matches it. Name a section like a built-in group \
+                 (Workloads, Config, Network, Storage) to add to that group.",
+            ))
+            .child(
+                v_flex()
+                    .id("sections-editor")
+                    .max_h(px(480.))
+                    .overflow_y_scroll()
+                    .gap_2()
+                    .children(
+                        self.sections
+                            .iter()
+                            .enumerate()
+                            .map(|(si, s)| self.render_section(si, s, cx)),
+                    )
+                    .when(self.sections.is_empty(), |d| {
+                        d.child(div().text_color(t.text_muted).child("No sections yet."))
+                    }),
+            )
+            .child(
+                h_flex().child(
+                    Button::new("add-section")
+                        .small()
+                        .outline()
+                        .icon(IconName::Plus)
+                        .label("Add section")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.push_section(
+                                &SidebarSection {
+                                    name: String::new(),
+                                    resources: vec![ResourceMatcher::default()],
+                                },
+                                window,
+                                cx,
+                            );
+                            this.focus = this.sections.last().map(|s| s.name.clone());
+                            cx.notify();
+                        })),
+                ),
+            )
+            .when_some(self.error.clone(), |d, e| {
+                d.child(div().text_color(t.danger).child(e))
+            })
+    }
+}
+
+impl AppShell {
+    /// Compile the sections in the settings, reporting skipped entries.
+    pub fn compile_sections(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let (compiled, errors) = sections::compile(&AppSettings::get(cx).sections);
+        self.custom_sections = compiled;
+        if !errors.is_empty() {
+            let msg = errors.join("\n");
+            cx.defer_in(window, move |_, window, cx| {
+                window.push_notification(
+                    Notification::warning(msg).title("Some [[sections]] entries were skipped"),
+                    cx,
+                );
+            });
+        }
+        cx.notify();
+    }
+
+    /// The sections were just saved with result `res`: report a failed
+    /// save and show them.
+    pub fn sections_changed(
+        &mut self,
+        res: anyhow::Result<()>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(e) = res {
+            window.push_notification(
+                Notification::error(format!("{e:#}")).title("Sidebar sections not saved"),
+                cx,
+            );
+        }
+        self.compile_sections(window, cx);
+    }
+
+    /// Add `matcher` to the section at `index` in the settings.
+    pub fn add_to_section(
+        &mut self,
+        index: usize,
+        matcher: ResourceMatcher,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut list = AppSettings::get(cx).sections.clone();
+        let Some(section) = list.get_mut(index) else {
+            return;
+        };
+        if !section.resources.contains(&matcher) {
+            section.resources.push(matcher);
+        }
+        let res = AppSettings::set_sections(cx, list);
+        self.sections_changed(res, window, cx);
+    }
+
+    /// Remove every section named `name`.
+    pub fn remove_section(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let mut list = AppSettings::get(cx).sections.clone();
+        list.retain(|s| s.name.trim() != name);
+        let res = AppSettings::set_sections(cx, list);
+        self.sections_changed(res, window, cx);
+    }
+
+    /// Open the sections editor at `start`.
+    pub fn open_sections_editor(start: Start, window: &mut Window, cx: &mut Context<Self>) {
+        let shell = cx.entity().downgrade();
+        let editor = cx.new(|cx| SectionsEditor::new(shell, start, window, cx));
+        window.open_dialog(cx, move |dialog, _, _| {
+            let on_ok = editor.clone();
+            dialog
+                .title("Sidebar Sections")
+                .w(px(720.))
+                .child(editor.clone())
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            DialogClose::new()
+                                .child(Button::new("cancel").label("Cancel").outline()),
+                        )
+                        .child(
+                            DialogAction::new().child(Button::new("save").primary().label("Save")),
+                        ),
+                )
+                .on_ok(move |_, window, cx| on_ok.update(cx, |e, cx| e.save(window, cx)))
+        });
+    }
+}

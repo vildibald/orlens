@@ -1,0 +1,305 @@
+//! List and watch any resource as server-side Tables (`meta.k8s.io/v1`), the
+//! rendering kubectl prints: the API server computes the columns, so
+//! built-in resources without a view of their own get kubectl's columns.
+//!
+//! kube's watcher only decodes objects, so this runs its own list + watch
+//! loop: paginated list, watch from its resource version, re-watch when the
+//! server closes the stream, re-list on `410 Gone`, back off on errors.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures::channel::mpsc;
+use futures::{SinkExt as _, Stream, StreamExt as _, TryStreamExt as _, future, stream};
+use k8s_openapi::serde_json::Value;
+use kube::api::{ApiResource, DynamicObject, ListParams, WatchEvent, WatchParams};
+use kube::core::Request;
+use kube::{Client, Resource};
+
+use super::intern::Interner;
+use super::rows::{DynamicRow, PrinterColumn, table_columns, table_row_ids};
+use super::table::RowEvent;
+use crate::backend::ClientPool;
+use crate::backend::clients::is_auth_error;
+
+/// Ask for a Table; servers that can't render one send the plain list.
+const TABLE_ACCEPT: &str = "application/json;as=Table;v=v1;g=meta.k8s.io,application/json";
+/// Page size of the initial list, as for the object watcher.
+const PAGE_SIZE: u32 = 500;
+/// Server-side watch timeout; the watch is resumed after it.
+const WATCH_TIMEOUT_SECS: u32 = 290;
+const MIN_BACKOFF: Duration = Duration::from_secs(1);
+const MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// Rows buffered towards the UI before the loop waits.
+const CHANNEL: usize = 64;
+
+/// The URL path of `ar`'s collection in `ns`; `None` (or a cluster-scoped
+/// resource) means all.
+fn url(ar: &ApiResource, namespaced: bool, ns: Option<&str>) -> String {
+    DynamicObject::url_path(ar, ns.filter(|ns| namespaced && !ns.is_empty()))
+}
+
+/// `req` with the Table `Accept` header.
+fn as_table(
+    req: Result<http::Request<Vec<u8>>, kube::core::request::Error>,
+) -> kube::Result<http::Request<Vec<u8>>> {
+    let mut req = req.map_err(kube::Error::BuildRequest)?;
+    req.headers_mut().insert(
+        http::header::ACCEPT,
+        http::HeaderValue::from_static(TABLE_ACCEPT),
+    );
+    Ok(req)
+}
+
+/// The Table columns of `ar` in `ns`, read from a one-row list. Empty if the
+/// server doesn't render Tables for it, or has nothing beyond name and age.
+///
+/// # Errors
+/// If the list request fails.
+pub async fn fetch_columns(
+    client: &Client,
+    ar: &ApiResource,
+    namespaced: bool,
+    ns: Option<&str>,
+) -> kube::Result<Vec<PrinterColumn>> {
+    let req =
+        as_table(Request::new(url(ar, namespaced, ns)).list(&ListParams::default().limit(1)))?;
+    let table: Value = client.request(req).await?;
+    Ok(table_columns(&table).unwrap_or_default())
+}
+
+/// Watch `ar` in `context` as Tables, keeping `cols` (from
+/// [`fetch_columns`]) of each row. Must be polled on the tokio runtime.
+/// Retries with backoff forever; drop the stream to stop.
+pub fn watch_table(
+    pool: ClientPool,
+    context: String,
+    namespace: Option<String>,
+    ar: ApiResource,
+    namespaced: bool,
+    cols: Arc<[PrinterColumn]>,
+) -> impl Stream<Item = RowEvent<DynamicRow>> + Send {
+    crate::backend::stats::counted_watch(pool.resilient(
+        context,
+        move |client| {
+            let url = url(&ar, namespaced, namespace.as_deref());
+            with_client(client, url, cols.clone())
+        },
+        RowEvent::Error,
+    ))
+}
+
+/// The list + watch loop on `client`; ends when `client` is no longer
+/// accepted.
+fn with_client(
+    client: Client,
+    url: String,
+    cols: Arc<[PrinterColumn]>,
+) -> impl Stream<Item = RowEvent<DynamicRow>> + Send {
+    let (tx, rx) = mpsc::channel(CHANNEL);
+    let driver = async move {
+        let mut tx = tx;
+        run(&client, &url, &cols, &mut tx).await;
+    };
+    // The driver runs as part of the stream, so dropping it stops the loop.
+    stream::select(
+        rx,
+        stream::once(driver).filter_map(|()| future::ready(None)),
+    )
+}
+
+/// Why a watch stopped.
+enum End {
+    /// The resource version expired: list again.
+    Relist,
+    /// The stream's receiver is gone.
+    Closed,
+    Failed(String),
+    /// The credentials were rejected or could not be refreshed.
+    Unauthorized(String),
+}
+
+/// `e` as a failed watch.
+fn failed(e: &kube::Error) -> End {
+    if is_auth_error(e) {
+        End::Unauthorized(e.to_string())
+    } else {
+        End::Failed(e.to_string())
+    }
+}
+
+type Tx = mpsc::Sender<RowEvent<DynamicRow>>;
+
+/// List then watch, forever, until the receiver is dropped or the
+/// credentials stop working.
+async fn run(client: &Client, url: &str, cols: &[PrinterColumn], tx: &mut Tx) {
+    let mut strings = Interner::default();
+    let mut backoff = MIN_BACKOFF;
+    loop {
+        let end = match list(client, url, cols, &mut strings).await {
+            Ok((rows, rv)) => {
+                if tx.send(RowEvent::Reset(rows)).await.is_err() {
+                    return;
+                }
+                backoff = MIN_BACKOFF;
+                watch(client, url, cols, rv, &mut strings, tx).await
+            }
+            Err(e) => failed(&e),
+        };
+        match end {
+            End::Relist => {}
+            End::Closed => return,
+            End::Unauthorized(e) => {
+                let _ = tx.send(RowEvent::Error(e)).await;
+                return;
+            }
+            End::Failed(e) => {
+                if tx.send(RowEvent::Error(e)).await.is_err() {
+                    return;
+                }
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(MAX_BACKOFF);
+            }
+        }
+    }
+}
+
+/// Every row, paginated, and the list's resource version.
+async fn list(
+    client: &Client,
+    url: &str,
+    cols: &[PrinterColumn],
+    strings: &mut Interner,
+) -> kube::Result<(Vec<DynamicRow>, String)> {
+    let mut rows = Vec::new();
+    let mut token: Option<String> = None;
+    loop {
+        let mut lp = ListParams::default().limit(PAGE_SIZE);
+        if let Some(t) = &token {
+            lp = lp.continue_token(t);
+        }
+        let table: Value = client
+            .request(as_table(Request::new(url).list(&lp))?)
+            .await?;
+        rows.extend(
+            table_rows(&table)
+                .iter()
+                .filter_map(|r| DynamicRow::from_table_row(r, cols, strings)),
+        );
+        let meta = table.get("metadata");
+        let field = |k: &str| {
+            meta.and_then(|m| m.get(k))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        token = field("continue");
+        if token.is_none() {
+            return Ok((rows, field("resourceVersion").unwrap_or_default()));
+        }
+    }
+}
+
+/// Watch from `rv`, sending row changes, until the version expires, the
+/// receiver goes away or the watch fails. Resumes after server timeouts.
+async fn watch(
+    client: &Client,
+    url: &str,
+    cols: &[PrinterColumn],
+    mut rv: String,
+    strings: &mut Interner,
+    tx: &mut Tx,
+) -> End {
+    loop {
+        let mut wp = WatchParams::default().timeout(WATCH_TIMEOUT_SECS);
+        // A bookmark's object would be rendered as a Table too; the resource
+        // version of every row event is enough to resume.
+        wp.bookmarks = false;
+        let req = match as_table(Request::new(url).watch(&wp, &rv)) {
+            Ok(r) => r,
+            Err(e) => return End::Failed(e.to_string()),
+        };
+        let events = match client.request_events::<Value>(req).await {
+            Ok(ev) => ev,
+            Err(kube::Error::Api(s)) if s.code == 410 => return End::Relist,
+            Err(e) => return failed(&e),
+        };
+        let mut events = std::pin::pin!(events);
+        loop {
+            let ev = match events.try_next().await {
+                Ok(Some(ev)) => ev,
+                // The server closed the watch (timeout): resume from `rv`.
+                Ok(None) => break,
+                Err(e) => return failed(&e),
+            };
+            let out: Vec<RowEvent<DynamicRow>> = match &ev {
+                WatchEvent::Added(t) | WatchEvent::Modified(t) => table_rows(t)
+                    .iter()
+                    .filter_map(|r| DynamicRow::from_table_row(r, cols, strings))
+                    .map(RowEvent::Upsert)
+                    .collect(),
+                WatchEvent::Deleted(t) => table_rows(t)
+                    .iter()
+                    .filter_map(|r| table_row_ids(r).0)
+                    .map(RowEvent::Remove)
+                    .collect(),
+                WatchEvent::Bookmark(b) => {
+                    rv.clone_from(&b.metadata.resource_version);
+                    Vec::new()
+                }
+                WatchEvent::Error(s) if s.code == 410 => return End::Relist,
+                WatchEvent::Error(s) if s.code == 401 => {
+                    return End::Unauthorized(s.message.clone());
+                }
+                WatchEvent::Error(s) => return End::Failed(s.message.clone()),
+            };
+            if let WatchEvent::Added(t) | WatchEvent::Modified(t) | WatchEvent::Deleted(t) = &ev
+                && let Some(v) = table_rows(t).iter().rev().find_map(|r| table_row_ids(r).1)
+            {
+                v.clone_into(&mut rv);
+            }
+            for e in out {
+                if tx.send(e).await.is_err() {
+                    return End::Closed;
+                }
+            }
+        }
+    }
+}
+
+/// The `rows` of a Table, empty if there are none.
+fn table_rows(table: &Value) -> &[Value] {
+    table
+        .get("rows")
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kube::api::GroupVersionKind;
+
+    #[test]
+    fn urls_follow_scope() {
+        let ar = ApiResource::from_gvk_with_plural(
+            &GroupVersionKind::gvk("coordination.k8s.io", "v1", "Lease"),
+            "leases",
+        );
+        assert_eq!(
+            url(&ar, true, Some("kube-system")),
+            "/apis/coordination.k8s.io/v1/namespaces/kube-system/leases"
+        );
+        assert_eq!(url(&ar, true, None), "/apis/coordination.k8s.io/v1/leases");
+        assert_eq!(
+            url(&ar, false, Some("x")),
+            "/apis/coordination.k8s.io/v1/leases"
+        );
+    }
+
+    #[test]
+    fn table_requests_ask_for_a_table() {
+        let req = as_table(Request::new("/api/v1/pods").list(&ListParams::default())).unwrap();
+        assert_eq!(req.headers()[http::header::ACCEPT], TABLE_ACCEPT);
+    }
+}

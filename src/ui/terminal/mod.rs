@@ -1,0 +1,871 @@
+//! The dock's shell tabs: an interactive shell in a pod's container, on a
+//! node through a temporary privileged pod, or a local terminal whose
+//! `kubectl` targets the context it was opened on.
+//!
+//! Each tab is its own entity holding an `alacritty_terminal` [`Term`] fed by
+//! a TTY `exec` session (or a local PTY); keystrokes go back over the same
+//! session.
+
+mod element;
+mod keys;
+
+use std::cell::Cell;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::mpsc as std_mpsc;
+
+use alacritty_terminal::Term;
+use alacritty_terminal::event::{Event as TermEvent, EventListener, WindowSize};
+use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::index::{Column, Line, Point as GridPoint, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
+use alacritty_terminal::term::{Config, TermMode};
+use alacritty_terminal::vte::ansi::Processor;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{Sizable as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use tokio::sync::mpsc;
+
+use self::element::{Metrics, Palette};
+use super::guard;
+use super::logs::containers;
+use super::resource_table::ResourceView;
+use super::theme::{Tokens, tokens};
+use crate::app::{AppShell, DockTab, FullObject};
+use crate::backend::exec::{self, ExecEvent, ExecTarget};
+use crate::backend::local_shell;
+use crate::backend::store::{Uid, demo};
+use crate::backend::{Backend, StreamGuard, bridge};
+
+const FONT_SIZE: Pixels = px(13.);
+/// Lines kept above the screen.
+const SCROLLBACK: usize = 10_000;
+/// Size before the first layout.
+const INITIAL_SIZE: (u16, u16) = (80, 24);
+
+/// Where the shell runs.
+pub enum ShellKind {
+    Pod,
+    /// A shell on `node`, in a pod started for it.
+    Node {
+        node: String,
+    },
+    /// The user's own shell on this machine, with `KUBECONFIG` set to a
+    /// copy of the loaded kubeconfig on the view's context (and
+    /// `namespace`).
+    Local {
+        namespace: Option<String>,
+        /// Written once the tab opens; removed when it closes.
+        kubeconfig: Option<PathBuf>,
+    },
+}
+
+enum Status {
+    /// Starting the node-shell pod, or writing a local terminal's
+    /// kubeconfig.
+    Starting,
+    Connecting,
+    Live,
+    /// The shell ended; why, if not cleanly.
+    Exited(Option<String>),
+    Error(String),
+}
+
+/// Forwards the terminal's requests (replies to queries, title changes) to
+/// the view, which handles them after each batch of output.
+struct Listener(std_mpsc::Sender<TermEvent>);
+
+impl EventListener for Listener {
+    fn send_event(&self, event: TermEvent) {
+        let _ = self.0.send(event);
+    }
+}
+
+/// A terminal size in cells.
+#[derive(Clone, Copy)]
+struct GridSize(u16, u16);
+
+impl Dimensions for GridSize {
+    fn total_lines(&self) -> usize {
+        self.screen_lines()
+    }
+    fn screen_lines(&self) -> usize {
+        usize::from(self.1)
+    }
+    fn columns(&self) -> usize {
+        usize::from(self.0)
+    }
+}
+
+pub struct TerminalView {
+    kind: ShellKind,
+    context: String,
+    /// Where the shell runs; for a node shell, set once its pod runs.
+    target: Option<ExecTarget>,
+    term: Term<Listener>,
+    parser: Processor,
+    term_events: std_mpsc::Receiver<TermEvent>,
+    /// The session's stdin and TTY size; `None` while not connected.
+    input: Option<mpsc::UnboundedSender<Vec<u8>>>,
+    resize: Option<mpsc::UnboundedSender<(u16, u16)>>,
+    /// Columns and rows.
+    size: (u16, u16),
+    status: Status,
+    /// Set by the shell (OSC 0/2).
+    title: Option<String>,
+    focus: FocusHandle,
+    /// Applies the session's output; dropping it (or `guard`) ends it.
+    stream: Task<()>,
+    guard: Option<StreamGuard>,
+    /// Where the grid was last drawn, for mouse positions.
+    bounds: Rc<Cell<Bounds<Pixels>>>,
+    metrics: Option<Metrics>,
+    /// Wheel movement not yet scrolled (less than a line).
+    scroll_px: Pixels,
+    selecting: bool,
+    /// Deletes the node-shell pod, or the local terminal's kubeconfig, on
+    /// quit (see [`Backend::on_quit`]).
+    quit_cleanup: Option<u64>,
+}
+
+impl TerminalView {
+    fn new(kind: ShellKind, context: String, cx: &Context<Self>) -> Self {
+        let (tx, rx) = std_mpsc::channel();
+        let config = Config {
+            scrolling_history: SCROLLBACK,
+            ..Config::default()
+        };
+        let (cols, rows) = INITIAL_SIZE;
+        Self {
+            kind,
+            context,
+            target: None,
+            term: Term::new(config, &GridSize(cols, rows), Listener(tx)),
+            parser: Processor::new(),
+            term_events: rx,
+            input: None,
+            resize: None,
+            size: INITIAL_SIZE,
+            status: Status::Connecting,
+            title: None,
+            focus: cx.focus_handle(),
+            stream: Task::ready(()),
+            guard: None,
+            bounds: Rc::default(),
+            metrics: None,
+            scroll_px: px(0.),
+            selecting: false,
+            quit_cleanup: None,
+        }
+    }
+
+    /// A shell in `target`'s container.
+    pub fn pod(target: ExecTarget, cx: &Context<Self>) -> Self {
+        let mut this = Self::new(ShellKind::Pod, target.context.clone(), cx);
+        this.target = Some(target);
+        this.start(cx);
+        this
+    }
+
+    /// A shell on `node` of `context`.
+    pub fn node(context: String, node: String, cx: &Context<Self>) -> Self {
+        let mut this = Self::new(ShellKind::Node { node }, context, cx);
+        this.start_node_pod(cx);
+        this
+    }
+
+    /// A local terminal whose `kubectl` uses `context` (and `namespace`).
+    pub fn local(context: String, namespace: Option<String>, cx: &Context<Self>) -> Self {
+        let kind = ShellKind::Local {
+            namespace,
+            kubeconfig: None,
+        };
+        let mut this = Self::new(kind, context, cx);
+        this.start_local(cx);
+        this
+    }
+
+    pub const fn is_local(&self) -> bool {
+        matches!(self.kind, ShellKind::Local { .. })
+    }
+
+    pub fn context(&self) -> &str {
+        &self.context
+    }
+
+    /// The tab label: prefix, short prefix, namespace, name.
+    pub fn label(&self) -> (&'static str, &'static str, &str, &str) {
+        match (&self.kind, &self.target) {
+            (ShellKind::Node { node }, _) => ("Node", "N", "", node),
+            (ShellKind::Local { .. }, _) => ("Terminal", "T", "", &self.context),
+            (ShellKind::Pod, Some(t)) => ("Shell", "S", &t.namespace, &t.pod),
+            (ShellKind::Pod, None) => ("Shell", "S", "", ""),
+        }
+    }
+
+    pub fn focus_handle(&self) -> FocusHandle {
+        self.focus.clone()
+    }
+
+    /// Start the node-shell pod, then the shell in it. If the view is gone
+    /// by the time the pod runs, the pod is deleted.
+    fn start_node_pod(&mut self, cx: &Context<Self>) {
+        let ShellKind::Node { node } = &self.kind else {
+            return;
+        };
+        if let Some(why) = guard::mutation_blocked(&self.context, cx) {
+            self.status = Status::Error(format!("{why}."));
+            return;
+        }
+        self.status = Status::Starting;
+        let (ctx, node) = (self.context.clone(), node.clone());
+        let create =
+            Backend::global(cx).request(move |pool| exec::create_node_shell(pool, ctx, node));
+        cx.spawn(async move |this, cx| {
+            let res = create.await;
+            let pod = res.as_ref().ok().cloned();
+            let alive = this
+                .update(cx, |v, cx| {
+                    match res {
+                        Ok(target) => v.on_node_pod(target, cx),
+                        Err(e) => v.status = Status::Error(format!("{e:#}")),
+                    }
+                    cx.notify();
+                })
+                .is_ok();
+            if let (false, Some(t)) = (alive, pod) {
+                cx.update(|cx| {
+                    drop(
+                        Backend::global(cx)
+                            .request(move |pool| exec::delete_node_shell(pool, t.context, t.pod)),
+                    );
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn on_node_pod(&mut self, target: ExecTarget, cx: &Context<Self>) {
+        let (ctx, pod) = (target.context.clone(), target.pod.clone());
+        self.quit_cleanup = Some(Backend::global(cx).on_quit(move |pool| async move {
+            let _ = exec::delete_node_shell(pool, ctx, pod).await;
+        }));
+        self.target = Some(target);
+        self.start(cx);
+    }
+
+    /// Write the local terminal's kubeconfig, then start its shell.
+    fn start_local(&mut self, cx: &Context<Self>) {
+        let ShellKind::Local { namespace, .. } = &self.kind else {
+            return;
+        };
+        self.status = Status::Starting;
+        let (ctx, ns) = (self.context.clone(), namespace.clone());
+        let write =
+            Backend::global(cx).request(move |pool| local_shell::write_kubeconfig(pool, ctx, ns));
+        cx.spawn(async move |this, cx| {
+            let res = write.await;
+            let path = res.as_ref().ok().cloned();
+            let alive = this
+                .update(cx, |v, cx| {
+                    match res {
+                        Ok(path) => v.on_local_kubeconfig(path, cx),
+                        Err(e) => v.status = Status::Error(format!("{e:#}")),
+                    }
+                    cx.notify();
+                })
+                .is_ok();
+            if let (false, Some(path)) = (alive, path) {
+                cx.update(|cx| {
+                    drop(Backend::global(cx).request(move |_| async move {
+                        local_shell::remove_kubeconfig(path).await;
+                        Ok(())
+                    }));
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn on_local_kubeconfig(&mut self, path: PathBuf, cx: &Context<Self>) {
+        let ShellKind::Local { kubeconfig, .. } = &mut self.kind else {
+            return;
+        };
+        *kubeconfig = Some(path.clone());
+        self.quit_cleanup = Some(Backend::global(cx).on_quit(move |_| async move {
+            local_shell::remove_kubeconfig(path).await;
+        }));
+        self.start(cx);
+    }
+
+    /// Open the exec session (the local shell, for a local terminal).
+    fn start(&mut self, cx: &Context<Self>) {
+        if let ShellKind::Local { kubeconfig, .. } = &self.kind {
+            let Some(path) = kubeconfig.clone() else {
+                return;
+            };
+            let (in_tx, in_rx) = mpsc::unbounded_channel();
+            let (size_tx, size_rx) = mpsc::unbounded_channel();
+            let size = self.size;
+            let (rx, guard) = Backend::global(cx)
+                .stream(move |_| local_shell::session(path, in_rx, size_rx, size));
+            self.input = Some(in_tx);
+            self.resize = Some(size_tx);
+            self.guard = Some(guard);
+            self.status = Status::Connecting;
+            self.stream = bridge::spawn_batched(cx, rx, Self::on_events);
+            return;
+        }
+        if let Some(why) = guard::mutation_blocked(&self.context, cx) {
+            self.status = Status::Error(format!("{why}."));
+            return;
+        }
+        let Some(target) = self.target.clone() else {
+            return;
+        };
+        let command = match self.kind {
+            ShellKind::Pod => exec::pod_shell(),
+            ShellKind::Node { .. } => exec::node_shell(),
+            ShellKind::Local { .. } => return,
+        };
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let (size_tx, size_rx) = mpsc::unbounded_channel();
+        let size = self.size;
+        let (rx, guard) = Backend::global(cx)
+            .stream(move |pool| exec::session(pool, target, command, in_rx, size_rx, size));
+        self.input = Some(in_tx);
+        self.resize = Some(size_tx);
+        self.guard = Some(guard);
+        self.status = Status::Connecting;
+        self.stream = bridge::spawn_batched(cx, rx, Self::on_events);
+    }
+
+    /// Start over after the shell ended or failed: a new session (and a new
+    /// pod, for a node shell whose pod never started; a new kubeconfig, for
+    /// a local terminal whose kubeconfig was never written).
+    fn restart(&mut self, cx: &mut Context<Self>) {
+        self.parser
+            .advance(&mut self.term, b"\r\n\x1b[2m[reconnecting]\x1b[0m\r\n");
+        if let ShellKind::Local { kubeconfig, .. } = &self.kind {
+            if kubeconfig.is_some() {
+                self.start(cx);
+            } else {
+                self.start_local(cx);
+            }
+        } else if self.target.is_none() {
+            self.start_node_pod(cx);
+        } else {
+            self.start(cx);
+        }
+        cx.notify();
+    }
+
+    /// Stop the session, and delete the node-shell pod or the local
+    /// terminal's kubeconfig if any.
+    pub fn shutdown(&mut self, cx: &mut Context<Self>) {
+        self.guard = None;
+        self.stream = Task::ready(());
+        self.input = None;
+        self.resize = None;
+        if let Some(key) = self.quit_cleanup.take() {
+            Backend::global(cx).run_quit_cleanup(key);
+        }
+    }
+
+    fn on_events(&mut self, events: Vec<ExecEvent>, cx: &mut Context<Self>) {
+        for ev in events {
+            match ev {
+                ExecEvent::Connected => self.status = Status::Live,
+                ExecEvent::Output(bytes) => self.parser.advance(&mut self.term, &bytes),
+                ExecEvent::Exited(msg) => self.end(Status::Exited(msg)),
+                ExecEvent::Error(msg) => self.end(Status::Error(msg)),
+            }
+        }
+        self.drain_term_events(cx);
+    }
+
+    fn end(&mut self, status: Status) {
+        self.status = status;
+        self.guard = None;
+        self.input = None;
+        self.resize = None;
+    }
+
+    /// Answer the terminal's requests.
+    fn drain_term_events(&mut self, cx: &App) {
+        while let Ok(ev) = self.term_events.try_recv() {
+            match ev {
+                TermEvent::PtyWrite(s) => self.send(s.into_bytes()),
+                TermEvent::Title(t) => self.title = Some(t),
+                TermEvent::ResetTitle => self.title = None,
+                TermEvent::ClipboardStore(_, text) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+                TermEvent::ColorRequest(i, reply) => {
+                    let p = Palette::new(&tokens(cx));
+                    self.send(reply(Palette::rgb(p.color(i))).into_bytes());
+                }
+                TermEvent::TextAreaSizeRequest(reply) => {
+                    let cell = self.metrics.as_ref().map(|m| m.cell);
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let px_u16 = |p: Option<Pixels>| p.map_or(0, |p| (p / px(1.)) as u16);
+                    let size = WindowSize {
+                        num_cols: self.size.0,
+                        num_lines: self.size.1,
+                        cell_width: px_u16(cell.map(|c| c.width)),
+                        cell_height: px_u16(cell.map(|c| c.height)),
+                    };
+                    self.send(reply(size).into_bytes());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn send(&self, bytes: Vec<u8>) {
+        if let Some(tx) = &self.input {
+            let _ = tx.send(bytes);
+        }
+    }
+
+    /// Send typed input: back to the bottom, selection cleared.
+    fn type_bytes(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        if self.input.is_none() {
+            return;
+        }
+        self.send(bytes);
+        self.term.scroll_display(Scroll::Bottom);
+        self.term.selection = None;
+        cx.notify();
+    }
+
+    fn resize_to(&mut self, (cols, rows): (u16, u16), cx: &mut Context<Self>) {
+        if (cols, rows) == self.size {
+            return;
+        }
+        self.size = (cols, rows);
+        self.term.resize(GridSize(cols, rows));
+        if let Some(tx) = &self.resize {
+            let _ = tx.send((cols, rows));
+        }
+        cx.notify();
+    }
+
+    fn copy(&self, cx: &App) {
+        if let Some(text) = self.term.selection_to_string().filter(|s| !s.is_empty()) {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    fn paste(&mut self, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) else {
+            return;
+        };
+        let bytes = keys::paste(&text, *self.term.mode());
+        self.type_bytes(bytes, cx);
+    }
+
+    fn on_key(&mut self, ev: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let ks = &ev.keystroke;
+        let m = &ks.modifiers;
+        let (copy, paste) = if cfg!(target_os = "macos") {
+            (m.platform && ks.key == "c", m.platform && ks.key == "v")
+        } else {
+            (
+                m.control && m.shift && ks.key == "c",
+                (m.control && m.shift && ks.key == "v") || (m.shift && ks.key == "insert"),
+            )
+        };
+        if copy || paste {
+            cx.stop_propagation();
+            if copy {
+                self.copy(cx);
+            } else {
+                self.paste(cx);
+            }
+            return;
+        }
+        if m.shift && !m.control && !m.alt {
+            let scroll = match ks.key.as_str() {
+                "pageup" => Some(Scroll::PageUp),
+                "pagedown" => Some(Scroll::PageDown),
+                "home" => Some(Scroll::Top),
+                "end" => Some(Scroll::Bottom),
+                _ => None,
+            };
+            if let Some(s) = scroll.filter(|_| !self.term.mode().contains(TermMode::ALT_SCREEN)) {
+                cx.stop_propagation();
+                self.term.scroll_display(s);
+                cx.notify();
+                return;
+            }
+        }
+        if let Some(bytes) = keys::to_bytes(ks, *self.term.mode()) {
+            cx.stop_propagation();
+            self.type_bytes(bytes, cx);
+        }
+    }
+
+    /// The grid point under `pos`, and which half of its cell.
+    fn grid_point(&self, pos: Point<Pixels>) -> Option<(GridPoint, Side)> {
+        let m = self.metrics.as_ref()?;
+        let (col, row, right) = m.cell_at(self.bounds.get(), pos, self.size);
+        let offset = self.term.grid().display_offset();
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let line = Line(row as i32 - offset as i32);
+        let side = if right { Side::Right } else { Side::Left };
+        Some((GridPoint::new(line, Column(col)), side))
+    }
+
+    fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus.focus(window, cx);
+        let Some((point, side)) = self.grid_point(ev.position) else {
+            return;
+        };
+        let ty = match ev.click_count {
+            0 | 1 => SelectionType::Simple,
+            2 => SelectionType::Semantic,
+            _ => SelectionType::Lines,
+        };
+        self.term.selection = Some(Selection::new(ty, point, side));
+        self.selecting = true;
+        cx.notify();
+    }
+
+    fn on_mouse_move(&mut self, ev: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.selecting || ev.pressed_button != Some(MouseButton::Left) {
+            return;
+        }
+        if let (Some((point, side)), Some(sel)) =
+            (self.grid_point(ev.position), &mut self.term.selection)
+        {
+            sel.update(point, side);
+            cx.notify();
+        }
+    }
+
+    fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.selecting = false;
+        if self
+            .term
+            .selection
+            .as_ref()
+            .is_some_and(Selection::is_empty)
+        {
+            self.term.selection = None;
+        }
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        if let Some(text) = self.term.selection_to_string().filter(|s| !s.is_empty()) {
+            cx.write_to_primary(ClipboardItem::new_string(text));
+        }
+        cx.notify();
+    }
+
+    /// Scroll the history, or send arrow keys to a full-screen program that
+    /// asked for them (alternate scroll mode).
+    fn on_scroll(&mut self, ev: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(lh) = self.metrics.as_ref().map(|m| m.cell.height) else {
+            return;
+        };
+        self.scroll_px += ev.delta.pixel_delta(lh).y;
+        #[allow(clippy::cast_possible_truncation)]
+        let lines = (self.scroll_px / lh).trunc() as i32;
+        if lines == 0 {
+            return;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let used = lh * lines as f32;
+        self.scroll_px -= used;
+        let mode = *self.term.mode();
+        if mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL) {
+            let key = match (lines > 0, mode.contains(TermMode::APP_CURSOR)) {
+                (true, true) => "\x1bOA",
+                (true, false) => "\x1b[A",
+                (false, true) => "\x1bOB",
+                (false, false) => "\x1b[B",
+            };
+            self.send(key.repeat(lines.unsigned_abs() as usize).into_bytes());
+        } else {
+            self.term.scroll_display(Scroll::Delta(lines));
+        }
+        cx.notify();
+    }
+
+    fn toolbar(&self, t: &Tokens, cx: &Context<Self>) -> Div {
+        let (text, color) = match &self.status {
+            Status::Starting if self.is_local() => ("Starting…".to_owned(), t.text_muted),
+            Status::Starting => ("Starting the node-shell pod…".to_owned(), t.text_muted),
+            Status::Connecting => ("Connecting…".to_owned(), t.text_muted),
+            Status::Live => ("● Live".to_owned(), t.success),
+            Status::Exited(None) => ("Exited".to_owned(), t.text_muted),
+            Status::Exited(Some(why)) => (format!("Exited: {why}"), t.warning),
+            Status::Error(e) => (e.clone(), t.danger),
+        };
+        let ended = matches!(self.status, Status::Exited(_) | Status::Error(_))
+            && demo::demo_pods().is_none();
+        let detail = match (&self.kind, &self.target) {
+            (ShellKind::Node { .. }, Some(target)) => Some(format!("pod {}", target.pod)),
+            (ShellKind::Local { namespace, .. }, _) => Some(namespace.as_ref().map_or_else(
+                || format!("kubectl → {}", self.context),
+                |ns| format!("kubectl → {} / {ns}", self.context),
+            )),
+            (
+                ShellKind::Pod,
+                Some(ExecTarget {
+                    container: Some(c), ..
+                }),
+            ) => Some(format!("container {c}")),
+            _ => None,
+        };
+        h_flex()
+            .gap_3()
+            .px_3()
+            .py_1()
+            .items_center()
+            .border_b_1()
+            .border_color(t.separator)
+            .text_size(px(12.))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_shrink(1.)
+                    .truncate()
+                    .text_color(color)
+                    .child(text),
+            )
+            .when_some(detail, |r, d| {
+                r.child(div().flex_shrink_0().text_color(t.text_muted).child(d))
+            })
+            .when_some(self.title.clone(), |r, title| {
+                r.child(
+                    div()
+                        .min_w_0()
+                        .flex_shrink(1.)
+                        .truncate()
+                        .text_color(t.text_muted)
+                        .child(title),
+                )
+            })
+            .child(div().flex_1())
+            .when(ended, |r| {
+                r.child(
+                    Button::new("shell-restart")
+                        .xsmall()
+                        .ghost()
+                        .label(if matches!(self.status, Status::Exited(_)) {
+                            "Restart"
+                        } else {
+                            "Reconnect"
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| this.restart(cx))),
+                )
+            })
+    }
+}
+
+impl Render for TerminalView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = tokens(cx);
+        let palette = Palette::new(&t);
+        let metrics = Metrics::measure(window, t.font_mono, FONT_SIZE);
+        self.metrics = Some(metrics.clone());
+        let focused = self.focus.is_focused(window);
+        let frame = element::snapshot(&self.term, &palette, metrics.clone(), focused);
+
+        let bounds = self.bounds.clone();
+        let size = self.size;
+        let entity = cx.entity().downgrade();
+        let grid = canvas(
+            move |b, _, cx| {
+                bounds.set(b);
+                let fits = metrics.grid_size(b);
+                if fits != size {
+                    cx.defer(move |cx| {
+                        entity.update(cx, |v, cx| v.resize_to(fits, cx)).ok();
+                    });
+                }
+            },
+            move |b, (), window, cx| element::paint(b, &frame, window, cx),
+        )
+        .size_full();
+
+        v_flex().size_full().child(self.toolbar(&t, cx)).child(
+            div()
+                .id("terminal")
+                .track_focus(&self.focus)
+                .key_context("Terminal")
+                .flex_1()
+                .min_h_0()
+                .px_2()
+                .py_1()
+                .bg(palette.bg)
+                .cursor(CursorStyle::IBeam)
+                .on_key_down(cx.listener(Self::on_key))
+                .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+                .on_mouse_move(cx.listener(Self::on_mouse_move))
+                .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+                .on_scroll(cx.listener(Self::on_scroll))
+                .child(grid),
+        )
+    }
+}
+
+/// A shell open in the dock.
+pub struct ShellTab {
+    pub id: u64,
+    pub view: Entity<TerminalView>,
+}
+
+impl AppShell {
+    /// Open a shell in pod `uid` (a row of the Pods view): in `container`,
+    /// or its first app container. Every call opens a new tab.
+    pub fn open_shell(
+        &mut self,
+        uid: &Uid,
+        container: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(self.view, ResourceView::Pods(_)) {
+            return;
+        }
+        let (Some(context), Some(pod)) = (&self.active_context, self.view.apply_target(uid, cx))
+        else {
+            return;
+        };
+        let context = context.to_string();
+        if guard::refuse(&context, window, cx) {
+            return;
+        }
+        let target = ExecTarget {
+            context,
+            namespace: pod.namespace,
+            pod: pod.name,
+            container,
+        };
+        if target.container.is_some() {
+            self.add_shell_tab(target, &[], window, cx);
+            return;
+        }
+        if let (Some(sel), FullObject::Loaded(extra)) = (&self.selected_row, &self.full_object)
+            && sel == uid
+        {
+            let containers = containers(Some(&**extra));
+            self.add_shell_tab(target, &containers, window, cx);
+            return;
+        }
+        let fetch = (demo::demo_pods().is_none())
+            .then(|| self.view.fetch_extra(uid, &target.context, cx))
+            .flatten();
+        let Some(fetch) = fetch else {
+            self.add_shell_tab(target, &[], window, cx);
+            return;
+        };
+        bridge::spawn_request_in(cx, window, fetch, move |this, res, window, cx| {
+            if this.active_context.as_deref() != Some(target.context.as_str()) {
+                return;
+            }
+            let containers = containers(res.ok().as_ref());
+            this.add_shell_tab(target, &containers, window, cx);
+        })
+        .detach();
+    }
+
+    /// Open `target` in a new tab; without a container, the first app
+    /// container of `containers` (`(name, init)`, in pod order).
+    fn add_shell_tab(
+        &mut self,
+        mut target: ExecTarget,
+        containers: &[(String, bool)],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if target.container.is_none() {
+            target.container = containers
+                .iter()
+                .find(|(_, init)| !init)
+                .or_else(|| containers.first())
+                .map(|(name, _)| name.clone());
+        }
+        let view = cx.new(|cx| TerminalView::pod(target, cx));
+        self.push_shell_tab(view, window, cx);
+    }
+
+    /// Open a shell on node `uid` (a row of the Nodes view) in a new tab.
+    pub fn open_node_shell(&mut self, uid: &Uid, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.view, ResourceView::Nodes(_)) {
+            return;
+        }
+        let (Some(context), Some(node)) = (&self.active_context, self.view.apply_target(uid, cx))
+        else {
+            return;
+        };
+        let context = context.to_string();
+        if guard::refuse(&context, window, cx) {
+            return;
+        }
+        let view = cx.new(|cx| TerminalView::node(context, node.name, cx));
+        self.push_shell_tab(view, window, cx);
+    }
+
+    /// Open a local terminal in a new tab, its `kubectl` on the active
+    /// context (and the selected namespace).
+    pub fn open_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(context) = self.active_context.as_ref().map(ToString::to_string) else {
+            return;
+        };
+        let namespace = self.namespace.clone();
+        let view = cx.new(|cx| TerminalView::local(context, namespace, cx));
+        self.push_shell_tab(view, window, cx);
+    }
+
+    fn push_shell_tab(
+        &mut self,
+        view: Entity<TerminalView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        view.read(cx).focus_handle().focus(window, cx);
+        self.next_tab_id += 1;
+        let id = self.next_tab_id;
+        self.shells.push(ShellTab { id, view });
+        self.add_dock_tab(DockTab::Shell(id), cx);
+    }
+
+    /// Focus shell tab `id`'s terminal.
+    pub fn focus_shell(&self, id: u64, window: &mut Window, cx: &mut App) {
+        if let Some(tab) = self.shells.iter().find(|t| t.id == id) {
+            tab.view.read(cx).focus_handle().focus(window, cx);
+        }
+    }
+
+    /// Close shell tab `id`, ending its session (and deleting its node-shell
+    /// pod), and show its neighbour if it was shown.
+    pub fn close_shell_tab(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(ix) = self.shells.iter().position(|t| t.id == id) else {
+            return;
+        };
+        self.forget_dock_tab(DockTab::Shell(id));
+        let tab = self.shells.remove(ix);
+        tab.view.update(cx, TerminalView::shutdown);
+        cx.notify();
+    }
+
+    /// Close every shell tab not of context `keep`. Local terminals stay:
+    /// their `kubectl` keeps the context they were opened on.
+    pub fn close_shells(&mut self, keep: Option<&str>, cx: &mut Context<Self>) {
+        let gone: Vec<u64> = self
+            .shells
+            .iter()
+            .filter(|t| {
+                let v = t.view.read(cx);
+                !v.is_local() && Some(v.context()) != keep
+            })
+            .map(|t| t.id)
+            .collect();
+        for id in gone {
+            self.close_shell_tab(id, cx);
+        }
+    }
+}

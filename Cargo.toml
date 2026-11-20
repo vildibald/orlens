@@ -1,0 +1,57 @@
+[package]
+name = "orlens"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+# Terminal emulation (Apache-2.0) for the dock's shell tabs; its PTY module is unused.
+alacritty_terminal = "0.26"
+anyhow = "1"
+futures = "0.3"
+# Already in the tree via kube; used to set the Accept header of server-side Table requests.
+http = "1"
+indexmap = "2"
+# Already in the tree via k8s-openapi; tz-system: local times on the Cluster page's chart and custom range.
+jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
+k8s-openapi = { version = "0.29", features = ["latest"] }
+# Default features: client + rustls-tls with the ring provider (ring is already in the tree via gpui).
+# ws: `exec` into containers for the dock's shell tabs.
+# oidc: refresh expired id-tokens of legacy `auth-provider: oidc` kubeconfig users.
+kube = { version = "5.1", features = ["runtime", "ws", "oidc"] }
+# Already in the tree; patterns of the custom sidebar sections in settings.toml.
+regex = "1"
+# Already in the tree; settings.toml (layout, island sizes, keymap).
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+# Already in the tree via k8s-openapi; preserve_order keeps the API server's key order in the YAML view.
+serde_json = { version = "1", features = ["preserve_order"] }
+# The details drawer's YAML view.
+serde_yaml_ng = "0.10"
+# Already in the tree via gpui-component; diffs edited YAML against the server's dry-run result.
+similar = "2.7"
+# fs + io-util: log downloads stream to disk. net: local listeners of port forwards.
+# process: interactive exec auth logins (kubelogin) whose output the UI shows.
+tokio = { version = "1.54", features = ["rt-multi-thread", "sync", "time", "macros", "fs", "io-util", "net", "process"] }
+# gpui-kit is the upstream facade that pins matching gpui (gpui-pre) + gpui-component versions.
+# tree-sitter-yaml: highlighting and structural folding in the YAML view.
+gpui-kit = { git = "https://github.com/longbridge/gpui-component.git", rev = "70a70565b6d037e41fecfe1a65645ff29cfa368d", features = ["tree-sitter-yaml"] }
+# Frame-time HUD, shown with ORLENS_FPS=1; same rev as gpui-kit.
+gpui-fps = { git = "https://github.com/longbridge/gpui-component.git", rev = "70a70565b6d037e41fecfe1a65645ff29cfa368d" }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+nursery = { level = "deny", priority = -1 }
+# gpui's idiomatic style is `use gpui::*`.
+wildcard_imports = "allow"
+
+[profile.release]
+# Smaller binary: whole-program LTO, one codegen unit, no symbols or debug info.
+# `panic` stays `unwind`: the backend turns task panics into errors.
+lto = "fat"
+codegen-units = 1
+strip = true

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=orlens
+Comment=Kubernetes desktop client
+Exec=orlens
+Icon=orlens
+Terminal=false
+Categories=Development;
+StartupWMClass=orlens

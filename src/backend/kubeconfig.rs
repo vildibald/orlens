@@ -1,0 +1,740 @@
+//! Kubeconfig loading (`KUBECONFIG` merge or `~/.kube/config`, plus files,
+//! folders or YAML the user loads) and exec-plugin
+//! preparation for GUI launches, where `PATH` is often minimal.
+
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, Result};
+use kube::config::{ExecConfig, Kubeconfig, KubeconfigError};
+
+/// What the UI needs to know about one kubeconfig context.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ContextInfo {
+    pub name: String,
+    pub cluster: String,
+    pub user: Option<String>,
+    pub namespace: Option<String>,
+    pub server: Option<String>,
+    /// Exec auth plugin command as written in the kubeconfig.
+    pub exec_command: Option<String>,
+}
+
+pub struct LoadedKubeconfig {
+    /// Merged kubeconfig with exec commands resolved; feed to `Config::from_custom_kubeconfig`.
+    pub raw: Kubeconfig,
+    /// In kubeconfig order.
+    pub contexts: Vec<ContextInfo>,
+    pub current: Option<String>,
+    /// Sources that could not be loaded and were skipped.
+    pub warnings: Vec<String>,
+}
+
+/// A kubeconfig the user loaded on top of the default one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// One kubeconfig file.
+    File(PathBuf),
+    /// Every kubeconfig file directly inside a folder (not recursive).
+    Folder(PathBuf),
+    /// Pasted YAML; may hold several documents. Kept in memory only when
+    /// there is no store to save it to.
+    Raw(String),
+}
+
+/// Read and merge the default kubeconfig (`KUBECONFIG` or `~/.kube/config`),
+/// `extra`, then the kubeconfigs in `pasted_dir`, and prepare exec plugins.
+/// Earlier entries win on name clashes. Blocking (file IO, possibly a
+/// login-shell spawn); run off the async workers.
+///
+/// Nothing here is fatal: a missing default kubeconfig is fine, and a source
+/// that fails to load is skipped with a warning, so one moved file cannot
+/// hide every other context.
+///
+/// `current` comes from the default kubeconfig only (its `current-context`,
+/// else its first context): loaded sources never pick a context by themselves.
+pub fn load(extra: &[Source], pasted_dir: Option<&Path>) -> LoadedKubeconfig {
+    assemble(Kubeconfig::read(), extra, pasted_dir)
+}
+
+fn assemble(
+    default: Result<Kubeconfig, KubeconfigError>,
+    extra: &[Source],
+    pasted_dir: Option<&Path>,
+) -> LoadedKubeconfig {
+    let mut warnings = Vec::new();
+    let default = match default {
+        Ok(kc) => Some(kc),
+        Err(KubeconfigError::FindPath) => None,
+        Err(e) => {
+            warnings.push(format!(
+                "{:#}",
+                anyhow::Error::new(e).context("default kubeconfig")
+            ));
+            None
+        }
+    };
+    let current = default.as_ref().and_then(|kc| {
+        kc.current_context
+            .clone()
+            .filter(|c| kc.contexts.iter().any(|n| &n.name == c))
+            .or_else(|| kc.contexts.first().map(|n| n.name.clone()))
+    });
+    let mut raw = default.unwrap_or_default();
+    for src in extra {
+        match read_source(src).and_then(|kc| merge(&raw, kc, src)) {
+            Ok(merged) => raw = merged,
+            Err(e) => warnings.push(format!("{e:#}")),
+        }
+    }
+    // The store folder may be missing or empty; its files are not reported.
+    if let Some(kc) = pasted_dir.and_then(|d| read_folder(d).ok()) {
+        raw = merge(&raw, kc, &Source::Folder(PathBuf::new())).unwrap_or(raw);
+    }
+    let contexts = context_infos(&raw);
+    prepare_exec(&mut raw, search_path());
+    LoadedKubeconfig {
+        raw,
+        contexts,
+        current,
+        warnings,
+    }
+}
+
+fn merge(base: &Kubeconfig, next: Kubeconfig, src: &Source) -> Result<Kubeconfig> {
+    base.clone()
+        .merge(next)
+        .with_context(|| format!("merging {}", src.describe()))
+}
+
+impl Source {
+    /// Short human description for errors.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::File(p) => format!("kubeconfig {}", p.display()),
+            Self::Folder(p) => format!("folder {}", p.display()),
+            Self::Raw(_) => "pasted kubeconfig".to_owned(),
+        }
+    }
+}
+
+/// Read one source; fails if it holds no contexts.
+///
+/// # Errors
+/// If the source cannot be read or parsed, or has no contexts.
+pub fn read_source(src: &Source) -> Result<Kubeconfig> {
+    let res = match src {
+        Source::File(p) => Kubeconfig::read_from(p).map_err(Into::into),
+        Source::Raw(text) => Kubeconfig::from_yaml(text).map_err(Into::into),
+        Source::Folder(dir) => read_folder(dir),
+    };
+    let kc = res.with_context(|| src.describe())?;
+    anyhow::ensure!(!kc.contexts.is_empty(), "no contexts in {}", src.describe());
+    Ok(kc)
+}
+
+/// Regular, non-hidden files directly in `dir`, sorted by name.
+///
+/// # Errors
+/// If `dir` cannot be listed.
+pub fn folder_files(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_file())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| !n.starts_with('.'))
+        })
+        .collect();
+    files.sort();
+    Ok(files)
+}
+
+/// Merge every parseable kubeconfig directly in `dir`, in file-name order.
+/// Hidden files and files that are not kubeconfigs are skipped.
+fn read_folder(dir: &Path) -> Result<Kubeconfig> {
+    let files = folder_files(dir)?;
+    let mut merged: Option<Kubeconfig> = None;
+    for kc in files
+        .iter()
+        .filter_map(|f| Kubeconfig::read_from(f).ok())
+        .filter(|kc| !kc.contexts.is_empty())
+    {
+        merged = Some(match merged {
+            None => kc,
+            // A file that does not merge (kind/apiVersion mismatch) is skipped too.
+            Some(m) => m.clone().merge(kc).unwrap_or(m),
+        });
+    }
+    merged.context("no kubeconfig files with contexts found")
+}
+fn context_infos(kc: &Kubeconfig) -> Vec<ContextInfo> {
+    kc.contexts
+        .iter()
+        .map(|nc| {
+            let ctx = nc.context.as_ref();
+            let cluster = ctx.map(|c| c.cluster.clone()).unwrap_or_default();
+            let user = ctx.and_then(|c| c.user.clone());
+            let server = kc
+                .clusters
+                .iter()
+                .find(|c| c.name == cluster)
+                .and_then(|c| c.cluster.as_ref())
+                .and_then(|c| c.server.clone());
+            let exec_command = user.as_ref().and_then(|u| {
+                kc.auth_infos
+                    .iter()
+                    .find(|a| &a.name == u)
+                    .and_then(|a| a.auth_info.as_ref())
+                    .and_then(|a| a.exec.as_ref())
+                    .and_then(|e| e.command.clone())
+            });
+            ContextInfo {
+                name: nc.name.clone(),
+                namespace: ctx.and_then(|c| c.namespace.clone()),
+                cluster,
+                user,
+                server,
+                exec_command,
+            }
+        })
+        .collect()
+}
+
+/// Resolve bare exec commands against `path` and pass `path` on as the
+/// plugin's `PATH`, so plugins work when the app was started from a launcher.
+fn prepare_exec(kc: &mut Kubeconfig, path: &[PathBuf]) {
+    let joined = std::env::join_paths(path).ok();
+    for exec in kc
+        .auth_infos
+        .iter_mut()
+        .filter_map(|a| a.auth_info.as_mut())
+        .filter_map(|a| a.exec.as_mut())
+    {
+        prepare_one(exec, path, joined.as_ref());
+    }
+}
+
+fn prepare_one(exec: &mut ExecConfig, path: &[PathBuf], joined: Option<&OsString>) {
+    if let Some(cmd) = &exec.command
+        && is_bare(cmd)
+        && let Some(found) = which(cmd, path)
+    {
+        exec.command = Some(found.to_string_lossy().into_owned());
+    }
+    let Some(joined) = joined.and_then(|j| j.to_str()) else {
+        return;
+    };
+    let env = exec.env.get_or_insert_with(Vec::new);
+    if !env
+        .iter()
+        .any(|e| e.get("name").is_some_and(|n| n == "PATH"))
+    {
+        env.push(HashMap::from([
+            ("name".to_owned(), "PATH".to_owned()),
+            ("value".to_owned(), joined.to_owned()),
+        ]));
+    }
+}
+
+fn is_bare(cmd: &str) -> bool {
+    !cmd.is_empty() && !cmd.contains(std::path::MAIN_SEPARATOR) && !cmd.contains('/')
+}
+
+fn which(cmd: &str, path: &[PathBuf]) -> Option<PathBuf> {
+    path.iter().map(|d| d.join(cmd)).find(|p| is_executable(p))
+}
+
+#[cfg(unix)]
+fn is_executable(p: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    p.metadata()
+        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_executable(p: &Path) -> bool {
+    p.is_file() || p.with_extension("exe").is_file()
+}
+
+/// Inherited `PATH`, then the login shell's, then well-known plugin dirs; deduplicated.
+fn search_path() -> &'static [PathBuf] {
+    static PATH: OnceLock<Vec<PathBuf>> = OnceLock::new();
+    PATH.get_or_init(|| {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let inherited = std::env::var_os("PATH").unwrap_or_default();
+        let login = login_shell_path().unwrap_or_default();
+        let fallback = [
+            ".local/bin",
+            ".krew/bin",
+            "google-cloud-sdk/bin",
+            "bin",
+            ".cargo/bin",
+        ]
+        .iter()
+        .filter_map(|rel| home.as_ref().map(|h| h.join(rel)))
+        .chain(
+            ["/usr/local/bin", "/opt/homebrew/bin", "/snap/bin"]
+                .iter()
+                .map(PathBuf::from),
+        );
+        let mut out: Vec<PathBuf> = Vec::new();
+        for dir in std::env::split_paths(&inherited)
+            .chain(std::env::split_paths(&login))
+            .chain(fallback)
+        {
+            if !dir.as_os_str().is_empty() && !out.contains(&dir) {
+                out.push(dir);
+            }
+        }
+        out
+    })
+}
+
+const LOGIN_SHELL_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// `PATH` as the user's login shell sets it (profile files); `None` on any failure.
+fn login_shell_path() -> Option<OsString> {
+    if cfg!(not(unix)) {
+        return None;
+    }
+    let shell = std::env::var_os("SHELL")?;
+    let mut child = Command::new(shell)
+        .args(["-lc", "printf %s \"$PATH\""])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + LOGIN_SHELL_TIMEOUT;
+    loop {
+        match child.try_wait().ok()? {
+            Some(status) if status.success() => break,
+            Some(_) => return None,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            None => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+    let out = child.wait_with_output().ok()?;
+    let s = String::from_utf8(out.stdout).ok()?;
+    let s = s.trim();
+    (!s.is_empty()).then(|| s.into())
+}
+
+/// How a context's user authenticates, for error messages.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AuthKind {
+    /// Exec auth plugin, with its command as written in the kubeconfig.
+    Exec(String),
+    /// Legacy `auth-provider: oidc`.
+    Oidc,
+    Other,
+}
+
+/// How `context`'s user authenticates.
+pub fn auth_kind(kc: &Kubeconfig, context: &str) -> AuthKind {
+    let auth = kc
+        .contexts
+        .iter()
+        .find(|c| c.name == context)
+        .and_then(|c| c.context.as_ref())
+        .and_then(|c| c.user.as_ref())
+        .and_then(|u| kc.auth_infos.iter().find(|a| &a.name == u))
+        .and_then(|a| a.auth_info.as_ref());
+    let Some(auth) = auth else {
+        return AuthKind::Other;
+    };
+    let oidc = auth
+        .auth_provider
+        .as_ref()
+        .is_some_and(|p| p.name == "oidc");
+    auth.exec.as_ref().and_then(|e| e.command.clone()).map_or(
+        if oidc {
+            AuthKind::Oidc
+        } else {
+            AuthKind::Other
+        },
+        AuthKind::Exec,
+    )
+}
+
+/// Rewrite auth failures into something actionable: a missing or failing
+/// exec plugin, an OIDC token that cannot be refreshed, a token the API
+/// server rejects. Other errors pass through unchanged.
+pub fn explain(err: anyhow::Error, auth: &AuthKind) -> anyhow::Error {
+    use kube::client::{AuthError, oidc_errors};
+    if let AuthKind::Exec(cmd) = auth
+        && err.chain().any(|e| {
+            e.downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+        })
+    {
+        let name = super::login::plugin_name(cmd);
+        let hint = match name.as_str() {
+            "gke-gcloud-auth-plugin" => " (gcloud components install gke-gcloud-auth-plugin)",
+            "aws" => " (install AWS CLI v2)",
+            "kubelogin" | "kubectl-oidc_login" => " (kubectl krew install oidc-login)",
+            _ => "",
+        };
+        return err.context(format!(
+            "auth plugin `{name}` not found on PATH{hint} — install it or set an absolute path in kubeconfig"
+        ));
+    }
+    for e in err.chain() {
+        match e.downcast_ref::<AuthError>() {
+            // Its message holds the plugin's stdout, which may hold a token:
+            // replace the error instead of adding context.
+            Some(AuthError::AuthExecRun { cmd, out }) => {
+                let plugin = match auth {
+                    AuthKind::Exec(c) => super::login::plugin_name(c),
+                    _ => cmd.clone(),
+                };
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let detail = stderr
+                    .lines()
+                    .rev()
+                    .find(|l| !l.trim().is_empty())
+                    .map_or_else(|| out.status.to_string(), |l| l.trim().to_owned());
+                return anyhow::anyhow!("auth plugin `{plugin}` failed: {detail}");
+            }
+            Some(AuthError::Oidc(oidc_errors::Error::IdTokenMissing)) => {
+                return err.context("kubeconfig user has `auth-provider: oidc` but no id-token");
+            }
+            Some(AuthError::Oidc(
+                oidc_errors::Error::RefreshInit(_) | oidc_errors::Error::Refresh(_),
+            )) => {
+                return err.context(
+                    "OIDC id-token expired and could not be refreshed (refresh token expired, \
+                     revoked or missing) — log in again (e.g. kubectl oidc-login) and reload the kubeconfig",
+                );
+            }
+            _ => {}
+        }
+    }
+    let unauthorized = err.chain().any(|e| {
+        e.downcast_ref::<kube::Error>()
+            .is_some_and(|k| matches!(k, kube::Error::Api(s) if s.code == 401))
+    });
+    if unauthorized {
+        let msg = match auth {
+            AuthKind::Exec(_) | AuthKind::Oidc => {
+                "API server rejected the token (401) — check that its issuer and client ID \
+                 match the API server's --oidc-issuer-url and --oidc-client-id"
+            }
+            AuthKind::Other => {
+                "API server rejected the credentials (401) — they may be expired or revoked"
+            }
+        };
+        return err.context(msg);
+    }
+    err
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const A: &str = r"
+apiVersion: v1
+kind: Config
+current-context: a
+clusters:
+- name: ca
+  cluster: { server: https://a.example:6443 }
+users:
+- name: ua
+  user:
+    exec:
+      apiVersion: client.authentication.k8s.io/v1beta1
+      command: fake-plugin
+contexts:
+- name: a
+  context: { cluster: ca, user: ua, namespace: team }
+";
+
+    const B: &str = r"
+apiVersion: v1
+kind: Config
+current-context: b
+clusters:
+- name: cb
+  cluster: { server: https://b.example }
+users:
+- name: ub
+  user: { token: t }
+contexts:
+- name: b
+  context: { cluster: cb, user: ub }
+";
+
+    const OIDC: &str = r"
+apiVersion: v1
+kind: Config
+clusters:
+- name: co
+  cluster: { server: https://o.example }
+users:
+- name: uo
+  user:
+    auth-provider:
+      name: oidc
+      config:
+        client-id: k8s
+        idp-issuer-url: https://idp.example
+contexts:
+- name: o
+  context: { cluster: co, user: uo }
+";
+
+    fn tmp_dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("orlens-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[cfg(unix)]
+    fn make_exe(dir: &Path, name: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let p = dir.join(name);
+        std::fs::write(&p, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    fn exec_of(kc: &Kubeconfig, user: &str) -> ExecConfig {
+        kc.auth_infos
+            .iter()
+            .find(|a| a.name == user)
+            .and_then(|a| a.auth_info.clone())
+            .and_then(|a| a.exec)
+            .unwrap()
+    }
+
+    #[test]
+    fn merge_keeps_first_current_context_and_all_contexts() {
+        let kc = Kubeconfig::from_yaml(A)
+            .unwrap()
+            .merge(Kubeconfig::from_yaml(B).unwrap())
+            .unwrap();
+        assert_eq!(kc.current_context.as_deref(), Some("a"));
+        let infos = context_infos(&kc);
+        let names: Vec<_> = infos.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["a", "b"]);
+    }
+
+    #[test]
+    fn context_info_fields() {
+        let kc = Kubeconfig::from_yaml(A).unwrap();
+        let [a] = context_infos(&kc).try_into().unwrap();
+        assert_eq!(
+            a,
+            ContextInfo {
+                name: "a".into(),
+                cluster: "ca".into(),
+                user: Some("ua".into()),
+                namespace: Some("team".into()),
+                server: Some("https://a.example:6443".into()),
+                exec_command: Some("fake-plugin".into()),
+            }
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolves_bare_command_and_sets_path() {
+        let dir = tmp_dir("resolve");
+        let exe = make_exe(&dir, "fake-plugin");
+        let mut kc = Kubeconfig::from_yaml(A).unwrap();
+        prepare_exec(&mut kc, &[PathBuf::from("/nonexistent"), dir.clone()]);
+        let exec = exec_of(&kc, "ua");
+        assert_eq!(exec.command.as_deref(), exe.to_str());
+        let env = exec.env.unwrap();
+        let path = env
+            .iter()
+            .find(|e| e.get("name").map(String::as_str) == Some("PATH"))
+            .and_then(|e| e.get("value"))
+            .unwrap();
+        assert!(path.ends_with(dir.to_str().unwrap()), "{path}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn missing_command_left_unchanged() {
+        let mut kc = Kubeconfig::from_yaml(A).unwrap();
+        prepare_exec(&mut kc, &[PathBuf::from("/nonexistent")]);
+        assert_eq!(exec_of(&kc, "ua").command.as_deref(), Some("fake-plugin"));
+    }
+
+    #[test]
+    fn existing_path_env_is_kept() {
+        let mut exec = ExecConfig {
+            command: Some("/abs/plugin".into()),
+            env: Some(vec![HashMap::from([
+                ("name".to_owned(), "PATH".to_owned()),
+                ("value".to_owned(), "/custom".to_owned()),
+            ])]),
+            ..Default::default()
+        };
+        let joined = OsString::from("/x:/y");
+        prepare_one(&mut exec, &[], Some(&joined));
+        assert_eq!(exec.command.as_deref(), Some("/abs/plugin"));
+        let env = exec.env.unwrap();
+        assert_eq!(env.len(), 1);
+        assert_eq!(env[0]["value"], "/custom");
+    }
+
+    #[test]
+    fn explain_rewrites_not_found() {
+        let io = std::io::Error::new(std::io::ErrorKind::NotFound, "No such file");
+        let err = anyhow::Error::new(io).context("creating client");
+        let exec = AuthKind::Exec("gke-gcloud-auth-plugin".into());
+        let msg = format!("{:#}", explain(err, &exec));
+        assert!(
+            msg.starts_with("auth plugin `gke-gcloud-auth-plugin` not found"),
+            "{msg}"
+        );
+
+        let other = anyhow::anyhow!("connection refused");
+        let msg = format!("{:#}", explain(other, &AuthKind::Exec("aws".into())));
+        assert_eq!(msg, "connection refused");
+    }
+
+    fn api_error(code: u16) -> anyhow::Error {
+        let status = kube::core::Status::failure("Unauthorized", "Unauthorized").with_code(code);
+        anyhow::Error::new(kube::Error::Api(Box::new(status)))
+    }
+
+    #[test]
+    fn explain_unauthorized_hints_at_issuer() {
+        let msg = format!("{:#}", explain(api_error(401), &AuthKind::Oidc));
+        assert!(
+            msg.starts_with("API server rejected the token (401)"),
+            "{msg}"
+        );
+        assert!(msg.contains("--oidc-issuer-url"), "{msg}");
+        let msg = format!("{:#}", explain(api_error(401), &AuthKind::Other));
+        assert!(
+            msg.starts_with("API server rejected the credentials (401)"),
+            "{msg}"
+        );
+        let msg = format!("{:#}", explain(api_error(403), &AuthKind::Oidc));
+        assert!(!msg.contains("401"), "{msg}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explain_exec_failure_drops_stdout() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let out = std::process::Output {
+            status: std::process::ExitStatus::from_raw(256),
+            stdout: b"secret-token".to_vec(),
+            stderr: b"error: oidc: refresh token expired\n".to_vec(),
+        };
+        let err = anyhow::Error::new(kube::Error::Auth(kube::client::AuthError::AuthExecRun {
+            cmd: "kubelogin".into(),
+            out: Box::new(out),
+        }));
+        let msg = format!(
+            "{:#}",
+            explain(err, &AuthKind::Exec("/usr/bin/kubelogin".into()))
+        );
+        assert_eq!(
+            msg,
+            "auth plugin `kubelogin` failed: error: oidc: refresh token expired"
+        );
+    }
+
+    #[test]
+    fn auth_kinds() {
+        let kc = Kubeconfig::from_yaml(&format!("{A}\n---\n{B}\n---\n{OIDC}")).unwrap();
+        assert_eq!(auth_kind(&kc, "a"), AuthKind::Exec("fake-plugin".into()));
+        assert_eq!(auth_kind(&kc, "b"), AuthKind::Other);
+        assert_eq!(auth_kind(&kc, "o"), AuthKind::Oidc);
+        assert_eq!(auth_kind(&kc, "missing"), AuthKind::Other);
+    }
+
+    #[test]
+    fn raw_source_merges_documents() {
+        let kc = read_source(&Source::Raw(format!("{A}\n---\n{B}"))).unwrap();
+        let names: Vec<_> = kc.contexts.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["a", "b"]);
+    }
+
+    #[test]
+    fn source_without_contexts_is_rejected() {
+        let err = read_source(&Source::Raw("apiVersion: v1\nkind: Config\n".into())).unwrap_err();
+        assert_eq!(format!("{err:#}"), "no contexts in pasted kubeconfig");
+    }
+
+    #[test]
+    fn folder_source_skips_hidden_and_invalid_files() {
+        let dir = tmp_dir("folder");
+        std::fs::write(dir.join("b.yaml"), B).unwrap();
+        std::fs::write(dir.join("a.yaml"), A).unwrap();
+        std::fs::write(dir.join("notes.txt"), "not: [a kubeconfig").unwrap();
+        std::fs::write(
+            dir.join(".hidden"),
+            A.replace("name: a\n", "name: hidden\n"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let kc = read_source(&Source::Folder(dir)).unwrap();
+        let names: Vec<_> = kc.contexts.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["a", "b"]);
+
+        let empty = tmp_dir("folder-empty");
+        let err = read_source(&Source::Folder(empty)).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("no kubeconfig files"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn failing_sources_are_skipped_with_a_warning() {
+        let dir = tmp_dir("assemble");
+        std::fs::write(dir.join("b.yaml"), B).unwrap();
+        let pasted = dir.join("pasted");
+        std::fs::create_dir_all(&pasted).unwrap();
+        std::fs::write(pasted.join("p.yaml"), A.replace("name: a\n", "name: p\n")).unwrap();
+        let missing = dir.join("gone.yaml");
+        let loaded = assemble(
+            Err(KubeconfigError::FindPath),
+            &[
+                Source::File(missing.clone()),
+                Source::File(dir.join("b.yaml")),
+            ],
+            Some(&pasted),
+        );
+        let names: Vec<_> = loaded.contexts.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["b", "p"]);
+        assert_eq!(loaded.current, None);
+        assert_eq!(loaded.warnings.len(), 1);
+        assert!(
+            loaded.warnings[0].contains(&missing.display().to_string()),
+            "{:?}",
+            loaded.warnings
+        );
+    }
+
+    #[test]
+    fn missing_pasted_dir_is_silent() {
+        let loaded = assemble(
+            Kubeconfig::from_yaml(A),
+            &[],
+            Some(Path::new("/nonexistent/orlens-pasted")),
+        );
+        assert_eq!(loaded.current.as_deref(), Some("a"));
+        assert_eq!(loaded.warnings, Vec::<String>::new());
+    }
+}

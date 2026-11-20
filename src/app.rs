@@ -1,0 +1,1590 @@
+use std::cell::Cell;
+use std::collections::{BTreeSet, HashMap};
+use std::rc::Rc;
+use std::time::Duration;
+
+use anyhow::Result;
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_kit::component::dialog::{DialogAction, DialogClose, DialogFooter};
+use gpui_kit::component::input::{InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel, v_resizable};
+use gpui_kit::component::searchable_list::SearchableVec;
+use gpui_kit::component::select::{SelectEvent, SelectState};
+use gpui_kit::component::table::TableEvent;
+use gpui_kit::component::{IndexPath, TitleBar, WindowExt as _};
+#[allow(unused_imports)]
+use gpui_kit::component::{Sizable as _, StyledExt as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use crate::backend::clients::{KubeconfigSummary, Logins};
+use crate::backend::discovery::{self, API_NAV_PREFIX, ApiResourceInfo};
+use crate::backend::kubeconfig::{ContextInfo, Source};
+use crate::backend::namespaces::{self, NsEvent};
+use crate::backend::overview::WarningTarget;
+use crate::backend::sections::CompiledSection;
+use crate::backend::store::{Uid, demo};
+use crate::backend::{Backend, StreamGuard, bridge, stats};
+use crate::settings::{AppSettings, WindowGeometry};
+use crate::ui::clusters::ContextsList;
+use crate::ui::dock_layout::{DockLayout, Pane};
+use crate::ui::guard;
+use crate::ui::keymap::{DoubleShift, KeymapErrors};
+use crate::ui::kubeconfig_manager::KubeconfigManager;
+use crate::ui::logs::LogTab;
+use crate::ui::overview::{OverviewEvent, OverviewPage};
+use crate::ui::port_forwards::{self, PortForward};
+use crate::ui::resource_table::{Extra, ResourceView, builtin_nav, each_table, nav_namespaced};
+use crate::ui::terminal::ShellTab;
+use crate::ui::yaml_edit::{YamlEditTab, YamlTab};
+use crate::ui::{
+    actions, bottom_dock, commands, details, hotbar, main_area, sidebar, status_bar, theme::tokens,
+};
+
+/// How often the active context is re-probed to notice lost connections.
+const HEARTBEAT: Duration = Duration::from_secs(30);
+/// How long the window must stay put before its geometry is saved.
+const BOUNDS_SAVE_DELAY: Duration = Duration::from_millis(500);
+
+/// Connection state of a context, as last reported by the backend.
+#[derive(Clone)]
+pub enum ConnState {
+    Connecting,
+    /// The exec auth plugin waits for an interactive login; holds the URL
+    /// it printed, if any.
+    WaitingForLogin(Option<String>),
+    /// Connected; holds the API server's git version.
+    Connected(String),
+    Error(String),
+}
+
+/// Contexts from the kubeconfig.
+pub enum Contexts {
+    Loading,
+    Loaded(Vec<ContextInfo>),
+    Error(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DockTab {
+    Yaml,
+    /// The YAML editor tab with this id.
+    YamlEdit(u64),
+    /// The log tab with this id.
+    Logs(u64),
+    /// The shell tab with this id.
+    Shell(u64),
+}
+
+/// An object to select once the view that lists it (nav id `nav`) has
+/// loaded: by uid, else by namespace and name.
+pub struct PendingReveal {
+    nav: SharedString,
+    uid: Option<Uid>,
+    namespace: String,
+    name: String,
+}
+
+/// The selected row's full object, fetched on demand while the drawer is open.
+pub enum FullObject {
+    Loading,
+    Loaded(Box<Extra>),
+    Error(String),
+}
+
+pub struct AppShell {
+    pub contexts: Contexts,
+    /// Context the UI is showing; `None` until the kubeconfig is loaded.
+    pub active_context: Option<SharedString>,
+    /// Status of every context probed this session.
+    pub conn: HashMap<SharedString, ConnState>,
+    /// Contexts waiting for an interactive login, as the backend reports them.
+    logins: Logins,
+    /// State of each context in `logins` from before its login, restored
+    /// when the login ends.
+    pre_login: HashMap<SharedString, ConnState>,
+    /// Feeds `logins`; dropping it stops the subscription.
+    _login_watch: (Task<()>, StreamGuard),
+    pub context_select: Entity<SelectState<SearchableVec<String>>>,
+    /// The list of all contexts (the hotbar's first button).
+    pub contexts_list: ContextsList,
+    /// Nav id of the selected item (static label, or `ApiResourceInfo::nav_id`).
+    pub nav_selected: SharedString,
+    /// Title shown above the resource table.
+    pub nav_title: SharedString,
+    /// Static groups the user collapsed (open by default).
+    pub nav_collapsed: Vec<SharedString>,
+    /// Discovered API groups the user expanded (collapsed by default).
+    pub nav_expanded: Vec<SharedString>,
+    /// Discovery result for the active cluster.
+    pub api_resources: ApiResources,
+    /// The `[[sections]]` of settings.toml, compiled.
+    pub custom_sections: Vec<CompiledSection>,
+    /// `None` = all namespaces.
+    pub namespace: Option<String>,
+    pub namespace_select: Entity<SelectState<SearchableVec<String>>>,
+    /// Namespace names of the active context, kept live by `ns_watch`.
+    namespaces: BTreeSet<String>,
+    /// Namespace watch of the active context; dropping it stops the watch.
+    ns_watch: Option<(Task<()>, StreamGuard)>,
+    _subscriptions: Vec<Subscription>,
+    pub search: Entity<InputState>,
+    /// Row shown in the details drawer: the table's cursor row.
+    pub selected_row: Option<Uid>,
+    /// Live table for the selected nav item; dropping it stops the watch.
+    pub view: ResourceView,
+    /// Subscriptions to `view`'s table, replaced with it.
+    view_subs: Vec<Subscription>,
+    /// The Workloads Overview or Cluster page, when one is open; dropping
+    /// it stops its watches.
+    pub overview: Option<OverviewPage>,
+    overview_sub: Option<Subscription>,
+    /// An object an overview page asked to show, selected once its view
+    /// has loaded.
+    pending_reveal: Option<PendingReveal>,
+    /// Frame-time HUD, enabled with `ORLENS_FPS=1`.
+    show_fps: bool,
+    pub full_object: FullObject,
+    full_object_task: Task<()>,
+    /// Whether the drawer shows Secret values; reset whenever it changes row.
+    pub reveal_secret: bool,
+    pub dock_open: bool,
+    /// Which pane each dock tab sits in and which tab each shows.
+    pub dock: DockLayout,
+    /// The dock's YAML tab.
+    pub yaml: YamlTab,
+    /// Pod logs open in the dock, one tab each, in opening order.
+    pub logs: Vec<LogTab>,
+    /// Objects open in YAML editor tabs, in opening order.
+    pub yaml_edits: Vec<YamlEditTab>,
+    /// Shells open in the dock, one tab each, in opening order.
+    pub shells: Vec<ShellTab>,
+    /// Active port forwards, in starting order; they survive context switches.
+    pub port_forwards: Vec<PortForward>,
+    /// Id of the last editor, log or shell tab opened.
+    pub next_tab_id: u64,
+    /// Width of each dock pane's tab bar at the last frame; object tab
+    /// labels shorten to share it.
+    pub dock_bar_width: [Rc<Cell<Pixels>>; 2],
+    /// Divider states, kept so their sizes can be saved.
+    pub sidebar_split: Entity<ResizableState>,
+    pub dock_split: Entity<ResizableState>,
+    /// The divider between the dock's two panes.
+    pub dock_panes: Entity<ResizableState>,
+    /// Saves the window geometry once it stops changing.
+    bounds_save: Task<()>,
+    /// The root element's focus, so app shortcuts work before anything
+    /// else is focused.
+    focus: FocusHandle,
+    /// Tracks Shift taps for Search Everywhere.
+    pub double_shift: DoubleShift,
+    kubeconfig_task: Task<()>,
+    conn_task: Task<()>,
+    discovery_task: Task<()>,
+    /// Starts a discovered resource's view once its columns are known.
+    view_task: Task<()>,
+    heartbeat: Task<()>,
+    /// Watch count and memory shown in the status bar.
+    pub status: StatusStats,
+    /// Refreshes `status` every [`STATUS_REFRESH`].
+    _status_task: Task<()>,
+}
+
+/// Process numbers for the status bar, sampled on a timer.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub struct StatusStats {
+    pub watches: usize,
+    pub resident_bytes: Option<u64>,
+}
+
+impl StatusStats {
+    fn sample() -> Self {
+        Self {
+            watches: stats::active_watches(),
+            resident_bytes: stats::resident_bytes(),
+        }
+    }
+}
+
+/// How often the status bar's watch count and memory are re-read.
+const STATUS_REFRESH: Duration = Duration::from_secs(2);
+
+/// Re-sample [`StatusStats`], re-rendering only when they changed.
+fn status_refresh(cx: &Context<AppShell>) -> Task<()> {
+    cx.spawn(async move |this, cx| {
+        loop {
+            cx.background_executor().timer(STATUS_REFRESH).await;
+            let next = StatusStats::sample();
+            let alive = this.update(cx, |this, cx| {
+                if this.status != next {
+                    this.status = next;
+                    cx.notify();
+                }
+            });
+            if alive.is_err() {
+                break;
+            }
+        }
+    })
+}
+
+pub enum ApiResources {
+    /// No context is active.
+    Idle,
+    Loading,
+    Loaded(Vec<ApiResourceInfo>),
+    Error(String),
+}
+
+impl AppShell {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let search =
+            cx.new(|cx| InputState::new(window, cx).placeholder(filter_placeholder("Pods")));
+        let yaml = YamlTab::new(window, cx);
+        let namespace_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(ns_items(&BTreeSet::new(), None)),
+                Some(IndexPath::default()),
+                window,
+                cx,
+            )
+            .searchable(true)
+        });
+        let ns_sub = cx.subscribe_in(
+            &namespace_select,
+            window,
+            |this, _, ev: &SelectEvent<SearchableVec<String>>, window, cx| {
+                let SelectEvent::Confirm(value) = ev;
+                let ns = value.clone().filter(|v| v != main_area::ALL_NAMESPACES);
+                if ns != this.namespace {
+                    this.namespace = ns;
+                    // Cluster-scoped views don't depend on the namespace.
+                    if this.view_namespaced() {
+                        this.restart_watch(window, cx);
+                    }
+                }
+            },
+        );
+        let search_sub = cx.subscribe(&search, |this, input, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                let query = input.read(cx).value().to_string();
+                this.view.set_query(&query, cx);
+            }
+        });
+        let (context_select, ctx_sub) = Self::context_selector(window, cx);
+        let bounds_sub = Self::init_persistence(window, cx);
+        let layout = AppSettings::get(cx).layout.clone();
+        let mut shell = Self {
+            contexts: Contexts::Loading,
+            active_context: None,
+            conn: HashMap::new(),
+            logins: Logins::new(),
+            pre_login: HashMap::new(),
+            _login_watch: Self::watch_logins(cx),
+            context_select,
+            contexts_list: ContextsList::new(window, cx),
+            nav_selected: "Pods".into(),
+            nav_title: "Pods".into(),
+            nav_collapsed: layout.nav_collapsed.into_iter().map(Into::into).collect(),
+            nav_expanded: vec![],
+            api_resources: ApiResources::Idle,
+            custom_sections: Vec::new(),
+            namespace: None,
+            namespace_select,
+            namespaces: BTreeSet::new(),
+            ns_watch: None,
+            _subscriptions: vec![ns_sub, ctx_sub, search_sub, bounds_sub],
+            search,
+            selected_row: None,
+            view: ResourceView::None,
+            view_subs: Vec::new(),
+            overview: None,
+            overview_sub: None,
+            pending_reveal: None,
+            show_fps: std::env::var_os("ORLENS_FPS").is_some_and(|v| v != "0"),
+            full_object: FullObject::Loading,
+            full_object_task: Task::ready(()),
+            reveal_secret: false,
+            dock_open: layout.dock_open,
+            dock: DockLayout::default(),
+            yaml,
+            logs: Vec::new(),
+            yaml_edits: Vec::new(),
+            shells: Vec::new(),
+            port_forwards: Vec::new(),
+            next_tab_id: 0,
+            dock_bar_width: [Rc::new(Cell::new(px(0.))), Rc::new(Cell::new(px(0.)))],
+            sidebar_split: cx.new(|_| ResizableState::default()),
+            dock_split: cx.new(|_| ResizableState::default()),
+            dock_panes: cx.new(|_| ResizableState::default()),
+            bounds_save: Task::ready(()),
+            focus: cx.focus_handle(),
+            double_shift: DoubleShift::default(),
+            kubeconfig_task: Task::ready(()),
+            conn_task: Task::ready(()),
+            discovery_task: Task::ready(()),
+            view_task: Task::ready(()),
+            heartbeat: Task::ready(()),
+            status: StatusStats::sample(),
+            _status_task: status_refresh(cx),
+        };
+        shell.focus.focus(window, cx);
+        shell.compile_sections(window, cx);
+        shell.reload_kubeconfig(window, cx);
+        shell.restart_watch(window, cx);
+        shell
+    }
+
+    /// The sidebar's context picker, and the subscription that opens the
+    /// context picked in it.
+    fn context_selector(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Entity<SelectState<SearchableVec<String>>>, Subscription) {
+        let select = cx.new(|cx| {
+            SelectState::new(SearchableVec::new(Vec::<String>::new()), None, window, cx)
+                .searchable(true)
+        });
+        let sub = cx.subscribe_in(
+            &select,
+            window,
+            |this, _, ev: &SelectEvent<SearchableVec<String>>, window, cx| {
+                if let SelectEvent::Confirm(Some(name)) = ev {
+                    this.pick_context(name.clone().into(), window, cx);
+                }
+            },
+        );
+        (select, sub)
+    }
+
+    /// (Re)read the kubeconfig and loaded sources. Keeps the active context if
+    /// it still exists, otherwise opens the default kubeconfig's current (or
+    /// first) context; with no default kubeconfig nothing is opened.
+    pub fn reload_kubeconfig(&mut self, window: &Window, cx: &Context<Self>) {
+        let load = Backend::global(cx).request(async |pool| pool.load_kubeconfig().await);
+        self.kubeconfig_task = cx.spawn_in(window, async move |this, cx| {
+            let res = load.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.on_kubeconfig_loaded(res, window, cx);
+                cx.notify();
+            });
+        });
+    }
+
+    pub fn on_kubeconfig_loaded(
+        &mut self,
+        res: Result<KubeconfigSummary>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let summary = match res {
+            Ok(s) => s,
+            Err(e) => {
+                self.contexts = Contexts::Error(format!("{e:#}"));
+                return;
+            }
+        };
+        if !summary.warnings.is_empty() {
+            window.push_notification(
+                Notification::warning(summary.warnings.join("\n"))
+                    .title("Some kubeconfigs were skipped"),
+                cx,
+            );
+        }
+        let names: Vec<String> = summary.contexts.iter().map(|c| c.name.clone()).collect();
+        let keep = self
+            .active_context
+            .clone()
+            .filter(|a| names.iter().any(|n| n == a.as_ref()));
+        // A reload (e.g. a kubeconfig loaded from the contexts list) leaves
+        // the list open; the first load closes it on the current context.
+        let list_open = self.contexts_list.open && keep.is_some();
+        let target = keep.or_else(|| summary.current.map(Into::into));
+        // Clients were rebuilt, so every old status is stale.
+        self.conn.clear();
+        self.context_select.update(cx, |s, cx| {
+            s.set_items(SearchableVec::new(names), window, cx);
+        });
+        self.contexts = Contexts::Loaded(summary.contexts);
+        match target {
+            Some(name) => self.switch_context(name, window, cx),
+            None => self.clear_active_context(window, cx),
+        }
+        self.contexts_list.open |= list_open;
+    }
+
+    /// Show no cluster: stop probing and watching and empty the main area.
+    fn clear_active_context(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_yaml_edits(None, cx);
+        self.close_logs(None, cx);
+        self.close_shells(None, cx);
+        self.active_context = None;
+        self.api_resources = ApiResources::Idle;
+        self.conn_task = Task::ready(());
+        self.discovery_task = Task::ready(());
+        self.heartbeat = Task::ready(());
+        self.namespace = None;
+        self.ns_watch = None;
+        self.namespaces.clear();
+        self.refresh_ns_items(window, cx);
+        self.context_select.update(cx, |s, cx| {
+            s.set_selected_index(None, window, cx);
+        });
+        self.restart_watch(window, cx);
+    }
+
+    /// Ask for kubeconfig files (or one folder of them) and load them.
+    pub fn pick_kubeconfig(&mut self, folder: bool, window: &Window, cx: &Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: !folder,
+            directories: folder,
+            multiple: !folder,
+            prompt: Some("Load".into()),
+        });
+        self.kubeconfig_task = cx.spawn_in(window, async move |this, cx| {
+            let picked = match paths.await {
+                Ok(Ok(Some(p))) => p,
+                Ok(Ok(None)) | Err(_) => return,
+                Ok(Err(e)) => {
+                    let _ = this.update_in(cx, |_, window, cx| {
+                        notify_error(format!("Cannot open file picker: {e:#}"), window, cx);
+                    });
+                    return;
+                }
+            };
+            let sources = picked
+                .into_iter()
+                .map(|p| {
+                    if folder {
+                        Source::Folder(p)
+                    } else {
+                        Source::File(p)
+                    }
+                })
+                .collect();
+            let _ = this.update_in(cx, |this, window, cx| this.add_sources(sources, window, cx));
+        });
+    }
+
+    /// Open the dialog listing loaded kubeconfigs, with a remove action each.
+    pub fn manage_kubeconfigs(window: &mut Window, cx: &mut Context<Self>) {
+        let shell = cx.entity().downgrade();
+        let manager = cx.new(|cx| KubeconfigManager::new(shell, cx));
+        window.open_dialog(cx, move |dialog, _, _| {
+            dialog
+                .title("Loaded kubeconfigs")
+                .w(px(640.))
+                .child(manager.clone())
+        });
+    }
+
+    /// Open a dialog to paste kubeconfig YAML.
+    pub fn paste_kubeconfig(window: &mut Window, cx: &mut Context<Self>) {
+        let text = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(16)
+                .placeholder("apiVersion: v1\nkind: Config\n…")
+        });
+        let shell = cx.entity().downgrade();
+        let first = Cell::new(true);
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if first.replace(false) {
+                text.focus_handle(cx).focus(window, cx);
+            }
+            let (on_ok_text, on_ok_shell) = (text.clone(), shell.clone());
+            dialog
+                .title("Paste kubeconfig")
+                .w(px(640.))
+                .child(Textarea::new(&text).font_family(tokens(cx).font_mono))
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            DialogClose::new()
+                                .child(Button::new("cancel").label("Cancel").outline()),
+                        )
+                        .child(
+                            DialogAction::new().child(Button::new("load").primary().label("Load")),
+                        ),
+                )
+                .on_ok(move |_, window, cx| {
+                    let yaml = on_ok_text.read(cx).value().to_string();
+                    if yaml.trim().is_empty() {
+                        return false;
+                    }
+                    let _ = on_ok_shell.update(cx, |this, cx| {
+                        this.add_sources(vec![Source::Raw(yaml)], window, cx);
+                    });
+                    true
+                })
+        });
+    }
+
+    /// Load `sources` on top of the kubeconfig. Errors leave the contexts as they were.
+    fn add_sources(&mut self, sources: Vec<Source>, window: &Window, cx: &Context<Self>) {
+        let before = match &self.contexts {
+            Contexts::Loaded(list) => list.len(),
+            _ => 0,
+        };
+        let load = Backend::global(cx).request(async move |pool| pool.add_sources(sources).await);
+        self.kubeconfig_task = cx.spawn_in(window, async move |this, cx| {
+            let res = load.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                match res {
+                    Ok(summary) => {
+                        let added = summary.contexts.len().saturating_sub(before);
+                        let msg = match added {
+                            0 => "No new contexts (names already loaded)".to_owned(),
+                            1 => "Loaded 1 context".to_owned(),
+                            n => format!("Loaded {n} contexts"),
+                        };
+                        window.push_notification(Notification::success(msg), cx);
+                        this.on_kubeconfig_loaded(Ok(summary), window, cx);
+                    }
+                    Err(e) => notify_error(format!("{e:#}"), window, cx),
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    /// The user picked context `name` in the selector. Edits in other
+    /// contexts would be dropped, so that asks first and puts the selector
+    /// back if the user keeps them.
+    pub fn pick_context(
+        &mut self,
+        name: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_context.as_ref() == Some(&name) {
+            return;
+        }
+        // Clean edits just close with the switch.
+        if !self.dirty_yaml_edits(Some(&name), cx).is_empty() {
+            let previous = self.active_context.clone();
+            let keep = name.to_string();
+            self.confirm_discard_edits(Some(&keep), window, cx, move |this, window, cx| {
+                this.switch_context(name.clone(), window, cx);
+            });
+            if let Some(prev) = previous {
+                self.context_select.update(cx, |s, cx| {
+                    s.set_selected_value(&prev.to_string(), window, cx);
+                });
+            }
+            return;
+        }
+        self.switch_context(name, window, cx);
+    }
+
+    /// Show the list of all contexts in the main pane.
+    pub fn open_clusters(&mut self, cx: &mut Context<Self>) {
+        self.contexts_list.open = true;
+        cx.notify();
+    }
+
+    /// Open context `name` from the hotbar or the contexts list: switch to
+    /// it, or just leave the list if it is already active.
+    pub fn open_context(
+        &mut self,
+        name: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_context.as_ref() == Some(&name) {
+            self.contexts_list.open = false;
+            cx.notify();
+        } else {
+            self.pick_context(name, window, cx);
+        }
+    }
+
+    /// Make `name` the active context: reset per-cluster view state, probe the
+    /// API server, then run discovery once it answers.
+    pub fn switch_context(
+        &mut self,
+        name: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.contexts_list.open = false;
+        self.close_yaml_edits(Some(&name), cx);
+        self.close_logs(Some(&name), cx);
+        self.close_shells(Some(&name), cx);
+        // A login nobody waits for any more would only time out.
+        if let Some(prev) = self.active_context.clone()
+            && prev != name
+            && self.logins.contains_key(prev.as_ref())
+        {
+            Self::cancel_login(&prev, cx);
+        }
+        self.active_context = Some(name.clone());
+        self.conn.insert(name.clone(), ConnState::Connecting);
+        self.api_resources = ApiResources::Loading;
+        self.nav_expanded.clear();
+        self.namespace = None;
+        self.ns_watch = None;
+        self.namespaces.clear();
+        self.refresh_ns_items(window, cx);
+        // Starts nothing until the probe succeeds, except in demo mode.
+        self.restart_watch(window, cx);
+        if demo::demo_pods().is_some() {
+            self.start_ns_watch(&name, window, cx);
+        }
+        self.namespace_select.update(cx, |s, cx| {
+            s.set_selected_index(Some(IndexPath::default()), window, cx);
+        });
+        self.context_select.update(cx, |s, cx| {
+            if s.selected_value().map(String::as_str) != Some(name.as_ref()) {
+                s.set_selected_value(&name.to_string(), window, cx);
+            }
+        });
+
+        // Probe first, discover after: discovery needs a working client, and
+        // the probe's errors explain auth failures.
+        self.discovery_task = Task::ready(());
+        self.heartbeat = heartbeat(name.clone(), window, cx);
+        let probe = probe(&name, true, cx);
+        self.conn_task = cx.spawn_in(window, async move |this, cx| {
+            let res = probe.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let ok = res.is_ok();
+                this.set_conn(&name, res);
+                if this.active_context.as_ref() == Some(&name) {
+                    if ok {
+                        this.restart_watch(window, cx);
+                        this.start_ns_watch(&name, window, cx);
+                        this.start_discovery(name.clone(), window, cx);
+                    } else {
+                        this.api_resources = ApiResources::Error("cluster not reachable".into());
+                    }
+                }
+                cx.notify();
+            });
+        });
+        cx.notify();
+    }
+
+    /// Drop the cached client and reconnect to the active context.
+    pub fn retry(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(name) = self.active_context.clone() else {
+            return;
+        };
+        let ctx = name.to_string();
+        let invalidate = Backend::global(cx).request(async move |pool| {
+            pool.invalidate(Some(&ctx)).await;
+            Ok(())
+        });
+        self.conn.insert(name.clone(), ConnState::Connecting);
+        self.conn_task = cx.spawn_in(window, async move |this, cx| {
+            let _ = invalidate.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.active_context.as_ref() == Some(&name) {
+                    this.switch_context(name, window, cx);
+                }
+            });
+        });
+        cx.notify();
+    }
+
+    fn set_conn(&mut self, name: &SharedString, res: Result<String>) {
+        let state = match res {
+            Ok(version) => ConnState::Connected(version),
+            Err(e) => ConnState::Error(format!("{e:#}")),
+        };
+        // Shown once the login ends.
+        if self.logins.contains_key(name.as_ref()) {
+            self.pre_login.insert(name.clone(), state);
+            return;
+        }
+        self.conn.insert(name.clone(), state);
+    }
+
+    fn start_discovery(&mut self, name: SharedString, window: &Window, cx: &Context<Self>) {
+        self.api_resources = ApiResources::Loading;
+        let ctx = name.to_string();
+        let discover = Backend::global(cx)
+            .request(async move |pool| discovery::discover(pool.client(Some(&ctx)).await?).await);
+        self.discovery_task = cx.spawn_in(window, async move |this, cx| {
+            let res = discover.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.active_context.as_ref() != Some(&name) {
+                    return;
+                }
+                this.api_resources = match res {
+                    Ok(list) => ApiResources::Loaded(list),
+                    Err(e) => ApiResources::Error(format!("{e:#}")),
+                };
+                // A discovered resource's view waits for discovery to know
+                // what it shows.
+                if this.nav_selected.starts_with(API_NAV_PREFIX) {
+                    this.restart_watch(window, cx);
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    /// The discovered resource behind the selected nav item, if it is one
+    /// and the active cluster serves it.
+    pub fn selected_api_resource(&self) -> Option<&ApiResourceInfo> {
+        let ApiResources::Loaded(list) = &self.api_resources else {
+            return None;
+        };
+        self.nav_selected
+            .starts_with(API_NAV_PREFIX)
+            .then(|| list.iter().find(|r| r.nav_id() == *self.nav_selected))
+            .flatten()
+    }
+
+    /// Whether the selected view is namespaced (unknown views count as
+    /// namespaced).
+    pub fn view_namespaced(&self) -> bool {
+        if self.nav_selected.starts_with(API_NAV_PREFIX) {
+            self.selected_api_resource().is_none_or(|r| r.namespaced)
+        } else if self.nav_selected == port_forwards::NAV_ID {
+            false
+        } else {
+            nav_namespaced(&self.nav_selected)
+        }
+    }
+
+    /// Keep `logins` up to date.
+    fn watch_logins(cx: &Context<Self>) -> (Task<()>, StreamGuard) {
+        let (rx, guard) = Backend::global(cx).stream(|pool| pool.login_states());
+        let task = bridge::spawn_batched(cx, rx, |this: &mut Self, batch, _| {
+            if let Some(logins) = batch.into_iter().last() {
+                this.on_logins(logins);
+            }
+        });
+        (task, guard)
+    }
+
+    /// Stop `name`'s interactive login; its connect then fails until Retry.
+    pub fn cancel_login(name: &SharedString, cx: &App) {
+        let ctx = name.to_string();
+        let cancel = Backend::global(cx).request(async move |pool| {
+            pool.cancel_login(&ctx);
+            Ok(())
+        });
+        cx.background_executor()
+            .spawn(async move {
+                let _ = cancel.await;
+            })
+            .detach();
+    }
+
+    /// Show contexts in `logins` as waiting for login; restore the others'
+    /// state from before their login.
+    fn on_logins(&mut self, logins: Logins) {
+        for (ctx, url) in &logins {
+            let name = SharedString::from(ctx.clone());
+            let prev = self
+                .conn
+                .insert(name.clone(), ConnState::WaitingForLogin(url.clone()));
+            if let Some(prev) = prev.filter(|p| !matches!(p, ConnState::WaitingForLogin(_))) {
+                self.pre_login.insert(name, prev);
+            }
+        }
+        let ended: Vec<SharedString> = self
+            .conn
+            .iter()
+            .filter(|(n, s)| {
+                matches!(s, ConnState::WaitingForLogin(_)) && !logins.contains_key(n.as_ref())
+            })
+            .map(|(n, _)| n.clone())
+            .collect();
+        for name in ended {
+            let state = self
+                .pre_login
+                .remove(&name)
+                .unwrap_or(ConnState::Connecting);
+            self.conn.insert(name, state);
+        }
+        self.pre_login
+            .retain(|n, _| logins.contains_key(n.as_ref()));
+        self.logins = logins;
+    }
+
+    /// Connection state of the active context.
+    pub fn active_conn(&self) -> Option<&ConnState> {
+        self.active_context.as_ref().and_then(|n| self.conn.get(n))
+    }
+
+    pub fn select_nav(
+        &mut self,
+        id: SharedString,
+        title: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let changed = self.nav_selected != id;
+        self.contexts_list.open = false;
+        self.nav_selected = id;
+        self.nav_title = title;
+        if changed {
+            let placeholder = filter_placeholder(&self.nav_title);
+            self.search
+                .update(cx, |s, cx| s.set_placeholder(placeholder, window, cx));
+            self.restart_watch(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Start keeping `namespaces` in sync with context `name`. In demo mode
+    /// the synthetic namespaces are used instead.
+    fn start_ns_watch(&mut self, name: &SharedString, window: &mut Window, cx: &mut Context<Self>) {
+        if demo::demo_pods().is_some() {
+            self.ns_watch = None;
+            self.namespaces = demo::demo_namespaces().into_iter().collect();
+            self.refresh_ns_items(window, cx);
+            return;
+        }
+        if self.ns_watch.is_some() {
+            return;
+        }
+        let ctx = name.to_string();
+        let (rx, guard) =
+            Backend::global(cx).stream(move |pool| namespaces::watch_namespaces(pool, ctx));
+        let task =
+            bridge::spawn_batched_in(cx, window, rx, |this: &mut Self, batch, window, cx| {
+                this.apply_ns_events(batch);
+                this.refresh_ns_items(window, cx);
+            });
+        self.ns_watch = Some((task, guard));
+    }
+
+    fn apply_ns_events(&mut self, batch: Vec<NsEvent>) {
+        for ev in batch {
+            match ev {
+                NsEvent::Reset(names) => self.namespaces = names.into_iter().collect(),
+                NsEvent::Add(n) => {
+                    self.namespaces.insert(n);
+                }
+                NsEvent::Remove(n) => {
+                    self.namespaces.remove(&n);
+                }
+                // E.g. RBAC forbids listing namespaces: offer the context's
+                // default namespace, so the view can still be scoped to it.
+                NsEvent::Error(_) if self.namespaces.is_empty() => {
+                    self.namespaces.extend(self.context_default_namespace());
+                }
+                NsEvent::Error(_) => {}
+            }
+        }
+    }
+
+    /// The active context's namespace from the kubeconfig, if set.
+    fn context_default_namespace(&self) -> Option<String> {
+        let Contexts::Loaded(list) = &self.contexts else {
+            return None;
+        };
+        let active = self.active_context.as_deref()?;
+        list.iter().find(|c| c.name == active)?.namespace.clone()
+    }
+
+    /// Push `namespaces` into the selector, keeping the current selection.
+    fn refresh_ns_items(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let items = ns_items(&self.namespaces, self.namespace.as_deref());
+        self.namespace_select.update(cx, |s, cx| {
+            s.set_items(SearchableVec::new(items), window, cx);
+        });
+    }
+
+    /// (Re)start the watch for the current nav item, context and namespace.
+    /// The previous watch is dropped first, so only the open view is watched.
+    pub fn restart_watch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_selection(window, cx);
+        self.view = ResourceView::None;
+        self.view_subs.clear();
+        self.view_task = Task::ready(());
+        self.overview = None;
+        self.overview_sub = None;
+        let connected = matches!(self.active_conn(), Some(ConnState::Connected(_)));
+        // Demo mode needs no cluster.
+        let ctx = (connected || demo::demo_pods().is_some())
+            .then(|| self.active_context.clone().unwrap_or_default());
+        if let Some(ctx) = ctx {
+            let ns = self.namespace.clone().filter(|_| self.view_namespaced());
+            if self.nav_selected.starts_with(API_NAV_PREFIX) {
+                // Until discovery has loaded (or if the cluster doesn't serve
+                // the resource) there is nothing to show.
+                if let Some(info) = self.selected_api_resource().cloned() {
+                    self.start_dynamic_view(info, ctx.to_string(), ns, window, cx);
+                }
+            } else if OverviewPage::is_page(&self.nav_selected) {
+                // Overview pages need a cluster, even in demo mode.
+                if self.active_context.is_some() {
+                    let nav = self.nav_selected.clone();
+                    if let Some((page, sub)) =
+                        OverviewPage::start(&nav, &ctx, ns.as_deref(), window, cx)
+                    {
+                        self.overview = Some(page);
+                        self.overview_sub = Some(sub);
+                    }
+                }
+            } else {
+                let view = ResourceView::start(&self.nav_selected, &ctx, ns.as_deref(), window, cx);
+                self.set_view(view, window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Read the extra columns of `info` (CRD printer columns, or the server's
+    /// Table columns), then start its table.
+    /// Superseded by the next [`Self::restart_watch`], which drops the task.
+    fn start_dynamic_view(
+        &mut self,
+        info: ApiResourceInfo,
+        ctx: String,
+        ns: Option<String>,
+        window: &Window,
+        cx: &Context<Self>,
+    ) {
+        let lookup = {
+            let (ctx, info, ns) = (ctx.clone(), info.clone(), ns.clone());
+            Backend::global(cx).request(async move |pool| {
+                let client = pool.client(Some(&ctx)).await?;
+                Ok(discovery::printer_columns(client, &info, ns.as_deref()).await)
+            })
+        };
+        self.view_task = cx.spawn_in(window, async move |this, cx| {
+            let cols = lookup.await.unwrap_or_default();
+            let _ = this.update_in(cx, |this, window, cx| {
+                let view =
+                    ResourceView::start_dynamic(&info, cols, &ctx, ns.as_deref(), window, cx);
+                this.set_view(view, window, cx);
+                cx.notify();
+            });
+        });
+    }
+
+    /// Show `view`, applying the current filter and following its cursor.
+    fn set_view(&mut self, view: ResourceView, window: &mut Window, cx: &mut Context<Self>) {
+        self.view = view;
+        let query = self.search.read(cx).value().to_string();
+        self.view.set_query(&query, cx);
+        self.view_subs = each_table!(&self.view, t => vec![
+            cx.subscribe_in(t, window, |this, _, ev: &TableEvent, window, cx| match ev {
+                TableEvent::SelectRow(_)
+                | TableEvent::DoubleClickedRow(_)
+                | TableEvent::ClearSelection => this.sync_drawer(window, cx),
+                _ => {}
+            }),
+            // Row and selection counts in the top bar; a pending reveal
+            // once the rows have arrived.
+            cx.observe_in(t, window, |this, _, window, cx| {
+                this.try_pending_reveal(window, cx);
+                cx.notify();
+            }),
+        ], Vec::new());
+        self.try_pending_reveal(window, cx);
+    }
+
+    /// Select the object an overview page asked for, once the view lists it.
+    fn try_pending_reveal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Dropped if the user went to another view meanwhile.
+        if self
+            .pending_reveal
+            .as_ref()
+            .is_some_and(|p| p.nav != self.nav_selected)
+        {
+            self.pending_reveal = None;
+        }
+        if self.pending_reveal.is_none() || !self.view.synced(cx) {
+            return;
+        }
+        let Some(p) = self.pending_reveal.take() else {
+            return;
+        };
+        let uid = p
+            .uid
+            .filter(|u| self.view.select_uid(u, cx))
+            .or_else(|| self.view.find_uid(&p.namespace, &p.name, cx));
+        if let Some(uid) = uid {
+            self.reveal_object(&uid, window, cx);
+        }
+    }
+
+    /// Act on a request of an overview page: open a view, or open the view
+    /// listing an object and select it there.
+    pub fn on_overview_event(
+        &mut self,
+        ev: &OverviewEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (nav, title, reveal) = match ev {
+            OverviewEvent::Open(nav) => {
+                self.select_nav((*nav).into(), (*nav).into(), window, cx);
+                return;
+            }
+            OverviewEvent::RevealEvent(uid) => (
+                SharedString::from("Events"),
+                SharedString::from("Events"),
+                PendingReveal {
+                    nav: "Events".into(),
+                    uid: Some(uid.clone()),
+                    namespace: String::new(),
+                    name: String::new(),
+                },
+            ),
+            OverviewEvent::Reveal(WarningTarget::Node(name)) => (
+                "Nodes".into(),
+                "Nodes".into(),
+                PendingReveal {
+                    nav: "Nodes".into(),
+                    uid: None,
+                    namespace: String::new(),
+                    name: name.to_string(),
+                },
+            ),
+            OverviewEvent::Reveal(WarningTarget::Object {
+                kind,
+                api_version,
+                namespace,
+                name,
+                uid,
+            }) => {
+                let group = api_version.rsplit_once('/').map_or("", |(g, _)| g);
+                let found = match &self.api_resources {
+                    ApiResources::Loaded(list) => {
+                        list.iter().find(|r| r.group == group && *r.kind == **kind)
+                    }
+                    _ => None,
+                };
+                let Some(info) = found else {
+                    window.push_notification(
+                        Notification::error(format!(
+                            "Cannot open {kind} {name}: its resource was not discovered"
+                        )),
+                        cx,
+                    );
+                    return;
+                };
+                let (nav, title): (SharedString, SharedString) =
+                    builtin_nav(&info.group, &info.plural).map_or_else(
+                        || (info.nav_id().into(), sidebar::api_title(info).into()),
+                        |n| (n.into(), n.into()),
+                    );
+                (
+                    nav.clone(),
+                    title,
+                    PendingReveal {
+                        nav,
+                        uid: uid.clone(),
+                        namespace: namespace.to_string(),
+                        name: name.to_string(),
+                    },
+                )
+            }
+        };
+        // The object must be in the listed namespaces.
+        if self
+            .namespace
+            .as_deref()
+            .is_some_and(|ns| !reveal.namespace.is_empty() && ns != reveal.namespace)
+        {
+            self.namespace = None;
+            self.namespace_select.update(cx, |s, cx| {
+                s.set_selected_value(&main_area::ALL_NAMESPACES.to_owned(), window, cx);
+            });
+        }
+        self.pending_reveal = Some(reveal);
+        if self.nav_selected == nav {
+            self.restart_watch(window, cx);
+        } else {
+            self.select_nav(nav, title, window, cx);
+        }
+    }
+
+    /// Point the details drawer at the table's cursor row.
+    pub fn sync_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.view.cursor(cx) {
+            Some(uid) if self.selected_row.as_ref() != Some(&uid) => {
+                self.open_drawer(uid, window, cx);
+            }
+            Some(_) => {}
+            None => self.close_drawer(window, cx),
+        }
+    }
+
+    /// Copy the selected rows' names to the clipboard.
+    pub fn copy_selection(&self, qualified: bool, cx: &Context<Self>) {
+        if let Some(text) = self.view.copy_selection(qualified, cx) {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    /// Show `uid` in the drawer, fetching its full object.
+    pub fn open_drawer(&mut self, uid: Uid, window: &mut Window, cx: &mut Context<Self>) {
+        let fetch = self
+            .active_context
+            .as_ref()
+            .and_then(|ctx| self.view.fetch_extra(&uid, ctx, cx));
+        self.selected_row = Some(uid);
+        self.full_object = FullObject::Loading;
+        self.reveal_secret = false;
+        self.refresh_yaml(window, cx);
+        self.full_object_task = fetch.map_or_else(
+            || Task::ready(()),
+            |fut| {
+                bridge::spawn_request_in(cx, window, fut, |this: &mut Self, res, window, cx| {
+                    this.full_object = match res {
+                        Ok(extra) => FullObject::Loaded(Box::new(extra)),
+                        Err(e) => FullObject::Error(format!("{e:#}")),
+                    };
+                    this.refresh_yaml(window, cx);
+                })
+            },
+        );
+        cx.notify();
+    }
+
+    /// Ask to delete the selected objects, then delete them.
+    pub fn confirm_delete(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(req) = self.view.selected_targets(cx) else {
+            return;
+        };
+        let Some(context) = self.active_context.clone() else {
+            return;
+        };
+        if guard::refuse(&context, window, cx) {
+            return;
+        }
+        let title = format!("Delete {}?", req.count_label());
+        let description = format!(
+            "{} This cannot be undone.",
+            actions::describe_targets(&req, &context)
+        );
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let (req, context) = (req.clone(), context.clone());
+            alert
+                .title(title.clone())
+                .description(description.clone())
+                .ok_text("Delete")
+                .ok_variant(ButtonVariant::Danger)
+                .show_cancel(true)
+                .on_ok(move |_, window, cx| {
+                    if guard::refuse(&context, window, cx) {
+                        return true;
+                    }
+                    let fut = req.delete(context.to_string(), cx);
+                    let label = req.count_label();
+                    let done = format!("Deleted {label}");
+                    actions::run_and_report(
+                        fut,
+                        done,
+                        "delete",
+                        label,
+                        req.targets.len(),
+                        window,
+                        cx,
+                    );
+                    true
+                })
+        });
+    }
+
+    /// Clear the table selection and close the drawer.
+    pub fn clear_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.view.clear_selection(cx);
+        self.close_drawer(window, cx);
+    }
+
+    /// Close the drawer and drop the fetched full object and its YAML.
+    fn close_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.selected_row = None;
+        self.full_object = FullObject::Loading;
+        self.full_object_task = Task::ready(());
+        self.reveal_secret = false;
+        self.refresh_yaml(window, cx);
+        cx.notify();
+    }
+
+    /// Replace the YAML tab's text.
+    pub fn set_yaml(&self, yaml: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.yaml
+            .editor
+            .update(cx, |e, cx| e.set_value(yaml, window, cx));
+    }
+}
+
+fn notify_error(msg: String, window: &mut Window, cx: &mut App) {
+    window.push_notification(Notification::error(msg).title("Cannot load kubeconfig"), cx);
+}
+
+fn filter_placeholder(title: &str) -> String {
+    format!("Filter {title}…")
+}
+
+/// Selector items: "All namespaces", the known names in order, and the
+/// current selection if it is not among them (e.g. it was just deleted).
+fn ns_items(names: &BTreeSet<String>, selected: Option<&str>) -> Vec<String> {
+    let mut items = Vec::with_capacity(names.len() + 2);
+    items.push(main_area::ALL_NAMESPACES.to_owned());
+    items.extend(names.iter().cloned());
+    if let Some(sel) = selected.filter(|s| !names.contains(*s)) {
+        items.push(sel.to_owned());
+    }
+    items
+}
+
+/// Probe `name`. `interactive` (the user picked the context) allows a new
+/// login after a cancelled one; background re-probes never reopen it.
+fn probe(
+    name: &SharedString,
+    interactive: bool,
+    cx: &App,
+) -> impl Future<Output = Result<String>> + use<> {
+    let ctx = name.to_string();
+    Backend::global(cx).request(async move |pool| {
+        if interactive {
+            pool.allow_login(&ctx);
+        }
+        pool.probe(&ctx).await
+    })
+}
+
+/// Re-probe `name` periodically; recovers discovery when a failed context comes back.
+fn heartbeat(name: SharedString, window: &Window, cx: &Context<AppShell>) -> Task<()> {
+    cx.spawn_in(window, async move |this, cx| {
+        loop {
+            cx.background_executor().timer(HEARTBEAT).await;
+            let Ok(fut) = this.update(cx, |this, cx| {
+                // The login's own connect reports the result.
+                let waiting = this.logins.contains_key(name.as_ref());
+                (!waiting).then(|| probe(&name, false, cx))
+            }) else {
+                break;
+            };
+            let Some(fut) = fut else {
+                continue;
+            };
+            let res = fut.await;
+            let alive = this
+                .update_in(cx, |this, window, cx| {
+                    let ok = res.is_ok();
+                    this.set_conn(&name, res);
+                    let active = this.active_context.as_ref() == Some(&name);
+                    if active && ok && matches!(this.api_resources, ApiResources::Error(_)) {
+                        this.start_discovery(name.clone(), window, cx);
+                    }
+                    if active && ok && matches!(this.view, ResourceView::None) {
+                        this.restart_watch(window, cx);
+                    }
+                    if active && ok {
+                        this.start_ns_watch(&name, window, cx);
+                    }
+                    cx.notify();
+                })
+                .is_ok();
+            if !alive {
+                break;
+            }
+        }
+    })
+}
+
+impl AppShell {
+    /// Track the window geometry, save the layout on quit, and report a
+    /// settings file that did not parse. Returns the geometry subscription.
+    fn init_persistence(window: &mut Window, cx: &mut Context<Self>) -> Subscription {
+        let bounds_sub = cx.observe_window_bounds(window, |this, window, cx| {
+            this.on_window_bounds(window, cx);
+        });
+        // Dividers save on mouse-up; the window geometry, kept in memory
+        // while it changes, is saved here too.
+        cx.on_app_quit(|this, cx| {
+            this.persist_layout(cx);
+            async {}
+        })
+        .detach();
+        let settings = cx.global::<AppSettings>();
+        if let Some(e) = settings.load_error.clone() {
+            let path = settings
+                .path()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            cx.defer_in(window, move |_, window, cx| {
+                window.push_notification(
+                    Notification::warning(format!(
+                        "{e}\nUsing defaults; the file is left as it is until it parses."
+                    ))
+                    .title(format!("Cannot read {path}")),
+                    cx,
+                );
+            });
+        }
+        let keymap_errors = cx.global::<KeymapErrors>().0.join("\n");
+        if !keymap_errors.is_empty() {
+            cx.defer_in(window, move |_, window, cx| {
+                window.push_notification(
+                    Notification::warning(keymap_errors)
+                        .title("Some [keymap] entries were skipped"),
+                    cx,
+                );
+            });
+        }
+        bounds_sub
+    }
+
+    /// Every dock tab: YAML, then editor, log and shell tabs, each in
+    /// opening order.
+    pub fn dock_tabs(&self) -> Vec<DockTab> {
+        std::iter::once(DockTab::Yaml)
+            .chain(self.yaml_edits.iter().map(|e| DockTab::YamlEdit(e.id)))
+            .chain(self.logs.iter().map(|l| DockTab::Logs(l.id)))
+            .chain(self.shells.iter().map(|s| DockTab::Shell(s.id)))
+            .collect()
+    }
+
+    /// Open the dock on `tab` (an existing tab), focusing it if a shell.
+    pub fn show_dock_tab(&mut self, tab: DockTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.dock.show(tab);
+        self.dock_open = true;
+        if let DockTab::Shell(id) = tab {
+            self.focus_shell(id, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Show a just-opened `tab` in the focused pane.
+    pub fn add_dock_tab(&mut self, tab: DockTab, cx: &mut Context<Self>) {
+        self.dock.add(tab);
+        self.dock_open = true;
+        cx.notify();
+    }
+
+    /// `tab` is about to be dropped: its pane shows a neighbour instead.
+    pub fn forget_dock_tab(&mut self, tab: DockTab) {
+        let all = self.dock_tabs();
+        self.dock.remove(tab, &all);
+    }
+
+    /// Move `tab` to the other dock pane, splitting the dock if needed.
+    pub fn move_dock_tab(&mut self, tab: DockTab, window: &mut Window, cx: &mut Context<Self>) {
+        let all = self.dock_tabs();
+        self.dock.move_to_other(tab, &all);
+        self.show_dock_tab(tab, window, cx);
+    }
+
+    /// Close `tab`, as its ✕ button does; the YAML tab stays.
+    pub fn close_dock_tab(&mut self, tab: DockTab, window: &mut Window, cx: &mut Context<Self>) {
+        match tab {
+            DockTab::Yaml => {}
+            DockTab::YamlEdit(id) => self.close_yaml_edit(id, window, cx),
+            DockTab::Logs(id) => self.close_log_tab(id, cx),
+            DockTab::Shell(id) => self.close_shell_tab(id, cx),
+        }
+    }
+
+    /// Give the shell's root focus if nothing has it, so dispatched actions
+    /// reach the shell's handlers.
+    pub fn focus_if_unfocused(&self, window: &mut Window, cx: &mut App) {
+        if window.focused(cx).is_none() {
+            self.focus.focus(window, cx);
+        }
+    }
+
+    /// Focus dock pane `pane`, and its terminal if it shows a shell.
+    pub fn focus_dock_pane(&mut self, pane: Pane, window: &mut Window, cx: &mut Context<Self>) {
+        self.dock.focus(pane);
+        if let DockTab::Shell(id) = self.dock.current() {
+            self.focus_shell(id, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Save the layout state the shell owns (divider sizes save themselves
+    /// on mouse-up), with the window geometry kept in memory meanwhile.
+    pub fn persist_layout(&self, cx: &mut App) {
+        let dock_open = self.dock_open;
+        let collapsed: Vec<String> = self.nav_collapsed.iter().map(ToString::to_string).collect();
+        AppSettings::set(cx, |s| {
+            s.layout.dock_open = dock_open;
+            s.layout.nav_collapsed = collapsed;
+        });
+        let _ = cx.global::<AppSettings>().save();
+    }
+
+    /// Track the window geometry; it is saved once the window stops
+    /// moving.
+    fn on_window_bounds(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let geometry = WindowGeometry::from_bounds(window.window_bounds());
+        if !AppSettings::set(cx, |s| s.layout.window = Some(geometry)) {
+            return;
+        }
+        self.bounds_save = cx.spawn(async move |_, cx| {
+            cx.background_executor().timer(BOUNDS_SAVE_DELAY).await;
+            cx.update(|cx| {
+                let _ = cx.global::<AppSettings>().save();
+            });
+        });
+    }
+
+    /// The main area, the details drawer to its right, and the dock below.
+    fn right_column(&self, cx: &Context<Self>) -> AnyElement {
+        let t = tokens(cx);
+        let layout = &AppSettings::get(cx).layout;
+        let drawer_width = px(layout.drawer_width.clamp(240., 800.));
+        let dock_height = px(layout.dock_height);
+        let drawer = self
+            .selected_row
+            .as_ref()
+            .and_then(|uid| details::render(self, uid, cx));
+
+        // Main island, plus the details drawer to its right when a row is selected.
+        let work_area = h_flex()
+            .size_full()
+            .min_w_0()
+            .gap(t.gap)
+            .child(main_area::render(self, cx).flex_1().min_w_0().h_full())
+            .when_some(drawer, |this, drawer| {
+                this.child(drawer.w(drawer_width).flex_shrink_0().h_full())
+            });
+
+        if self.dock_open {
+            v_resizable("main-dock")
+                .with_state(&self.dock_split)
+                .on_resize(|state, _, cx| {
+                    if let Some(&h) = state.read(cx).sizes().get(1) {
+                        AppSettings::update(cx, |s| s.layout.dock_height = h.into());
+                    }
+                })
+                .child(resizable_panel().child(div().size_full().pb(t.gap / 2.).child(work_area)))
+                .child(
+                    resizable_panel()
+                        .size(dock_height)
+                        .size_range(px(120.)..px(800.))
+                        .child(
+                            div()
+                                .size_full()
+                                .pt(t.gap / 2.)
+                                .child(bottom_dock::render(self, cx).size_full()),
+                        ),
+                )
+                .into_any_element()
+        } else {
+            v_flex()
+                .size_full()
+                .gap(t.gap)
+                .child(div().flex_1().min_h_0().child(work_area))
+                .child(bottom_dock::render(self, cx))
+                .into_any_element()
+        }
+    }
+}
+
+impl Render for AppShell {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = tokens(cx);
+        let right_column = self.right_column(cx);
+        let sidebar_width = px(AppSettings::get(cx).layout.sidebar_width);
+
+        let shell = v_flex()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .text_color(t.text)
+            .font_family(t.font_ui)
+            .text_size(px(13.))
+            .p(t.gap)
+            .gap(t.gap)
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .gap(t.gap)
+                    .child(hotbar::render(self, cx).w(px(48.)).h_full().flex_shrink_0())
+                    // `min_w_0`: otherwise the split is at least as wide as its
+                    // content (e.g. all table columns) and runs off the window.
+                    .child(
+                        div().flex_1().min_w_0().h_full().child(
+                            h_resizable("sidebar-main")
+                                .with_state(&self.sidebar_split)
+                                .on_resize(|state, _, cx| {
+                                    if let Some(&w) = state.read(cx).sizes().first() {
+                                        AppSettings::update(cx, |s| {
+                                            s.layout.sidebar_width = w.into();
+                                        });
+                                    }
+                                })
+                                .child(
+                                    resizable_panel()
+                                        .size(sidebar_width)
+                                        .size_range(px(160.)..px(400.))
+                                        .child(
+                                            div()
+                                                .size_full()
+                                                .pr(t.gap / 2.)
+                                                .child(sidebar::render(self, cx).size_full()),
+                                        ),
+                                )
+                                .child(
+                                    resizable_panel().child(
+                                        div()
+                                            .size_full()
+                                            .min_w_0()
+                                            .pl(t.gap / 2.)
+                                            .child(right_column),
+                                    ),
+                                ),
+                        ),
+                    ),
+            )
+            .child(status_bar::render(self, cx));
+
+        let client_decorated = matches!(window.window_decorations(), Decorations::Client { .. });
+
+        let root = v_flex()
+            .size_full()
+            // Lets app shortcuts work while nothing inside is focused.
+            .track_focus(&self.focus);
+        commands::bind(root, cx)
+            .bg(t.window_bg)
+            .text_color(t.text)
+            .font_family(t.font_ui)
+            .text_size(px(13.))
+            .when(client_decorated, |this| {
+                this.child(
+                    TitleBar::new()
+                        .bg(t.window_bg)
+                        .border_color(t.window_bg)
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(crate::ui::logo::render().size(px(16.)))
+                                .child(div().text_color(t.text_muted).child("orlens")),
+                        ),
+                )
+            })
+            .child(shell)
+            .when(self.show_fps, |this| {
+                this.relative().child(gpui_fps::fps_monitor(window, cx))
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BTreeSet, main_area, ns_items};
+
+    #[test]
+    fn ns_items_keep_selection() {
+        let names: BTreeSet<String> = ["b", "a"].map(String::from).into();
+        assert_eq!(
+            ns_items(&names, None),
+            [main_area::ALL_NAMESPACES, "a", "b"]
+        );
+        assert_eq!(
+            ns_items(&names, Some("a")),
+            [main_area::ALL_NAMESPACES, "a", "b"]
+        );
+        assert_eq!(
+            ns_items(&names, Some("gone")),
+            [main_area::ALL_NAMESPACES, "a", "b", "gone"]
+        );
+    }
+}

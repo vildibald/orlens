@@ -1,0 +1,621 @@
+//! User settings kept across restarts in `~/.orlens/settings.toml`: window
+//! geometry, island sizes, dock state, collapsed nav groups, keymap
+//! overrides, read-only contexts, contexts pinned to the hotbar, custom
+//! sidebar sections, the overview pages' choices and Prometheus overrides.
+//! Every field has a default, so old or partial files load.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Result, bail};
+use gpui_kit::{App, Bounds, Global, Pixels, WindowBounds, point, px, size};
+use serde::{Deserialize, Serialize};
+
+use crate::backend::kubeconfig_store;
+
+pub const FILE_NAME: &str = "settings.toml";
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// Double-tapping Shift opens Search Everywhere.
+    pub double_shift: bool,
+    pub layout: Layout,
+    /// Keystroke (e.g. `"ctrl-shift-a"`) to action name (e.g.
+    /// `"FindAction"`); an empty name removes that default binding.
+    pub keymap: BTreeMap<String, String>,
+    /// Contexts where nothing may be changed: no delete, edit, scale,
+    /// restart, cordon/drain, port-forward or shell.
+    pub read_only_contexts: BTreeSet<String>,
+    /// Contexts shown in the hotbar, in the order they were pinned.
+    pub pinned_contexts: Vec<String>,
+    /// Sidebar sections of discovered resources, in sidebar order; a
+    /// resource goes to the first section that matches it.
+    pub sections: Vec<SidebarSection>,
+    /// Style of the overview pages and the Cluster page's chart choices.
+    pub overview: OverviewSettings,
+    /// Where each context's Prometheus is, when auto-detection should not
+    /// be used; keyed by context name.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub prometheus: BTreeMap<String, PrometheusOverride>,
+}
+
+/// How the Workloads Overview and Cluster pages draw, and what the Cluster
+/// page's metrics chart shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OverviewSettings {
+    pub style: OverviewStyle,
+    pub metric: MetricKind,
+    pub node_role: NodeRole,
+    pub range: MetricsRange,
+}
+
+/// Pie charts, or cards with bars.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OverviewStyle {
+    #[default]
+    Charts,
+    Cards,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MetricKind {
+    #[default]
+    Cpu,
+    Memory,
+}
+
+/// Nodes whose metrics the Cluster page shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NodeRole {
+    /// Control plane nodes.
+    Master,
+    #[default]
+    Worker,
+}
+
+/// The time span of the Cluster page's metrics: the last `n` seconds, or
+/// a fixed span in Unix seconds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum MetricsRange {
+    Last(u32),
+    Custom { start: i64, end: i64 },
+}
+
+impl Default for MetricsRange {
+    fn default() -> Self {
+        Self::Last(3600)
+    }
+}
+
+/// A context's Prometheus service, reached through the API server's
+/// service proxy.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PrometheusOverride {
+    /// Which provider's queries to use (`lens`, `helm14`, `helm`,
+    /// `operator`, `stacklight`, `openshift`, `gke`); auto-detected if unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    /// `namespace/service:port`; found by the provider if unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+    /// Path prefix of the Prometheus API behind the service (e.g. `/prometheus`).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub prefix: String,
+    pub https: bool,
+}
+
+/// A sidebar section listing the discovered resources its matchers pick.
+/// Named like a built-in group (e.g. `Network`), it adds to that group.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SidebarSection {
+    pub name: String,
+    pub resources: Vec<ResourceMatcher>,
+}
+
+/// Picks resources by API group (`core` for the core group), version and
+/// kind. Each field is a wildcard pattern (`*`, `?`) that matches the
+/// whole value, or a regex between slashes that matches anywhere unless
+/// anchored (`/^v1/`); both ignore case. A missing or empty
+/// field matches anything. Kept as written: patterns are checked when
+/// used, so a bad one doesn't make the whole file unreadable.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ResourceMatcher {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            double_shift: true,
+            layout: Layout::default(),
+            keymap: BTreeMap::new(),
+            read_only_contexts: BTreeSet::new(),
+            pinned_contexts: Vec::new(),
+            sections: Vec::new(),
+            overview: OverviewSettings::default(),
+            prometheus: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Layout {
+    pub sidebar_width: f32,
+    pub dock_height: f32,
+    pub dock_open: bool,
+    /// Width of the dock's right pane when split; `None` = half the dock.
+    pub dock_right_width: Option<f32>,
+    pub drawer_width: f32,
+    /// Static nav groups the user collapsed.
+    pub nav_collapsed: Vec<String>,
+    /// Last window geometry; `None` = centered at the default size.
+    pub window: Option<WindowGeometry>,
+}
+
+impl Default for Layout {
+    fn default() -> Self {
+        Self {
+            sidebar_width: 220.,
+            dock_height: 240.,
+            dock_open: true,
+            dock_right_width: None,
+            drawer_width: 360.,
+            nav_collapsed: Vec::new(),
+            window: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WindowGeometry {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    #[serde(default)]
+    pub maximized: bool,
+}
+
+impl WindowGeometry {
+    pub fn from_bounds(b: WindowBounds) -> Self {
+        let (r, maximized) = match b {
+            WindowBounds::Windowed(r) => (r, false),
+            WindowBounds::Maximized(r) | WindowBounds::Fullscreen(r) => (r, true),
+        };
+        Self {
+            x: r.origin.x.into(),
+            y: r.origin.y.into(),
+            width: r.size.width.into(),
+            height: r.size.height.into(),
+            maximized,
+        }
+    }
+
+    /// The bounds to open the window with; `None` if implausible (e.g. a
+    /// hand-edited zero size).
+    pub fn to_bounds(self, min: gpui_kit::Size<Pixels>) -> Option<WindowBounds> {
+        let ok = [self.x, self.y, self.width, self.height]
+            .iter()
+            .all(|v| v.is_finite());
+        if !ok || px(self.width) < min.width || px(self.height) < min.height {
+            return None;
+        }
+        let r = Bounds {
+            origin: point(px(self.x), px(self.y)),
+            size: size(px(self.width), px(self.height)),
+        };
+        Some(if self.maximized {
+            WindowBounds::Maximized(r)
+        } else {
+            WindowBounds::Windowed(r)
+        })
+    }
+}
+
+impl Settings {
+    /// Parse `text`; errors name the bad key and line.
+    ///
+    /// # Errors
+    /// If `text` is not valid TOML or a value has the wrong type.
+    pub fn parse(text: &str) -> Result<Self> {
+        Ok(toml::from_str(text)?)
+    }
+
+    /// # Errors
+    /// Never in practice; every field serializes.
+    pub fn to_toml(&self) -> Result<String> {
+        Ok(toml::to_string_pretty(self)?)
+    }
+
+    /// Whether `context` is marked read-only.
+    pub fn is_read_only(&self, context: &str) -> bool {
+        self.read_only_contexts.contains(context)
+    }
+
+    /// Mark `context` read-only or not; returns whether that changed.
+    pub fn set_read_only(&mut self, context: &str, on: bool) -> bool {
+        if on {
+            self.read_only_contexts.insert(context.to_owned())
+        } else {
+            self.read_only_contexts.remove(context)
+        }
+    }
+
+    /// Whether `context` is pinned to the hotbar.
+    pub fn is_pinned(&self, context: &str) -> bool {
+        self.pinned_contexts.iter().any(|c| c == context)
+    }
+
+    /// Pin `context` to the end of the hotbar, or unpin it; returns whether
+    /// that changed.
+    pub fn set_pinned(&mut self, context: &str, on: bool) -> bool {
+        if on {
+            if self.is_pinned(context) {
+                return false;
+            }
+            self.pinned_contexts.push(context.to_owned());
+            true
+        } else {
+            let before = self.pinned_contexts.len();
+            self.pinned_contexts.retain(|c| c != context);
+            self.pinned_contexts.len() != before
+        }
+    }
+}
+
+/// The settings in use and where they live.
+pub struct AppSettings {
+    pub value: Settings,
+    /// `None` if the home directory is unknown; nothing is saved then.
+    dir: Option<PathBuf>,
+    /// The file could not be parsed: keep the user's file as it is.
+    frozen: bool,
+    /// Why the file was not used, to show once the window is up.
+    pub load_error: Option<String>,
+}
+
+impl Global for AppSettings {}
+
+impl AppSettings {
+    /// Read `dir/settings.toml`; a missing file gives the defaults, a
+    /// malformed one gives the defaults and an error, and is never
+    /// overwritten.
+    pub fn load(dir: Option<PathBuf>) -> Self {
+        let read = dir
+            .as_deref()
+            .map(|d| std::fs::read_to_string(d.join(FILE_NAME)));
+        let (value, load_error) = match read {
+            None => (Settings::default(), None),
+            Some(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => (Settings::default(), None),
+            Some(Err(e)) => (Settings::default(), Some(format!("{e}"))),
+            Some(Ok(text)) => match Settings::parse(&text) {
+                Ok(s) => (s, None),
+                Err(e) => (Settings::default(), Some(format!("{e:#}"))),
+            },
+        };
+        Self {
+            value,
+            frozen: load_error.is_some(),
+            dir,
+            load_error,
+        }
+    }
+
+    /// Load from `~/.orlens` and install as the app's global.
+    pub fn init(cx: &mut App) {
+        cx.set_global(Self::load(kubeconfig_store::orlens_dir()));
+    }
+
+    pub fn get(cx: &App) -> &Settings {
+        &cx.global::<Self>().value
+    }
+
+    /// The settings file's path, if the home directory is known.
+    pub fn path(&self) -> Option<PathBuf> {
+        self.dir.as_deref().map(|d| d.join(FILE_NAME))
+    }
+
+    /// Re-read the file. On a parse error the current settings stay and
+    /// the error is returned.
+    ///
+    /// # Errors
+    /// If the file cannot be read or parsed.
+    pub fn reload(&mut self) -> Result<()> {
+        let Some(path) = self.path() else {
+            return Ok(());
+        };
+        let value = match std::fs::read_to_string(&path) {
+            Ok(text) => Settings::parse(&text)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Settings::default(),
+            Err(e) => return Err(e.into()),
+        };
+        self.value = value;
+        self.frozen = false;
+        self.load_error = None;
+        Ok(())
+    }
+
+    /// Change the settings with `f` and write them out if they changed.
+    /// Write errors are ignored: losing a divider position is no reason to
+    /// interrupt the user.
+    pub fn update(cx: &mut App, f: impl FnOnce(&mut Settings)) {
+        if Self::set(cx, f) {
+            let _ = cx.global::<Self>().save();
+        }
+    }
+
+    /// Change the settings in memory only (e.g. while the window is being
+    /// dragged); returns whether anything changed. Saved by the next
+    /// [`Self::update`] or [`Self::save`].
+    pub fn set(cx: &mut App, f: impl FnOnce(&mut Settings)) -> bool {
+        let this = cx.global_mut::<Self>();
+        let before = this.value.clone();
+        f(&mut this.value);
+        this.value != before
+    }
+
+    /// Mark `context` read-only or not and save at once. Unlike
+    /// [`Self::update`], a failed save is reported: the user should know
+    /// if a safety setting will not survive a restart.
+    ///
+    /// # Errors
+    /// If the file cannot be written, or was malformed (the change then
+    /// holds only until the app quits).
+    pub fn set_read_only(cx: &mut App, context: &str, on: bool) -> Result<()> {
+        if !Self::set(cx, |s| {
+            s.set_read_only(context, on);
+        }) {
+            return Ok(());
+        }
+        Self::save_reporting(cx)
+    }
+
+    /// Pin `context` to the hotbar or unpin it, and save at once.
+    ///
+    /// # Errors
+    /// As for [`Self::set_read_only`].
+    pub fn set_pinned(cx: &mut App, context: &str, on: bool) -> Result<()> {
+        if !Self::set(cx, |s| {
+            s.set_pinned(context, on);
+        }) {
+            return Ok(());
+        }
+        Self::save_reporting(cx)
+    }
+
+    /// Replace the sidebar sections and save at once.
+    ///
+    /// # Errors
+    /// As for [`Self::set_read_only`].
+    pub fn set_sections(cx: &mut App, sections: Vec<SidebarSection>) -> Result<()> {
+        if !Self::set(cx, |s| s.sections = sections) {
+            return Ok(());
+        }
+        Self::save_reporting(cx)
+    }
+
+    /// Save after a change the user should hear about if it is lost.
+    fn save_reporting(cx: &App) -> Result<()> {
+        let this = cx.global::<Self>();
+        if this.frozen {
+            bail!("the settings file could not be parsed, so this lasts only until orlens quits");
+        }
+        this.save()
+    }
+
+    /// Write the settings, unless the file on disk could not be parsed.
+    ///
+    /// # Errors
+    /// If the file cannot be written.
+    pub fn save(&self) -> Result<()> {
+        match &self.dir {
+            Some(dir) if !self.frozen => write(dir, &self.value),
+            _ => Ok(()),
+        }
+    }
+}
+
+fn write(dir: &Path, s: &Settings) -> Result<()> {
+    let text = format!(
+        "# orlens settings; edited by the app, but safe to edit by hand.\n\n{}",
+        s.to_toml()?
+    );
+    kubeconfig_store::write_atomic(dir, FILE_NAME, text.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp_dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("orlens-settings-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    #[test]
+    fn round_trip() {
+        let mut s = Settings::default();
+        s.layout.sidebar_width = 300.;
+        s.layout.dock_right_width = Some(420.);
+        s.layout.nav_collapsed = vec!["Storage".into()];
+        s.layout.window = Some(WindowGeometry {
+            x: 10.,
+            y: 20.,
+            width: 1200.,
+            height: 800.,
+            maximized: true,
+        });
+        s.keymap.insert("ctrl-k".into(), "FindAction".into());
+        s.keymap.insert("ctrl-shift-a".into(), String::new());
+        s.read_only_contexts.insert("prod".into());
+        s.pinned_contexts = vec!["prod".into(), "dev".into()];
+        s.sections = vec![SidebarSection {
+            name: "Cert Manager".into(),
+            resources: vec![
+                ResourceMatcher {
+                    group: Some("cert-manager.io".into()),
+                    ..ResourceMatcher::default()
+                },
+                ResourceMatcher {
+                    group: Some("/(^|\\.)istio\\.io$/".into()),
+                    version: Some("v1*".into()),
+                    kind: Some("VirtualService".into()),
+                },
+            ],
+        }];
+        s.overview = OverviewSettings {
+            style: OverviewStyle::Cards,
+            metric: MetricKind::Memory,
+            node_role: NodeRole::Master,
+            range: MetricsRange::Custom {
+                start: 100,
+                end: 200,
+            },
+        };
+        s.prometheus.insert(
+            "prod".into(),
+            PrometheusOverride {
+                provider: Some("operator".into()),
+                service: Some("monitoring/prometheus:9090".into()),
+                prefix: "/prom".into(),
+                https: true,
+            },
+        );
+        let text = s.to_toml().unwrap();
+        assert_eq!(Settings::parse(&text).unwrap(), s);
+    }
+
+    #[test]
+    fn overview_settings_forms() {
+        let s = Settings::parse("[overview]\nstyle = \"cards\"\nrange = 300\n").unwrap();
+        assert_eq!(s.overview.style, OverviewStyle::Cards);
+        assert_eq!(s.overview.range, MetricsRange::Last(300));
+        assert_eq!(s.overview.node_role, NodeRole::Worker);
+        let s = Settings::parse("[overview]\nrange = { start = 1, end = 2 }\n").unwrap();
+        assert_eq!(s.overview.range, MetricsRange::Custom { start: 1, end: 2 });
+        assert_eq!(Settings::default().overview.range, MetricsRange::Last(3600));
+    }
+
+    #[test]
+    fn partial_file_keeps_defaults() {
+        let s = Settings::parse("[layout]\ndock_height = 300\n").unwrap();
+        assert!((s.layout.dock_height - 300.).abs() < f32::EPSILON);
+        assert!((s.layout.sidebar_width - 220.).abs() < f32::EPSILON);
+        assert!(s.double_shift);
+        assert!(s.keymap.is_empty());
+        assert!(s.read_only_contexts.is_empty());
+        assert_eq!(s.pinned_contexts, Vec::<String>::new());
+        assert_eq!(s.sections, Vec::<SidebarSection>::new());
+        // Unknown keys (e.g. from a newer version) are ignored.
+        assert!(Settings::parse("future = 1\n[layout]\nnew_thing = true\n").is_ok());
+    }
+
+    #[test]
+    fn malformed_file_is_not_overwritten() {
+        let dir = tmp_dir("malformed");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(FILE_NAME), "layout = [oops").unwrap();
+        let s = AppSettings::load(Some(dir.clone()));
+        assert!(s.load_error.is_some());
+        assert_eq!(s.value, Settings::default());
+        s.save().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join(FILE_NAME)).unwrap(),
+            "layout = [oops"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_then_load() {
+        let dir = tmp_dir("save");
+        let mut s = AppSettings::load(Some(dir.clone()));
+        assert!(s.load_error.is_none());
+        s.value.layout.dock_open = false;
+        s.save().unwrap();
+        let back = AppSettings::load(Some(dir.clone()));
+        assert!(!back.value.layout.dock_open);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_only_contexts() {
+        let mut s = Settings::parse("read_only_contexts = [\"prod\"]\n").unwrap();
+        assert!(s.is_read_only("prod"));
+        assert!(!s.is_read_only("dev"));
+        assert!(s.set_read_only("dev", true));
+        assert!(!s.set_read_only("dev", true));
+        assert!(s.set_read_only("prod", false));
+        assert!(!s.is_read_only("prod"));
+        assert!(s.is_read_only("dev"));
+    }
+
+    #[test]
+    fn pinned_contexts() {
+        let mut s = Settings::parse("pinned_contexts = [\"prod\", \"dev\"]\n").unwrap();
+        assert!(s.is_pinned("prod"));
+        assert!(!s.is_pinned("stage"));
+        assert!(s.set_pinned("stage", true));
+        assert!(!s.set_pinned("stage", true));
+        assert_eq!(s.pinned_contexts, ["prod", "dev", "stage"]);
+        assert!(s.set_pinned("prod", false));
+        assert!(!s.set_pinned("prod", false));
+        assert_eq!(s.pinned_contexts, ["dev", "stage"]);
+    }
+
+    #[test]
+    fn sections_inline_form() {
+        let s = Settings::parse(
+            "[[sections]]\nname = \"Istio\"\nresources = [{ group = \"*.istio.io\" }, { kind = \"Foo\" }]\n",
+        )
+        .unwrap();
+        assert_eq!(s.sections.len(), 1);
+        assert_eq!(s.sections[0].name, "Istio");
+        assert_eq!(
+            s.sections[0].resources[0].group.as_deref(),
+            Some("*.istio.io")
+        );
+        assert_eq!(s.sections[0].resources[1].group, None);
+        assert_eq!(s.sections[0].resources[1].kind.as_deref(), Some("Foo"));
+        // A bad regex is kept as written, not a parse error.
+        assert!(
+            Settings::parse("[[sections]]\nname = \"x\"\nresources = [{ kind = \"/(/\" }]\n")
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn implausible_geometry_is_ignored() {
+        let min = size(px(900.), px(600.));
+        let g = WindowGeometry {
+            x: 0.,
+            y: 0.,
+            width: 0.,
+            height: 0.,
+            maximized: false,
+        };
+        assert!(g.to_bounds(min).is_none());
+        let g = WindowGeometry {
+            width: 1000.,
+            height: 700.,
+            ..g
+        };
+        assert!(g.to_bounds(min).is_some());
+    }
+}

@@ -1,0 +1,332 @@
+use std::fmt::Write as _;
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{Icon, Selectable as _};
+#[allow(unused_imports)]
+use gpui_kit::component::{Sizable as _, StyledExt as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use super::{
+    island::island,
+    theme::{Tokens, avatar_color, tokens},
+};
+use crate::app::{AppShell, ConnState, Contexts};
+use crate::backend::kubeconfig::ContextInfo;
+use crate::settings::AppSettings;
+use crate::ui::guard;
+
+pub fn initials(name: &str) -> String {
+    name.split(['-', '_', ' ', '.', '@', ':', '/'])
+        .filter_map(|p| p.chars().next())
+        .take(2)
+        .collect::<String>()
+        .to_uppercase()
+}
+
+pub fn conn_color(t: &Tokens, conn: Option<&ConnState>) -> Option<Hsla> {
+    match conn? {
+        ConnState::Connecting => Some(t.text_muted),
+        ConnState::WaitingForLogin(_) => Some(t.warning),
+        ConnState::Connected(_) => Some(t.success),
+        ConnState::Error(_) => Some(t.danger),
+    }
+}
+
+pub fn tooltip_text(c: &ContextInfo, conn: Option<&ConnState>, read_only: bool) -> String {
+    let mut s = c.name.clone();
+    if let Some(server) = &c.server {
+        s.push('\n');
+        s.push_str(server);
+    }
+    if read_only {
+        s.push_str("\nRead-only");
+    }
+    match conn {
+        Some(ConnState::Connected(v)) => {
+            let _ = write!(s, "\nConnected · {v}");
+        }
+        Some(ConnState::Error(e)) => {
+            let _ = write!(s, "\nError: {e}");
+        }
+        Some(ConnState::Connecting) => s.push_str("\nConnecting…"),
+        Some(ConnState::WaitingForLogin(_)) => s.push_str("\nWaiting for login in browser…"),
+        None => {}
+    }
+    s
+}
+
+fn avatar(i: usize, c: &ContextInfo, shell: &AppShell, cx: &Context<AppShell>) -> impl IntoElement {
+    let t = tokens(cx);
+    let active = shell.active_context.as_deref() == Some(c.name.as_str());
+    let conn = shell.conn.get(c.name.as_str());
+    let dot = conn_color(&t, conn);
+    let read_only = guard::is_read_only(Some(&c.name), cx);
+    let tip: SharedString = tooltip_text(c, conn, read_only).into();
+    let name: SharedString = c.name.clone().into();
+    let menu_name = c.name.clone();
+    let weak = cx.entity().downgrade();
+    h_flex()
+        .id(("context", i))
+        .w_full()
+        .flex_shrink_0()
+        .justify_center()
+        .relative()
+        .child(
+            div()
+                .when(active, |d| d.bg(t.accent))
+                .absolute()
+                .left_0()
+                .top(px(6.))
+                .w(px(3.))
+                .h(px(20.))
+                .rounded_r(px(2.)),
+        )
+        .child(
+            div()
+                .relative()
+                .size(px(32.))
+                .rounded(px(8.))
+                .bg(avatar_color(&c.name))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(12.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(white())
+                .when(!active, |d| d.opacity(0.6))
+                .hover(|d| d.opacity(1.))
+                .child(initials(&c.name))
+                .when(read_only, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .right(px(-3.))
+                            .top(px(-3.))
+                            .size(px(13.))
+                            .rounded_full()
+                            .bg(t.island_bg)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(Icon::new(IconName::Lock).size(px(9.)).text_color(t.warning)),
+                    )
+                })
+                .when_some(dot, |d, color| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .right(px(-3.))
+                            .bottom(px(-3.))
+                            .size(px(11.))
+                            .rounded_full()
+                            .border_2()
+                            .border_color(t.island_bg)
+                            .bg(color),
+                    )
+                }),
+        )
+        .cursor_pointer()
+        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.open_context(name.clone(), window, cx);
+        }))
+        .context_menu(move |menu, _, cx| context_menu_items(menu, &weak, &menu_name, cx))
+}
+
+/// Pin and read-only toggles for `context`, shared by the hotbar and the
+/// contexts list.
+pub fn context_menu_items(
+    menu: PopupMenu,
+    shell: &WeakEntity<AppShell>,
+    context: &str,
+    cx: &App,
+) -> PopupMenu {
+    let pinned = AppSettings::get(cx).is_pinned(context);
+    let read_only = guard::is_read_only(Some(context), cx);
+    let (weak, name) = (shell.clone(), context.to_owned());
+    let menu = menu.item(
+        PopupMenuItem::new("Pin to hotbar")
+            .checked(pinned)
+            .on_click(move |_, window, cx| {
+                weak.update(cx, |_, cx| AppShell::toggle_pinned(&name, window, cx))
+                    .ok();
+            }),
+    );
+    let (weak, name) = (shell.clone(), context.to_owned());
+    menu.item(
+        PopupMenuItem::new("Read-only")
+            .checked(read_only)
+            .on_click(move |_, window, cx| {
+                weak.update(cx, |this, cx| this.toggle_read_only(&name, window, cx))
+                    .ok();
+            }),
+    )
+}
+
+/// First hotbar button: the list of all contexts in the main pane.
+fn clusters_button(shell: &AppShell, cx: &Context<AppShell>) -> impl IntoElement {
+    let t = tokens(cx);
+    let active = shell.contexts_list.open;
+    h_flex()
+        .w_full()
+        .flex_shrink_0()
+        .justify_center()
+        .relative()
+        .child(
+            div()
+                .when(active, |d| d.bg(t.accent))
+                .absolute()
+                .left_0()
+                .top(px(6.))
+                .w(px(3.))
+                .h(px(20.))
+                .rounded_r(px(2.)),
+        )
+        .child(
+            Button::new("all-clusters")
+                .ghost()
+                .size(px(32.))
+                .rounded(px(8.))
+                .when(active, |b| b.selected(true))
+                .icon(Icon::new(IconName::LayoutDashboard).size(px(18.)))
+                .tooltip("All contexts")
+                .on_click(cx.listener(|this, _, _, cx| this.open_clusters(cx))),
+        )
+}
+
+/// Placeholder avatar while the kubeconfig loads or when it failed.
+fn status_avatar(label: &'static str, tip: SharedString, cx: &Context<AppShell>) -> Stateful<Div> {
+    let t = tokens(cx);
+    div()
+        .id("context-status")
+        .size(px(32.))
+        .rounded(px(8.))
+        .bg(t.island_bg_hover)
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_color(t.text_muted)
+        .child(label)
+        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+}
+
+/// Ways to load a kubeconfig, plus managing loaded ones, as popup-menu items.
+pub fn load_menu_items(shell: &Entity<AppShell>, window: &Window, menu: PopupMenu) -> PopupMenu {
+    menu.item(
+        PopupMenuItem::new("Load kubeconfig file…").on_click(window.listener_for(
+            shell,
+            |this, _, window, cx| {
+                this.pick_kubeconfig(false, window, cx);
+            },
+        )),
+    )
+    .item(
+        PopupMenuItem::new("Load kubeconfig folder…").on_click(window.listener_for(
+            shell,
+            |this, _, window, cx| {
+                this.pick_kubeconfig(true, window, cx);
+            },
+        )),
+    )
+    .item(
+        PopupMenuItem::new("Paste kubeconfig YAML…").on_click(window.listener_for(
+            shell,
+            |_, _, window, cx| {
+                AppShell::paste_kubeconfig(window, cx);
+            },
+        )),
+    )
+    .separator()
+    .item(
+        PopupMenuItem::new("Manage kubeconfigs…").on_click(window.listener_for(
+            shell,
+            |_, _, window, cx| {
+                AppShell::manage_kubeconfigs(window, cx);
+            },
+        )),
+    )
+}
+
+pub fn render(shell: &AppShell, cx: &Context<AppShell>) -> Div {
+    let avatars = v_flex()
+        .id("contexts")
+        .w_full()
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .items_center()
+        .gap_2();
+    let avatars = match &shell.contexts {
+        Contexts::Loading => avatars.child(status_avatar("…", "Loading kubeconfig…".into(), cx)),
+        Contexts::Error(e) => avatars.child(status_avatar("!", e.clone().into(), cx)),
+        Contexts::Loaded(list) => avatars.children(
+            pinned(list, &AppSettings::get(cx).pinned_contexts)
+                .enumerate()
+                .map(|(i, c)| avatar(i, c, shell, cx)),
+        ),
+    };
+    let t = tokens(cx);
+
+    island(cx)
+        .items_center()
+        .py_2()
+        .gap_2()
+        .child(clusters_button(shell, cx))
+        .child(div().flex_shrink_0().w(px(24.)).h(px(1.)).bg(t.separator))
+        .child(avatars)
+        .child(add_button(cx))
+}
+
+/// "+" below the avatars: a menu of ways to load a kubeconfig.
+fn add_button(cx: &Context<AppShell>) -> impl IntoElement {
+    let t = tokens(cx);
+    let shell = cx.entity();
+    Button::new("add-cluster")
+        .ghost()
+        .flex_shrink_0()
+        .size(px(32.))
+        .rounded(px(8.))
+        .border_1()
+        .border_dashed()
+        .border_color(t.text_muted)
+        .text_color(t.text_muted)
+        .text_size(px(18.))
+        .label("+")
+        .tooltip("Load kubeconfig")
+        .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, window, _| {
+            load_menu_items(&shell, window, menu)
+        })
+}
+
+/// The pinned contexts that exist in `list`, in pinned order.
+fn pinned<'a>(
+    list: &'a [ContextInfo],
+    pins: &'a [String],
+) -> impl Iterator<Item = &'a ContextInfo> {
+    pins.iter()
+        .filter_map(move |p| list.iter().find(|c| &c.name == p))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ContextInfo, pinned};
+
+    fn ctx(name: &str) -> ContextInfo {
+        ContextInfo {
+            name: name.into(),
+            ..ContextInfo::default()
+        }
+    }
+
+    #[test]
+    fn pinned_keeps_pin_order_and_skips_missing() {
+        let list = [ctx("a"), ctx("b"), ctx("c")];
+        let pins = ["c".to_owned(), "gone".to_owned(), "a".to_owned()];
+        let names: Vec<_> = pinned(&list, &pins).map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["c", "a"]);
+    }
+}

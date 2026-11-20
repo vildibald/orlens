@@ -1,0 +1,651 @@
+use gpui_kit::assets::IconName;
+use gpui_kit::component::Icon;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::chart::AreaChart;
+#[allow(unused_imports)]
+use gpui_kit::component::{Sizable as _, StyledExt as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use k8s_openapi::jiff::Timestamp;
+
+use super::resource_table::metrics::{self, MetricsStatus, UsageCol, fmt_cpu, fmt_mem};
+use super::resource_table::{
+    Data, Extra, ResourceView, UsageView, age, duration, now, status_color,
+};
+use super::theme::Tokens;
+use super::{island::island, theme::tokens};
+use crate::app::{AppShell, FullObject};
+use crate::backend::metrics::Usage;
+use crate::backend::store::details::{Condition, Container, EventInfo, ObjectDetails};
+use crate::backend::store::{Uid, demo};
+use crate::ui::guard;
+
+/// What a masked Secret value shows.
+const MASK: &str = "••••••";
+
+/// A data value as shown: masked for an unrevealed Secret.
+const fn shown_value<'a>(data: &Data, value: &'a str, reveal: bool) -> &'a str {
+    if data.secret && !reveal { MASK } else { value }
+}
+
+/// Details drawer for the selected row; `None` if the row is gone.
+pub fn render(shell: &AppShell, uid: &Uid, cx: &Context<AppShell>) -> Option<Div> {
+    let t = tokens(cx);
+    let (name, fields) = shell.view.details(uid, cx)?;
+    let field = |k: SharedString, v: SharedString| {
+        let el = if k == "Status" || k == "Type" {
+            div()
+                .text_color(status_color(&t, &v))
+                .child(v)
+                .into_any_element()
+        } else {
+            v.into_any_element()
+        };
+        kv(&t, k, el)
+    };
+    let usage = shell.view.usage(uid, cx).map(|u| usage_section(&t, &u));
+    let writable = !guard::is_read_only(shell.active_context.as_deref(), cx);
+    let toolbar = actions(shell, uid, writable, cx);
+    let lazy = match &shell.full_object {
+        FullObject::Loading if demo::demo_pods().is_some() => {
+            muted(&t, "Full object not available in demo mode.").pt_3()
+        }
+        FullObject::Loading => muted(&t, "Loading…").pt_3(),
+        FullObject::Error(e) => div().pt_3().text_color(t.danger).child(e.clone()),
+        FullObject::Loaded(e) => loaded(uid, e, shell.reveal_secret, writable, cx),
+    };
+
+    Some(
+        island(cx)
+            .child(
+                h_flex()
+                    .h(px(40.))
+                    .flex_shrink_0()
+                    .px_3()
+                    .gap_2()
+                    .border_b_1()
+                    .border_color(t.separator)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(name),
+                    )
+                    .child(
+                        Button::new("close-details")
+                            .small()
+                            .ghost()
+                            .label("✕")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.clear_selection(window, cx);
+                            })),
+                    ),
+            )
+            .children(toolbar)
+            .child(
+                v_flex()
+                    .id("details-body")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_3()
+                    .children(fields.into_iter().map(|(k, v)| field(k, v)))
+                    .children(usage)
+                    .child(lazy),
+            ),
+    )
+}
+
+/// Actions on the drawer's object: Logs for a pod, Shell for a pod or node,
+/// then Edit and Copy YAML once the full object is loaded. Shell and Edit
+/// only when `writable`. `None` when none apply.
+fn actions(shell: &AppShell, uid: &Uid, writable: bool, cx: &Context<AppShell>) -> Option<Div> {
+    let t = tokens(cx);
+    let pod = matches!(shell.view, ResourceView::Pods(_));
+    let node = matches!(shell.view, ResourceView::Nodes(_));
+    let loaded = matches!(shell.full_object, FullObject::Loaded(_));
+    let logs = pod;
+    let open_shell = (pod || node) && writable;
+    let edit = loaded && writable;
+    if !(logs || open_shell || loaded) {
+        return None;
+    }
+    let (logs_uid, shell_uid) = (uid.clone(), uid.clone());
+    Some(
+        h_flex()
+            .flex_shrink_0()
+            .flex_wrap()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .border_b_1()
+            .border_color(t.separator)
+            .when(logs, |r| {
+                r.child(
+                    Button::new("pod-logs")
+                        .small()
+                        .ghost()
+                        .icon(Icon::new(IconName::ScrollText))
+                        .label("Logs")
+                        .tooltip("Stream the pod's logs in a new tab")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_logs(&logs_uid, None, false, window, cx);
+                        })),
+                )
+            })
+            .when(open_shell, |r| {
+                r.child(
+                    Button::new("open-shell")
+                        .small()
+                        .ghost()
+                        .icon(Icon::new(IconName::SquareTerminal))
+                        .label("Shell")
+                        .tooltip(if pod {
+                            "Open a shell in the pod in a new tab"
+                        } else {
+                            "Open a shell on the node in a new tab (starts a privileged pod)"
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if pod {
+                                this.open_shell(&shell_uid, None, window, cx);
+                            } else {
+                                this.open_node_shell(&shell_uid, window, cx);
+                            }
+                        })),
+                )
+            })
+            .when(edit, |r| {
+                r.child(
+                    Button::new("edit-yaml")
+                        .small()
+                        .ghost()
+                        .icon(Icon::new(IconName::SquarePen))
+                        .label("Edit")
+                        .tooltip("Edit the YAML in a new tab")
+                        .on_click(cx.listener(|this, _, window, cx| this.yaml_edit(window, cx))),
+                )
+            })
+            .when(loaded, |r| {
+                r.child(
+                    Button::new("copy-yaml")
+                        .small()
+                        .ghost()
+                        .icon(Icon::new(IconName::Copy))
+                        .label("Copy YAML")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let yaml = this.yaml.editor.read(cx).value();
+                            cx.write_to_clipboard(ClipboardItem::new_string(yaml.to_string()));
+                        })),
+                )
+            }),
+    )
+}
+
+/// Sections read from the fetched object.
+/// `writable`: whether to offer container shells (not in read-only
+/// contexts).
+fn loaded(uid: &Uid, e: &Extra, reveal: bool, writable: bool, cx: &Context<AppShell>) -> Div {
+    let t = tokens(cx);
+    let d = &e.details;
+    let now = now();
+    v_flex()
+        .child(section(&t, "Metadata", metadata(&t, d, now)))
+        .child(section(&t, "Labels", pairs(&t, &d.labels, "=")))
+        .when(!d.annotations.is_empty(), |s| {
+            s.child(section(&t, "Annotations", annotations(&t, d)))
+        })
+        .when(!d.owners.is_empty(), |s| {
+            s.child(section(
+                &t,
+                "Owners",
+                v_flex().children(d.owners.iter().map(|o| {
+                    h_flex()
+                        .gap_1()
+                        .child(div().text_color(t.text_muted).child(o.kind.clone()))
+                        .child(div().flex_1().min_w_0().truncate().child(o.name.clone()))
+                        .when(o.controller, |r| r.child(muted(&t, "controller")))
+                })),
+            ))
+        })
+        .when(!d.conditions.is_empty(), |s| {
+            s.child(section(
+                &t,
+                "Conditions",
+                v_flex().children(d.conditions.iter().map(|c| condition(&t, c, now))),
+            ))
+        })
+        .children(
+            d.sections
+                .iter()
+                .map(|s| section(&t, s.title.clone(), rows(&t, &s.rows))),
+        )
+        .when(!d.containers.is_empty(), |s| {
+            s.child(section(
+                &t,
+                "Containers",
+                v_flex().gap_2().children(
+                    d.containers
+                        .iter()
+                        .enumerate()
+                        .map(|(ix, c)| container(&t, uid, ix, c, writable, cx)),
+                ),
+            ))
+        })
+        .children(e.data.as_ref().map(|data| data_section(data, reveal, cx)))
+        .child(section(&t, "Events", events(&t, &e.events, now)))
+}
+
+/// CPU and memory of a pod or node: the latest values and charts of the
+/// kept samples, or why there are none.
+fn usage_section(t: &Tokens, u: &UsageView) -> Div {
+    let body = match &u.status {
+        MetricsStatus::Pending => muted(t, "Waiting for metrics…"),
+        MetricsStatus::Unavailable(msg) => muted(t, format!("Metrics unavailable: {msg}")),
+        MetricsStatus::Live if u.samples.is_empty() => muted(t, "No metrics for this object yet."),
+        MetricsStatus::Live => v_flex()
+            .gap_2()
+            .child(usage_chart(t, UsageCol::Cpu, u))
+            .child(usage_chart(t, UsageCol::Mem, u)),
+    };
+    let body = body.when_some(u.error.as_ref(), |d, e| {
+        d.child(
+            div()
+                .text_size(px(12.))
+                .text_color(t.warning)
+                .line_clamp(2)
+                .child(format!("Last poll failed: {e}")),
+        )
+    });
+    section(t, "Usage", body)
+}
+
+/// One usage value over the kept samples, with the latest value above it.
+fn usage_chart(t: &Tokens, col: UsageCol, u: &UsageView) -> Div {
+    let (label, value): (&'static str, fn(Usage) -> u32) = match col {
+        UsageCol::Cpu => ("CPU", |x| x.cpu_m),
+        UsageCol::Mem => ("Memory", |x| x.mem_kib),
+    };
+    let fmt = move |v: u32| match col {
+        UsageCol::Cpu => fmt_cpu(v),
+        UsageCol::Mem => fmt_mem(v),
+    };
+    let latest = u.samples.last().map_or(0, |&(at, _)| at);
+    let current = u
+        .samples
+        .last()
+        .map(|&(_, x)| metrics::cell(Some(x), col, u.allocatable))
+        .unwrap_or_default();
+    let max = u.samples.iter().map(|&(_, x)| value(x)).max().unwrap_or(0);
+    // (time label, plotted value, raw value for the tooltip)
+    let data: Vec<(SharedString, f64, u32)> = u
+        .samples
+        .iter()
+        .map(|&(at, x)| {
+            let ago = latest - at;
+            let label = if ago == 0 {
+                "now".to_owned()
+            } else {
+                format!("-{}", duration(ago))
+            };
+            (label.into(), f64::from(value(x)), value(x))
+        })
+        .collect();
+    let chart = (data.len() >= 2).then(|| {
+        div().h(px(56.)).child(
+            AreaChart::new(data)
+                .x(|d: &(SharedString, f64, u32)| d.0.clone())
+                .y(|d: &(SharedString, f64, u32)| d.1)
+                .stroke(t.accent)
+                .fill(t.accent.opacity(0.2))
+                .linear()
+                .x_axis(false)
+                .grid(false)
+                .y_domain(0., f64::from(max).max(1.) * 1.2)
+                .tooltip_value(move |d: &(SharedString, f64, u32), _, _| fmt(d.2).into())
+                .name(label)
+                .id(label),
+        )
+    });
+    v_flex()
+        .gap_1()
+        .child(
+            h_flex()
+                .gap_2()
+                .child(div().flex_1().text_color(t.text_muted).child(label))
+                .child(div().child(current)),
+        )
+        .children(chart)
+}
+
+fn section(t: &Tokens, title: impl Into<SharedString>, body: impl IntoElement) -> Div {
+    v_flex()
+        .pt_3()
+        .gap_1()
+        .child(
+            div()
+                .text_color(t.text_muted)
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(title.into()),
+        )
+        .child(body)
+}
+
+fn muted(t: &Tokens, s: impl Into<SharedString>) -> Div {
+    div().text_color(t.text_muted).child(s.into())
+}
+
+/// One key/value line with a fixed key column.
+fn kv(t: &Tokens, k: impl Into<SharedString>, v: impl IntoElement) -> Div {
+    h_flex()
+        .py_1()
+        .border_b_1()
+        .border_color(t.separator)
+        .child(
+            div()
+                .w(px(110.))
+                .flex_shrink_0()
+                .text_color(t.text_muted)
+                .child(k.into()),
+        )
+        .child(div().flex_1().min_w_0().truncate().child(v))
+}
+
+/// `3d (2026-11-14T10:00:00Z)`; `-` if unknown.
+fn when(now: i64, secs: i64) -> String {
+    match Timestamp::from_second(secs) {
+        Ok(ts) if secs != 0 => format!("{} ({ts})", age(now, secs)),
+        _ => "-".into(),
+    }
+}
+
+fn metadata(t: &Tokens, d: &ObjectDetails, now: i64) -> Div {
+    v_flex()
+        .child(kv(t, "Created", when(now, d.created)))
+        .child(kv(t, "UID", d.uid.clone()))
+        .child(kv(t, "Resource ver.", d.resource_version.clone()))
+        .when_some(d.generation, |s, g| {
+            s.child(kv(t, "Generation", g.to_string()))
+        })
+        .when(!d.finalizers.is_empty(), |s| {
+            s.child(kv(t, "Finalizers", d.finalizers.join(", ")))
+        })
+}
+
+/// `k=v` lines in mono, or "none".
+fn pairs(t: &Tokens, pairs: &[(String, String)], sep: &str) -> Div {
+    if pairs.is_empty() {
+        return muted(t, "none");
+    }
+    v_flex()
+        .font_family(t.font_mono)
+        .text_size(px(12.))
+        .children(
+            pairs
+                .iter()
+                .map(|(k, v)| div().truncate().child(format!("{k}{sep}{v}"))),
+        )
+}
+
+/// Key above value, the value wrapped: for kind-specific sections whose
+/// values are long (listeners, route rules).
+fn rows(t: &Tokens, rows: &[(String, String)]) -> Div {
+    v_flex()
+        .gap_1()
+        .text_size(px(12.))
+        .children(rows.iter().map(|(k, v)| {
+            v_flex()
+                .child(
+                    div()
+                        .truncate()
+                        .font_family(t.font_mono)
+                        .text_color(t.text_muted)
+                        .child(k.clone()),
+                )
+                .child(div().pl_2().line_clamp(3).child(v.clone()))
+        }))
+}
+
+fn annotations(t: &Tokens, d: &ObjectDetails) -> Div {
+    v_flex()
+        .gap_1()
+        .font_family(t.font_mono)
+        .text_size(px(12.))
+        .children(d.annotations.iter().map(|(k, v)| {
+            v_flex()
+                .child(div().truncate().text_color(t.text_muted).child(k.clone()))
+                .child(div().pl_2().line_clamp(3).child(v.clone()))
+        }))
+}
+
+/// Whether a condition is healthy: `None` if its status is unknown. Some
+/// types are bad when `True` (`MemoryPressure`, `ReplicaFailure`, …).
+fn condition_ok(kind: &str, status: &str) -> Option<bool> {
+    let negative = kind.ends_with("Pressure")
+        || matches!(
+            kind,
+            "NetworkUnavailable" | "ReplicaFailure" | "Failed" | "Stalled" | "Degraded"
+        );
+    match status {
+        "True" => Some(!negative),
+        "False" => Some(negative),
+        _ => None,
+    }
+}
+
+fn condition(t: &Tokens, c: &Condition, now: i64) -> Div {
+    let color = match condition_ok(&c.kind, &c.status) {
+        Some(true) => t.success,
+        Some(false) => t.danger,
+        None => t.warning,
+    };
+    v_flex()
+        .py_1()
+        .border_b_1()
+        .border_color(t.separator)
+        .child(
+            h_flex()
+                .gap_2()
+                .child(div().flex_1().min_w_0().truncate().child(c.kind.clone()))
+                .child(div().text_color(color).child(c.status.clone()))
+                .when(c.last_transition != 0, |r| {
+                    r.child(muted(t, age(now, c.last_transition)))
+                }),
+        )
+        .when(!c.reason.is_empty(), |s| {
+            s.child(muted(t, c.reason.clone()))
+        })
+        .when(!c.message.is_empty(), |s| {
+            s.child(
+                div()
+                    .text_size(px(12.))
+                    .line_clamp(3)
+                    .child(c.message.clone()),
+            )
+        })
+}
+
+fn container(
+    t: &Tokens,
+    uid: &Uid,
+    ix: usize,
+    c: &Container,
+    writable: bool,
+    cx: &Context<AppShell>,
+) -> Div {
+    let logs = |previous: bool| {
+        let (uid, name) = (uid.clone(), c.name.clone());
+        Button::new(("container-logs", ix * 2 + usize::from(previous)))
+            .xsmall()
+            .ghost()
+            .label(if previous { "Previous" } else { "Logs" })
+            .tooltip(if previous {
+                "Logs of the container's previous instance"
+            } else {
+                "Stream the container's logs in the dock"
+            })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open_logs(&uid, Some(name.clone()), previous, window, cx);
+            }))
+    };
+    let shell = {
+        let (uid, name) = (uid.clone(), c.name.clone());
+        Button::new(("container-shell", ix))
+            .xsmall()
+            .ghost()
+            .label("Shell")
+            .tooltip("Open a shell in the container in the dock")
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open_shell(&uid, Some(name.clone()), window, cx);
+            }))
+    };
+    let running = writable && c.state.starts_with("Running");
+    let color = if c.ready || c.state.starts_with("Terminated: Completed") {
+        if c.ready { t.success } else { t.text_muted }
+    } else if c.state.starts_with("Running") || c.state.is_empty() {
+        t.warning
+    } else {
+        t.danger
+    };
+    v_flex()
+        .child(
+            h_flex()
+                .gap_2()
+                .child(div().size(px(8.)).rounded_full().bg(color))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(c.name.clone()),
+                )
+                .when(c.init, |r| r.child(muted(t, "init")))
+                .when(c.restarts > 0, |r| {
+                    r.child(
+                        div()
+                            .text_color(t.warning)
+                            .child(format!("{} restarts", c.restarts)),
+                    )
+                })
+                .when(c.restarts > 0, |r| r.child(logs(true)))
+                .child(logs(false))
+                .when(running, |r| r.child(shell)),
+        )
+        .child(
+            div()
+                .pl_4()
+                .truncate()
+                .font_family(t.font_mono)
+                .text_size(px(12.))
+                .text_color(t.text_muted)
+                .child(c.image.clone()),
+        )
+        .when(!c.state.is_empty(), |s| {
+            s.child(div().pl_4().truncate().child(c.state.clone()))
+        })
+}
+
+fn events(t: &Tokens, events: &Result<Vec<EventInfo>, String>, now: i64) -> Div {
+    match events {
+        Err(e) => div().text_color(t.danger).child(e.clone()),
+        Ok(list) if list.is_empty() => muted(t, "none"),
+        Ok(list) => v_flex().children(list.iter().map(|e| {
+            v_flex()
+                .py_1()
+                .border_b_1()
+                .border_color(t.separator)
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_color(status_color(t, &e.kind))
+                                .child(e.kind.clone()),
+                        )
+                        .child(div().flex_1().min_w_0().truncate().child(e.reason.clone()))
+                        .when(e.count > 1, |r| r.child(muted(t, format!("×{}", e.count))))
+                        .child(muted(t, age(now, e.last_seen))),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .line_clamp(3)
+                        .child(e.message.clone()),
+                )
+        })),
+    }
+}
+
+/// Config map or secret keys and values; Secret values stay masked until
+/// the user reveals them.
+fn data_section(data: &Data, reveal: bool, cx: &Context<AppShell>) -> Div {
+    let t = tokens(cx);
+    let header = h_flex()
+        .gap_2()
+        .child(
+            div()
+                .flex_1()
+                .text_color(t.text_muted)
+                .font_weight(FontWeight::SEMIBOLD)
+                .child("Data"),
+        )
+        .when(data.secret && !data.entries.is_empty(), |d| {
+            d.child(
+                Button::new("reveal-secret")
+                    .xsmall()
+                    .ghost()
+                    .label(if reveal { "Hide values" } else { "Show values" })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.reveal_secret = !this.reveal_secret;
+                        cx.notify();
+                    })),
+            )
+        });
+    let body = if data.entries.is_empty() {
+        muted(&t, "none")
+    } else {
+        v_flex()
+            .gap_1()
+            .font_family(t.font_mono)
+            .text_size(px(12.))
+            .children(data.entries.iter().map(|(k, v)| {
+                v_flex()
+                    .child(div().truncate().text_color(t.text_muted).child(k.clone()))
+                    .child(
+                        div()
+                            .pl_2()
+                            .line_clamp(6)
+                            .child(shown_value(data, v, reveal).to_owned()),
+                    )
+            }))
+    };
+    v_flex().pt_3().gap_1().child(header).child(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Data, MASK, condition_ok, shown_value};
+
+    #[test]
+    fn secret_values_are_masked_until_revealed() {
+        let secret = Data {
+            secret: true,
+            entries: Vec::new(),
+        };
+        assert_eq!(shown_value(&secret, "hunter2", false), MASK);
+        assert_eq!(shown_value(&secret, "hunter2", true), "hunter2");
+        let cm = Data::default();
+        assert_eq!(shown_value(&cm, "v", false), "v");
+    }
+
+    #[test]
+    fn condition_polarity() {
+        assert_eq!(condition_ok("Ready", "True"), Some(true));
+        assert_eq!(condition_ok("Ready", "False"), Some(false));
+        assert_eq!(condition_ok("MemoryPressure", "False"), Some(true));
+        assert_eq!(condition_ok("ReplicaFailure", "True"), Some(false));
+        assert_eq!(condition_ok("Ready", "Unknown"), None);
+    }
+}

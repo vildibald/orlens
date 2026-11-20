@@ -1,0 +1,799 @@
+//! One `kube::Client` per kubeconfig context, built lazily and cached.
+//!
+//! Building a client for an exec-plugin user first runs the plugin through
+//! [`login::prelogin`], so an interactive login (kubelogin's browser flow)
+//! shows up in the UI and never blocks a tokio worker.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, PoisonError};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, Result};
+use futures::{Stream, StreamExt as _, future, stream};
+use kube::Client;
+use kube::config::{Config, ExecConfig, KubeConfigOptions, Kubeconfig};
+use tokio::sync::{Mutex, RwLock, oneshot, watch};
+
+use super::kubeconfig::{self, AuthKind, ContextInfo, Source};
+use super::kubeconfig_store::Store;
+use super::login::{self, LOGIN_TIMEOUT, LoginError};
+
+/// Cache key for the kubeconfig's `current-context`.
+const CURRENT: &str = "";
+
+/// A stream that lived this long counts as healthy: its next client
+/// rebuild starts without backoff.
+const STABLE: Duration = Duration::from_secs(60);
+const MIN_REBUILD: Duration = Duration::from_secs(1);
+const MAX_REBUILD: Duration = Duration::from_secs(60);
+
+/// Contexts whose exec plugin waits for an interactive login, with the URL
+/// it printed, if any.
+pub type Logins = HashMap<String, Option<String>>;
+
+/// Contexts found in the kubeconfig, for the UI.
+#[derive(Clone, Debug)]
+pub struct KubeconfigSummary {
+    pub contexts: Vec<ContextInfo>,
+    /// Context to open on its own: the default kubeconfig's `current-context`
+    /// (or first context). `None` when there is no default kubeconfig.
+    pub current: Option<String>,
+    /// Remembered sources that failed to load and were skipped.
+    pub warnings: Vec<String>,
+}
+
+/// A kubeconfig loaded in the app, as the manage dialog lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LoadedSource {
+    /// A remembered file or folder (or, without a store, pasted YAML).
+    Source(Source),
+    /// Pasted YAML saved in the store folder.
+    Pasted(PathBuf),
+}
+
+/// One row of the manage dialog.
+#[derive(Clone, Debug)]
+pub struct SourceInfo {
+    pub source: LoadedSource,
+    /// Context names it provides, or why it cannot be read.
+    pub contexts: Result<Vec<String>, String>,
+}
+
+/// Cheap to clone; all clones share the cache.
+#[derive(Clone, Default)]
+pub struct ClientPool {
+    /// Cached clients with their generation, so a stale client's user can
+    /// drop it without dropping a newer one.
+    clients: Arc<Mutex<HashMap<String, (u64, Client)>>>,
+    next_gen: Arc<AtomicU64>,
+    /// One lock per context, held while its client is built, so concurrent
+    /// callers never start two logins (two browser prompts).
+    builds: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    logins: Arc<watch::Sender<Logins>>,
+    /// Cancels the running login of a context.
+    cancels: Arc<std::sync::Mutex<HashMap<String, oneshot::Sender<()>>>>,
+    /// Contexts whose last login was cancelled or timed out: no new login
+    /// (browser prompt) until [`Self::invalidate`] asks for one.
+    blocked: Arc<std::sync::Mutex<HashSet<String>>>,
+    kubeconfig: Arc<RwLock<Option<Arc<Kubeconfig>>>>,
+    /// Kubeconfigs the user loaded, merged after the default one.
+    sources: Arc<Mutex<Vec<Source>>>,
+    /// Where loaded sources persist; `None` keeps them in memory only.
+    store: Option<Arc<Store>>,
+}
+
+impl ClientPool {
+    /// Pool whose loaded kubeconfigs persist in `store`; reads the
+    /// remembered sources now.
+    pub fn with_store(store: Store) -> Self {
+        Self {
+            sources: Arc::new(Mutex::new(store.read_sources())),
+            store: Some(Arc::new(store)),
+            ..Self::default()
+        }
+    }
+
+    /// (Re)read the default kubeconfig and every loaded source, replacing the
+    /// previous one and dropping all cached clients. Sources that fail are
+    /// skipped and reported in `warnings`.
+    ///
+    /// # Errors
+    /// Only if the loader task dies.
+    pub async fn load_kubeconfig(&self) -> Result<KubeconfigSummary> {
+        let sources = self.sources.lock().await;
+        self.load_with(sources.clone()).await
+    }
+
+    /// Validate `extra`, remember it (pasted YAML is saved to the store's
+    /// folder) and reload. On error nothing is remembered.
+    ///
+    /// # Errors
+    /// If a source cannot be read, parsed, holds no contexts, or cannot be saved.
+    pub async fn add_sources(&self, extra: Vec<Source>) -> Result<KubeconfigSummary> {
+        // Held across the load so concurrent adds cannot drop each other.
+        let mut sources = self.sources.lock().await;
+        let current = sources.clone();
+        let store = self.store.clone();
+        let next = tokio::task::spawn_blocking(move || remember(current, extra, store.as_deref()))
+            .await
+            .context("kubeconfig loader panicked")??;
+        sources.clone_from(&next);
+        drop(sources);
+        self.load_with(next).await
+    }
+
+    /// Every kubeconfig loaded in the app (not the default one), with the
+    /// contexts each provides.
+    ///
+    /// # Errors
+    /// Only if the reader task dies.
+    pub async fn list_sources(&self) -> Result<Vec<SourceInfo>> {
+        let sources = self.sources.lock().await.clone();
+        let store = self.store.clone();
+        tokio::task::spawn_blocking(move || {
+            let pasted = store.as_ref().map(|s| s.pasted_files()).unwrap_or_default();
+            sources
+                .into_iter()
+                .map(LoadedSource::Source)
+                .chain(pasted.into_iter().map(LoadedSource::Pasted))
+                .map(|source| {
+                    let src = match &source {
+                        LoadedSource::Source(s) => s.clone(),
+                        LoadedSource::Pasted(p) => Source::File(p.clone()),
+                    };
+                    let contexts = kubeconfig::read_source(&src)
+                        .map(|kc| kc.contexts.into_iter().map(|c| c.name).collect())
+                        .map_err(|e| format!("{e:#}"));
+                    SourceInfo { source, contexts }
+                })
+                .collect()
+        })
+        .await
+        .context("kubeconfig reader panicked")
+    }
+
+    /// Forget a loaded kubeconfig and reload. Remembered files and folders
+    /// are only dropped from the list; pasted YAML is deleted from the store.
+    ///
+    /// # Errors
+    /// If the list cannot be saved or the pasted file cannot be deleted.
+    pub async fn remove_source(&self, source: LoadedSource) -> Result<KubeconfigSummary> {
+        let mut sources = self.sources.lock().await;
+        let store = self.store.clone();
+        let mut next = sources.clone();
+        let next = tokio::task::spawn_blocking(move || -> Result<Vec<Source>> {
+            match (source, store.as_deref()) {
+                (LoadedSource::Pasted(path), Some(store)) => store.remove_pasted(&path)?,
+                (LoadedSource::Pasted(path), None) => {
+                    anyhow::bail!("{} is not a pasted kubeconfig", path.display())
+                }
+                (LoadedSource::Source(src), store) => {
+                    next.retain(|s| *s != src);
+                    if let Some(store) = store {
+                        store.write_sources(&next)?;
+                    }
+                }
+            }
+            Ok(next)
+        })
+        .await
+        .context("kubeconfig writer panicked")??;
+        sources.clone_from(&next);
+        drop(sources);
+        self.load_with(next).await
+    }
+
+    async fn load_with(&self, sources: Vec<Source>) -> Result<KubeconfigSummary> {
+        let pasted = self.store.as_ref().map(|s| s.pasted_dir());
+        let loaded =
+            tokio::task::spawn_blocking(move || kubeconfig::load(&sources, pasted.as_deref()))
+                .await
+                .context("kubeconfig loader panicked")?;
+        *self.kubeconfig.write().await = Some(Arc::new(loaded.raw));
+        self.invalidate_all().await;
+        Ok(KubeconfigSummary {
+            contexts: loaded.contexts,
+            current: loaded.current,
+            warnings: loaded.warnings,
+        })
+    }
+
+    /// The loaded kubeconfig (every source merged, exec commands resolved)
+    /// with `context` as its current context and, if given, `namespace` as
+    /// that context's namespace: what `kubectl` in a local terminal reads.
+    ///
+    /// # Errors
+    /// If no kubeconfig is loaded or `context` is not in it.
+    pub async fn kubeconfig_for(
+        &self,
+        context: &str,
+        namespace: Option<String>,
+    ) -> Result<Kubeconfig> {
+        let mut kc = Kubeconfig::clone(&*self.kubeconfig().await?);
+        let ctx = kc
+            .contexts
+            .iter_mut()
+            .find(|c| c.name == context)
+            .with_context(|| format!("context {context} is not in the kubeconfig"))?;
+        if let (Some(ns), Some(c)) = (namespace, ctx.context.as_mut()) {
+            c.namespace = Some(ns);
+        }
+        kc.current_context = Some(context.to_owned());
+        Ok(kc)
+    }
+
+    async fn kubeconfig(&self) -> Result<Arc<Kubeconfig>> {
+        let cached = self.kubeconfig.read().await.clone();
+        if let Some(kc) = cached {
+            return Ok(kc);
+        }
+        self.load_kubeconfig().await?;
+        self.kubeconfig
+            .read()
+            .await
+            .clone()
+            .context("kubeconfig not loaded")
+    }
+
+    /// Client for `context` (`None` = kubeconfig's current context).
+    ///
+    /// Must be called from within the tokio runtime: building a `Client`
+    /// spawns its tower buffer task.
+    ///
+    /// # Errors
+    /// If the kubeconfig cannot be loaded, the context does not exist, or
+    /// its exec plugin login fails.
+    pub async fn client(&self, context: Option<&str>) -> Result<Client> {
+        Ok(self.client_entry(context).await?.1)
+    }
+
+    /// Like [`Self::client`], with the client's generation for
+    /// [`Self::invalidate_gen`].
+    async fn client_entry(&self, context: Option<&str>) -> Result<(u64, Client)> {
+        let key = context.unwrap_or(CURRENT);
+        if let Some(e) = self.clients.lock().await.get(key) {
+            return Ok(e.clone());
+        }
+        // Builds of one context wait for each other; other contexts go on.
+        let build = self
+            .builds
+            .lock()
+            .await
+            .entry(key.to_owned())
+            .or_default()
+            .clone();
+        let _build = build.lock().await;
+        if let Some(e) = self.clients.lock().await.get(key) {
+            return Ok(e.clone());
+        }
+        let kc = self.kubeconfig().await?;
+        let options = KubeConfigOptions {
+            context: context.map(str::to_owned),
+            ..Default::default()
+        };
+        let config = Config::from_custom_kubeconfig((*kc).clone(), &options)
+            .await
+            .with_context(|| {
+                format!(
+                    "loading kubeconfig context {}",
+                    context.unwrap_or("(current)")
+                )
+            })?;
+        if let Some(exec) = &config.auth_info.exec {
+            self.login(key, exec).await?;
+        }
+        // kube runs exec plugins synchronously while building the client.
+        let client = tokio::task::spawn_blocking(move || Client::try_from(config))
+            .await
+            .context("kube client builder panicked")?
+            .context("creating kube client")?;
+        let entry = (self.next_gen.fetch_add(1, Ordering::Relaxed), client);
+        self.clients
+            .lock()
+            .await
+            .insert(key.to_owned(), entry.clone());
+        Ok(entry)
+    }
+
+    /// Run `exec` through [`login::prelogin`], publishing its waiting state.
+    async fn login(&self, key: &str, exec: &ExecConfig) -> Result<()> {
+        if lock(&self.blocked).contains(key) {
+            return Err(LoginError::Cancelled.into());
+        }
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        lock(&self.cancels).insert(key.to_owned(), cancel_tx);
+        let _guard = LoginGuard { pool: self, key };
+        let (logins, k) = (self.logins.clone(), key.to_owned());
+        let run = login::prelogin(exec, LOGIN_TIMEOUT, move |url| {
+            logins.send_modify(|m| {
+                m.insert(k.clone(), url.map(str::to_owned));
+            });
+        });
+        let res = tokio::select! {
+            r = run => r,
+            _ = cancel_rx => Err(LoginError::Cancelled.into()),
+        };
+        if let Err(e) = &res
+            && matches!(
+                e.downcast_ref::<LoginError>(),
+                Some(LoginError::Cancelled | LoginError::TimedOut(_))
+            )
+        {
+            lock(&self.blocked).insert(key.to_owned());
+        }
+        res
+    }
+
+    /// Contexts waiting for an interactive login; the current set first,
+    /// then every change.
+    pub fn login_states(&self) -> impl Stream<Item = Logins> + Send + use<> {
+        let mut rx = self.logins.subscribe();
+        rx.mark_changed();
+        stream::unfold(rx, |mut rx| async move {
+            rx.changed().await.ok()?;
+            let v = rx.borrow_and_update().clone();
+            Some((v, rx))
+        })
+    }
+
+    /// Allow a new login for `context` after a cancelled or timed-out one.
+    pub fn allow_login(&self, context: &str) {
+        lock(&self.blocked).remove(context);
+    }
+
+    /// Stop `context`'s running login (killing its plugin). No new login
+    /// starts for it until [`Self::invalidate`].
+    pub fn cancel_login(&self, context: &str) {
+        lock(&self.blocked).insert(context.to_owned());
+        let tx = lock(&self.cancels).remove(context);
+        if let Some(tx) = tx {
+            let _ = tx.send(());
+        }
+    }
+
+    /// Check that `context`'s API server is reachable and authenticates us;
+    /// returns its git version. A rejected token gets one retry with a
+    /// rebuilt client (re-running the exec plugin). Auth failures are
+    /// explained.
+    ///
+    /// # Errors
+    /// If the client cannot be built or the server request fails.
+    pub async fn probe(&self, context: &str) -> Result<String> {
+        let res = match self.version(context).await {
+            Err(e) if is_auth_failure(&e) => self.version(context).await,
+            res => res,
+        };
+        match res {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                let kind = self.auth_kind(context).await;
+                Err(kubeconfig::explain(e, &kind))
+            }
+        }
+    }
+
+    async fn version(&self, context: &str) -> Result<String> {
+        let (generation, client) = self.client_entry(Some(context)).await?;
+        match client.apiserver_version().await {
+            Ok(v) => Ok(v.git_version),
+            Err(e) => {
+                let e = anyhow::Error::new(e);
+                if is_auth_failure(&e) {
+                    self.invalidate_gen(Some(context), generation).await;
+                }
+                Err(e)
+            }
+        }
+    }
+
+    async fn auth_kind(&self, context: &str) -> AuthKind {
+        let Some(kc) = self.kubeconfig.read().await.clone() else {
+            return AuthKind::Other;
+        };
+        kubeconfig::auth_kind(&kc, context)
+    }
+
+    /// Drop a cached client so the next call rebuilds it (re-auth, retry),
+    /// and allow a new login after a cancelled one.
+    pub async fn invalidate(&self, context: Option<&str>) {
+        let key = context.unwrap_or(CURRENT);
+        lock(&self.blocked).remove(key);
+        self.clients.lock().await.remove(key);
+    }
+
+    /// Drop `context`'s client if it is still generation `generation`; a
+    /// newer one (another user already rebuilt it) stays.
+    async fn invalidate_gen(&self, context: Option<&str>, generation: u64) {
+        let key = context.unwrap_or(CURRENT);
+        let mut clients = self.clients.lock().await;
+        if clients.get(key).is_some_and(|(g, _)| *g == generation) {
+            clients.remove(key);
+        }
+    }
+
+    /// Drop every cached client.
+    pub async fn invalidate_all(&self) {
+        lock(&self.blocked).clear();
+        self.clients.lock().await.clear();
+    }
+
+    /// The stream `make` builds from `context`'s client, rebuilt with a fresh
+    /// client whenever it ends. Streams built here should run forever and
+    /// end only when their client is no longer accepted (see
+    /// [`until_auth_failure`]), e.g. after the token expired: the fresh
+    /// client re-runs the exec plugin or OIDC refresh. Rebuilds back off
+    /// while streams keep ending quickly. If no client can be built, emits
+    /// `on_err` and ends. Must be polled on the tokio runtime.
+    pub fn resilient<T, S, M, E>(
+        self,
+        context: String,
+        make: M,
+        on_err: E,
+    ) -> impl Stream<Item = T> + Send + use<T, S, M, E>
+    where
+        T: Send + 'static,
+        S: Stream<Item = T> + Send + 'static,
+        M: FnMut(Client) -> S + Send + 'static,
+        E: FnOnce(String) -> T + Send + 'static,
+    {
+        let started: Option<Instant> = None;
+        let state = Some((self, context, make, on_err, started, Duration::ZERO));
+        stream::unfold(state, |state| async move {
+            let (pool, context, mut make, on_err, started, mut delay) = state?;
+            if let Some(started) = started {
+                delay = next_delay(started.elapsed(), delay);
+                tokio::time::sleep(delay).await;
+            }
+            match pool.client_entry(Some(&context)).await {
+                Ok((generation, client)) => {
+                    let (p, c) = (pool.clone(), context.clone());
+                    let done = stream::once(async move {
+                        p.invalidate_gen(Some(&c), generation).await;
+                    })
+                    .filter_map(|()| future::ready(None));
+                    let s = make(client).chain(done).left_stream();
+                    let next = (pool, context, make, on_err, Some(Instant::now()), delay);
+                    Some((s, Some(next)))
+                }
+                Err(e) => {
+                    let s = stream::once(future::ready(on_err(format!("{e:#}")))).right_stream();
+                    Some((s, None))
+                }
+            }
+        })
+        .flatten()
+    }
+}
+
+/// Wait before the next rebuild of a stream that lived `lived` after
+/// waiting `last`.
+fn next_delay(lived: Duration, last: Duration) -> Duration {
+    if lived >= STABLE {
+        Duration::ZERO
+    } else {
+        (last * 2).clamp(MIN_REBUILD, MAX_REBUILD)
+    }
+}
+
+/// Clears a login's waiting state and cancel handle, also when the login
+/// future is dropped.
+struct LoginGuard<'a> {
+    pool: &'a ClientPool,
+    key: &'a str,
+}
+
+impl Drop for LoginGuard<'_> {
+    fn drop(&mut self) {
+        lock(&self.pool.cancels).remove(self.key);
+        self.pool
+            .logins
+            .send_if_modified(|m| m.remove(self.key).is_some());
+    }
+}
+
+fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Whether `err` means the API server no longer accepts our credentials (401)
+/// or the credentials could not be obtained or refreshed.
+pub fn is_auth_failure(err: &anyhow::Error) -> bool {
+    err.chain().any(is_auth_error)
+}
+
+/// Like [`is_auth_failure`], for one error of a chain.
+pub fn is_auth_error(e: &(dyn std::error::Error + 'static)) -> bool {
+    use kube::runtime::watcher;
+    if let Some(e) = e.downcast_ref::<kube::Error>() {
+        return match e {
+            kube::Error::Api(s) => s.code == 401,
+            kube::Error::Auth(_) => true,
+            _ => false,
+        };
+    }
+    if let Some(watcher::Error::WatchError(s)) = e.downcast_ref::<watcher::Error>() {
+        return s.code == 401;
+    }
+    e.downcast_ref::<kube::client::AuthError>().is_some()
+}
+
+/// `s` up to and including its first error that [`is_auth_failure`]; ends
+/// there so [`ClientPool::resilient`] rebuilds the client.
+pub fn until_auth_failure<T, E>(
+    s: impl Stream<Item = Result<T, E>> + Send,
+) -> impl Stream<Item = Result<T, E>> + Send
+where
+    T: Send,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    s.scan(false, |failed, item| {
+        if *failed {
+            return future::ready(None);
+        }
+        if let Err(e) = &item {
+            let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(e);
+            while let Some(err) = cur {
+                if is_auth_error(err) {
+                    *failed = true;
+                    break;
+                }
+                cur = err.source();
+            }
+        }
+        future::ready(Some(item))
+    })
+}
+
+/// `current` plus the valid `extra` sources, persisted to `store`. Pasted
+/// YAML goes to the store's folder (loaded on its own) instead of the list.
+fn remember(
+    current: Vec<Source>,
+    extra: Vec<Source>,
+    store: Option<&Store>,
+) -> Result<Vec<Source>> {
+    let mut next = current;
+    for src in extra {
+        let kc = kubeconfig::read_source(&src)?;
+        match (src, store) {
+            (Source::Raw(yaml), Some(store)) => {
+                let name = kc.contexts.first().map_or("pasted", |c| c.name.as_str());
+                store.save_pasted(&yaml, name)?;
+            }
+            (src, _) if !next.contains(&src) => next.push(src),
+            _ => {}
+        }
+    }
+    if let Some(store) = store {
+        store.write_sources(&next)?;
+    }
+    Ok(next)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MISSING_PLUGIN: &str = r"
+apiVersion: v1
+kind: Config
+clusters:
+- name: c
+  cluster: { server: http://127.0.0.1:1 }
+users:
+- name: u
+  user:
+    exec:
+      apiVersion: client.authentication.k8s.io/v1beta1
+      command: orlens-test-no-such-plugin
+      interactiveMode: Never
+contexts:
+- name: ctx
+  context: { cluster: c, user: u }
+";
+
+    fn rt() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    /// A pool whose context `ctx` authenticates with the script `plugin`.
+    async fn pool_with_plugin(plugin: &std::path::Path) -> ClientPool {
+        let pool = ClientPool::default();
+        let yaml = MISSING_PLUGIN
+            .replace("orlens-test-no-such-plugin", &plugin.to_string_lossy())
+            .replace("      interactiveMode: Never\n", "");
+        *pool.kubeconfig.write().await = Some(Arc::new(Kubeconfig::from_yaml(&yaml).unwrap()));
+        pool
+    }
+
+    fn runs(counter: &std::path::Path) -> usize {
+        std::fs::read_to_string(counter).map_or(0, |s| s.lines().count())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_clients_log_in_once() {
+        use crate::backend::login::tests::{CRED, script};
+        let dir = std::env::temp_dir().join(format!("orlens-login-once-{}", std::process::id()));
+        let counter = dir.join("runs");
+        let plugin = script(
+            "once",
+            &format!("echo run >> {}\nsleep 0.3\n{CRED}", counter.display()),
+        );
+        let rt = rt();
+        // kube itself runs the plugin more than once per build; count a
+        // single build first.
+        rt.block_on(async {
+            pool_with_plugin(&plugin)
+                .await
+                .client(Some("ctx"))
+                .await
+                .unwrap();
+        });
+        let single = runs(&counter);
+        assert!(single >= 2, "pre-login did not run: {single}");
+        std::fs::remove_file(&counter).unwrap();
+        rt.block_on(async {
+            let pool = pool_with_plugin(&plugin).await;
+            let (a, b) = tokio::join!(pool.client(Some("ctx")), pool.client(Some("ctx")));
+            a.unwrap();
+            b.unwrap();
+            assert_eq!(pool.logins.borrow().len(), 0);
+        });
+        assert_eq!(runs(&counter), single);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelled_login_blocks_until_allowed() {
+        use crate::backend::login::tests::script;
+        let dir =
+            std::env::temp_dir().join(format!("orlens-login-slow-cancel-{}", std::process::id()));
+        let counter = dir.join("runs");
+        let plugin = script(
+            "slow-cancel",
+            &format!("echo run >> {}\nsleep 5", counter.display()),
+        );
+        let rt = rt();
+        rt.block_on(async {
+            let pool = pool_with_plugin(&plugin).await;
+            let p = pool.clone();
+            let connect = tokio::spawn(async move { p.client(Some("ctx")).await });
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            pool.cancel_login("ctx");
+            let Err(err) = connect.await.unwrap() else {
+                panic!("login was not cancelled")
+            };
+            assert!(
+                matches!(err.downcast_ref(), Some(LoginError::Cancelled)),
+                "{err:#}"
+            );
+            // Background reconnects do not reopen the login.
+            let Err(err) = pool.client(Some("ctx")).await else {
+                panic!("a blocked login ran")
+            };
+            assert!(
+                matches!(err.downcast_ref(), Some(LoginError::Cancelled)),
+                "{err:#}"
+            );
+            assert_eq!(runs(&counter), 1);
+            assert!(pool.cancels.lock().unwrap().is_empty());
+        });
+    }
+
+    #[test]
+    fn auth_failure_ends_the_stream() {
+        let status = kube::core::Status::failure("Unauthorized", "Unauthorized").with_code(401);
+        let items: Vec<Result<u8, kube::Error>> =
+            vec![Ok(1), Err(kube::Error::Api(Box::new(status))), Ok(2)];
+        let out: Vec<_> =
+            futures::executor::block_on(until_auth_failure(stream::iter(items)).collect());
+        assert_eq!(out.len(), 2);
+        assert!(out[1].is_err());
+
+        let other = kube::core::Status::failure("Forbidden", "Forbidden").with_code(403);
+        let items: Vec<Result<u8, kube::Error>> =
+            vec![Err(kube::Error::Api(Box::new(other))), Ok(2)];
+        let out: Vec<_> =
+            futures::executor::block_on(until_auth_failure(stream::iter(items)).collect());
+        assert_eq!(out.len(), 2);
+    }
+
+    #[test]
+    fn rebuilds_back_off_until_streams_last() {
+        assert_eq!(
+            next_delay(Duration::from_secs(1), Duration::ZERO),
+            MIN_REBUILD
+        );
+        assert_eq!(
+            next_delay(Duration::from_secs(1), Duration::from_secs(8)),
+            Duration::from_secs(16)
+        );
+        assert_eq!(next_delay(Duration::from_secs(1), MAX_REBUILD), MAX_REBUILD);
+        assert_eq!(next_delay(STABLE, MAX_REBUILD), Duration::ZERO);
+    }
+
+    #[test]
+    fn expired_oidc_token_without_refresh_is_explained() {
+        // id-token {"alg":"none"}.{"exp":1}: long expired.
+        let yaml = r"
+apiVersion: v1
+kind: Config
+clusters:
+- name: c
+  cluster: { server: http://127.0.0.1:1 }
+users:
+- name: u
+  user:
+    auth-provider:
+      name: oidc
+      config:
+        client-id: k8s
+        id-token: eyJhbGciOiJub25lIn0.eyJleHAiOjF9.x
+        idp-issuer-url: http://127.0.0.1:1
+        refresh-token: r
+contexts:
+- name: ctx
+  context: { cluster: c, user: u }
+";
+        let pool = ClientPool::default();
+        let err = rt().block_on(async {
+            *pool.kubeconfig.write().await = Some(Arc::new(Kubeconfig::from_yaml(yaml).unwrap()));
+            pool.probe("ctx").await.unwrap_err()
+        });
+        let msg = format!("{err:#}");
+        assert!(
+            msg.starts_with("OIDC id-token expired and could not be refreshed"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn missing_exec_plugin_is_explained() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let pool = ClientPool::default();
+        let kc = Kubeconfig::from_yaml(MISSING_PLUGIN).unwrap();
+        let err = rt.block_on(async {
+            *pool.kubeconfig.write().await = Some(Arc::new(kc));
+            pool.probe("ctx").await.unwrap_err()
+        });
+        let msg = format!("{err:#}");
+        assert!(
+            msg.starts_with("auth plugin `orlens-test-no-such-plugin` not found on PATH"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn kubeconfig_for_picks_context_and_namespace() {
+        rt().block_on(async {
+            let pool = ClientPool::default();
+            *pool.kubeconfig.write().await =
+                Some(Arc::new(Kubeconfig::from_yaml(MISSING_PLUGIN).unwrap()));
+            let kc = pool
+                .kubeconfig_for("ctx", Some("team".into()))
+                .await
+                .unwrap();
+            assert_eq!(kc.current_context.as_deref(), Some("ctx"));
+            let ns = kc.contexts[0]
+                .context
+                .as_ref()
+                .unwrap()
+                .namespace
+                .as_deref();
+            assert_eq!(ns, Some("team"));
+            // What a terminal's kubectl reads must load back.
+            let yaml = serde_yaml_ng::to_string(&kc).unwrap();
+            let back = Kubeconfig::from_yaml(&yaml).unwrap();
+            assert_eq!(back.current_context.as_deref(), Some("ctx"));
+            assert!(pool.kubeconfig_for("nope", None).await.is_err());
+        });
+    }
+}

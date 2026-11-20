@@ -1,0 +1,377 @@
+//! Interactive shells for the dock's shell tabs: a TTY `exec` into a pod's
+//! container, and a node shell (a temporary privileged pod on the node whose
+//! shell enters the host's namespaces).
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use anyhow::{Context as _, Result, anyhow, bail};
+use futures::{SinkExt as _, Stream, StreamExt as _, stream};
+use k8s_openapi::api::core::v1::{Container, Pod, PodSpec, SecurityContext, Toleration};
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::Status;
+use kube::Api;
+use kube::api::{
+    AttachParams, AttachedProcess, DeleteParams, ObjectMeta, PostParams, TerminalSize,
+};
+use kube::runtime::wait::{await_condition, conditions};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::sync::mpsc;
+
+use super::ClientPool;
+
+/// Most output bytes sent in one event.
+const CHUNK: usize = 64 * 1024;
+/// Where node-shell pods run.
+pub const NODE_SHELL_NAMESPACE: &str = "kube-system";
+const NODE_SHELL_IMAGE: &str = "busybox:1.36";
+/// Longest wait for a node-shell pod to start (image pull included).
+const NODE_SHELL_START: Duration = Duration::from_secs(60);
+/// Label marking node-shell pods, for finding leftovers.
+pub const NODE_SHELL_LABEL: &str = "orlens/node-shell";
+
+/// Starts the best shell available: bash, else sh.
+const SHELL: &str =
+    "export TERM=xterm-256color; command -v bash >/dev/null 2>&1 && exec bash || exec sh";
+
+/// A container to run a shell in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecTarget {
+    pub context: String,
+    pub namespace: String,
+    pub pod: String,
+    /// `None` lets the API server pick (only valid for single-container pods).
+    pub container: Option<String>,
+}
+
+#[derive(Debug)]
+pub enum ExecEvent {
+    /// The session is attached.
+    Connected,
+    Output(Vec<u8>),
+    /// The shell ended; `None` for a clean exit, else why.
+    Exited(Option<String>),
+    Error(String),
+}
+
+/// Command of a shell in a pod's container.
+pub fn pod_shell() -> Vec<String> {
+    vec!["sh".into(), "-c".into(), SHELL.into()]
+}
+
+/// Command of a shell on the node, run in a node-shell pod: enters PID 1's
+/// namespaces, which with `hostPID` are the host's.
+pub fn node_shell() -> Vec<String> {
+    [
+        "nsenter", "-t", "1", "-m", "-u", "-i", "-n", "-p", "--", "sh", "-c", SHELL,
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
+/// Run `command` with a TTY in `target`, `size` (columns, rows) to start.
+/// Bytes from `input` go to its stdin, sizes from `resize` resize its TTY.
+/// The stream ends after [`ExecEvent::Exited`] or [`ExecEvent::Error`];
+/// dropping it closes the session. Must be polled on the tokio runtime.
+pub fn session(
+    pool: ClientPool,
+    target: ExecTarget,
+    command: Vec<String>,
+    input: mpsc::UnboundedReceiver<Vec<u8>>,
+    resize: mpsc::UnboundedReceiver<(u16, u16)>,
+    size: (u16, u16),
+) -> impl Stream<Item = ExecEvent> + Send {
+    stream::once(async move {
+        match connect(&pool, &target, command, size).await {
+            Ok(s) => {
+                let s = Session {
+                    proc: s,
+                    input,
+                    resize,
+                };
+                stream::once(async { ExecEvent::Connected })
+                    .chain(s.run())
+                    .left_stream()
+            }
+            Err(e) => stream::iter([ExecEvent::Error(format!("{e:#}"))]).right_stream(),
+        }
+    })
+    .flatten()
+}
+
+/// A running exec and the channels feeding it.
+struct Session {
+    proc: Attached,
+    input: mpsc::UnboundedReceiver<Vec<u8>>,
+    resize: mpsc::UnboundedReceiver<(u16, u16)>,
+}
+
+/// An exec's halves, taken out of the [`AttachedProcess`], which is kept so
+/// its task lives as long as the session.
+struct Attached {
+    _proc: AttachedProcess,
+    stdin: tokio::io::WriteHalf<tokio::io::SimplexStream>,
+    stdout: tokio::io::ReadHalf<tokio::io::SimplexStream>,
+    size: futures::channel::mpsc::Sender<TerminalSize>,
+    status: futures::future::BoxFuture<'static, Option<Status>>,
+}
+
+async fn connect(
+    pool: &ClientPool,
+    target: &ExecTarget,
+    command: Vec<String>,
+    (width, height): (u16, u16),
+) -> Result<Attached> {
+    let client = pool.client(Some(&target.context)).await?;
+    let api: Api<Pod> = Api::namespaced(client, &target.namespace);
+    let mut ap = AttachParams::interactive_tty();
+    if let Some(c) = &target.container {
+        ap = ap.container(c.clone());
+    }
+    let mut proc = api
+        .exec(&target.pod, command, &ap)
+        .await
+        .with_context(|| format!("opening a shell in {}", target.pod))?;
+    let (Some(stdin), Some(stdout), Some(mut size), Some(status)) = (
+        proc.stdin(),
+        proc.stdout(),
+        proc.terminal_size(),
+        proc.take_status(),
+    ) else {
+        bail!("the API server did not attach a terminal");
+    };
+    // Best effort: the shell starts at the server's default size otherwise.
+    let _ = size.send(TerminalSize { width, height }).await;
+    Ok(Attached {
+        _proc: proc,
+        stdin,
+        stdout,
+        size,
+        status: Box::pin(status),
+    })
+}
+
+impl Session {
+    fn run(self) -> impl Stream<Item = ExecEvent> + Send {
+        stream::unfold(Some(self), |s| async move {
+            let mut s = s?;
+            let ev = s.next().await;
+            let done = matches!(ev, ExecEvent::Exited(_) | ExecEvent::Error(_));
+            Some((ev, (!done).then_some(s)))
+        })
+    }
+
+    /// Forward input and sizes until there is output or the shell ends.
+    async fn next(&mut self) -> ExecEvent {
+        let mut buf = vec![0; CHUNK];
+        loop {
+            tokio::select! {
+                read = self.proc.stdout.read(&mut buf) => {
+                    return match read {
+                        Ok(0) => ExecEvent::Exited(exit_message((&mut self.proc.status).await)),
+                        Ok(n) => {
+                            buf.truncate(n);
+                            ExecEvent::Output(buf)
+                        }
+                        Err(e) => ExecEvent::Error(format!("reading the shell: {e}")),
+                    };
+                }
+                Some(bytes) = self.input.recv() => {
+                    if let Err(e) = self.proc.stdin.write_all(&bytes).await {
+                        return ExecEvent::Error(format!("writing to the shell: {e}"));
+                    }
+                }
+                Some((width, height)) = self.resize.recv() => {
+                    let _ = self.proc.size.send(TerminalSize { width, height }).await;
+                }
+            }
+        }
+    }
+}
+
+/// Why the shell ended, from the API server's status; `None` if cleanly.
+fn exit_message(status: Option<Status>) -> Option<String> {
+    let status = status?;
+    if status.status.as_deref() == Some("Success") {
+        return None;
+    }
+    status
+        .message
+        .filter(|m| !m.is_empty())
+        .or(status.reason)
+        .or_else(|| Some("the shell failed".into()))
+}
+
+/// Start a node-shell pod on `node` and wait until it runs. Returns the
+/// target to exec [`node_shell`] in.
+///
+/// # Errors
+/// If the pod cannot be created or does not start in time; it is deleted
+/// then.
+pub async fn create_node_shell(
+    pool: ClientPool,
+    context: String,
+    node: String,
+) -> Result<ExecTarget> {
+    let client = pool.client(Some(&context)).await?;
+    let api: Api<Pod> = Api::namespaced(client, NODE_SHELL_NAMESPACE);
+    let pod = api
+        .create(&PostParams::default(), &node_shell_pod(&node))
+        .await
+        .with_context(|| format!("creating a node-shell pod in {NODE_SHELL_NAMESPACE}"))?;
+    let name = pod.metadata.name.context("created pod has no name")?;
+    let running = tokio::time::timeout(
+        NODE_SHELL_START,
+        await_condition(api.clone(), &name, conditions::is_pod_running()),
+    )
+    .await;
+    let failure = match running {
+        Ok(Ok(_)) => None,
+        Ok(Err(e)) => Some(anyhow!(e).context("waiting for the node-shell pod")),
+        Err(_) => {
+            let why = api.get(&name).await.ok().and_then(|p| waiting_reason(&p));
+            Some(anyhow!(
+                "node-shell pod {name} did not start within {}s{}",
+                NODE_SHELL_START.as_secs(),
+                why.map(|w| format!(": {w}")).unwrap_or_default()
+            ))
+        }
+    };
+    if let Some(e) = failure {
+        let _ = api
+            .delete(&name, &DeleteParams::default().grace_period(0))
+            .await;
+        return Err(e);
+    }
+    Ok(ExecTarget {
+        context,
+        namespace: NODE_SHELL_NAMESPACE.into(),
+        pod: name,
+        container: Some("shell".into()),
+    })
+}
+
+/// Why a pod's container is not running yet (e.g. `ImagePullBackOff`).
+fn waiting_reason(pod: &Pod) -> Option<String> {
+    let status = pod.status.as_ref()?;
+    status
+        .container_statuses
+        .iter()
+        .flatten()
+        .find_map(|c| c.state.as_ref()?.waiting.as_ref()?.reason.clone())
+        .or_else(|| status.reason.clone())
+}
+
+/// Delete node-shell pod `name` right away; one already gone is fine.
+///
+/// # Errors
+/// If the delete fails for another reason.
+pub async fn delete_node_shell(pool: ClientPool, context: String, name: String) -> Result<()> {
+    let client = pool.client(Some(&context)).await?;
+    let api: Api<Pod> = Api::namespaced(client, NODE_SHELL_NAMESPACE);
+    match api
+        .delete(&name, &DeleteParams::default().grace_period(0))
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(kube::Error::Api(s)) if s.code == 404 => Ok(()),
+        Err(e) => Err(anyhow!(e).context(format!("deleting node-shell pod {name}"))),
+    }
+}
+
+/// A privileged pod pinned to `node`, sharing the host's PID, network and
+/// IPC namespaces, that idles until a shell is exec'd into it.
+fn node_shell_pod(node: &str) -> Pod {
+    Pod {
+        metadata: ObjectMeta {
+            generate_name: Some("orlens-node-shell-".into()),
+            namespace: Some(NODE_SHELL_NAMESPACE.into()),
+            labels: Some(BTreeMap::from([
+                ("app.kubernetes.io/managed-by".into(), "orlens".into()),
+                (NODE_SHELL_LABEL.into(), "true".into()),
+            ])),
+            ..ObjectMeta::default()
+        },
+        spec: Some(PodSpec {
+            node_name: Some(node.into()),
+            host_pid: Some(true),
+            host_network: Some(true),
+            host_ipc: Some(true),
+            restart_policy: Some("Never".into()),
+            termination_grace_period_seconds: Some(0),
+            priority_class_name: Some("system-node-critical".into()),
+            tolerations: Some(vec![Toleration {
+                operator: Some("Exists".into()),
+                ..Toleration::default()
+            }]),
+            containers: vec![Container {
+                name: "shell".into(),
+                image: Some(NODE_SHELL_IMAGE.into()),
+                // Idles; a leftover pod (the app was killed) ends within a day.
+                command: Some(vec!["sleep".into(), "86400".into()]),
+                security_context: Some(SecurityContext {
+                    privileged: Some(true),
+                    ..SecurityContext::default()
+                }),
+                ..Container::default()
+            }],
+            ..PodSpec::default()
+        }),
+        ..Pod::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn node_shell_pod_is_pinned_and_privileged() {
+        let pod = node_shell_pod("worker-1");
+        let spec = pod.spec.unwrap();
+        assert_eq!(spec.node_name.as_deref(), Some("worker-1"));
+        assert_eq!(spec.host_pid, Some(true));
+        assert_eq!(spec.restart_policy.as_deref(), Some("Never"));
+        assert_eq!(spec.termination_grace_period_seconds, Some(0));
+        let tol = &spec.tolerations.unwrap()[0];
+        assert_eq!(tol.operator.as_deref(), Some("Exists"));
+        assert!(tol.key.is_none());
+        let c = &spec.containers[0];
+        assert_eq!(c.name, "shell");
+        assert_eq!(c.security_context.as_ref().unwrap().privileged, Some(true));
+        let labels = pod.metadata.labels.unwrap();
+        assert_eq!(
+            labels.get(NODE_SHELL_LABEL).map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            pod.metadata.namespace.as_deref(),
+            Some(NODE_SHELL_NAMESPACE)
+        );
+    }
+
+    #[test]
+    fn shells_prefer_bash() {
+        assert_eq!(pod_shell()[..2], ["sh", "-c"]);
+        assert!(pod_shell()[2].contains("exec bash || exec sh"));
+        let node = node_shell();
+        assert_eq!(node[..3], ["nsenter", "-t", "1"]);
+        assert_eq!(node.last(), pod_shell().last());
+    }
+
+    #[test]
+    fn exit_message_only_on_failure() {
+        let status = |s: &str, msg: &str| Status {
+            status: Some(s.into()),
+            message: Some(msg.into()),
+            reason: Some("NonZeroExitCode".into()),
+            ..Status::default()
+        };
+        assert_eq!(exit_message(None), None);
+        assert_eq!(exit_message(Some(status("Success", ""))), None);
+        let failed = status("Failure", "command terminated with non-zero exit code: 2");
+        assert_eq!(
+            exit_message(Some(failed)).as_deref(),
+            Some("command terminated with non-zero exit code: 2")
+        );
+    }
+}
