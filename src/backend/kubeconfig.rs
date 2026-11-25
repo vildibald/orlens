@@ -61,6 +61,13 @@ pub fn load(extra: &[Source], pasted_dir: Option<&Path>) -> LoadedKubeconfig {
     assemble(Kubeconfig::read(), extra, pasted_dir)
 }
 
+/// [`load`] without the default kubeconfig, so tests never see the
+/// developer's own clusters.
+#[cfg(test)]
+pub fn load_isolated(extra: &[Source], pasted_dir: Option<&Path>) -> LoadedKubeconfig {
+    assemble(Err(KubeconfigError::FindPath), extra, pasted_dir)
+}
+
 fn assemble(
     default: Result<Kubeconfig, KubeconfigError>,
     extra: &[Source],

@@ -22,6 +22,8 @@ pub mod runtime;
 pub mod sections;
 pub mod stats;
 pub mod store;
+#[cfg(test)]
+pub mod testutil;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -59,11 +61,22 @@ impl Backend {
     /// # Panics
     /// If the tokio runtime cannot be created (e.g. the OS refuses to spawn threads).
     pub fn init(cx: &mut App) {
+        Self::init_with(
+            kubeconfig_store::Store::default_location()
+                .map_or_else(ClientPool::default, ClientPool::with_store),
+            cx,
+        );
+    }
+
+    /// [`Self::init`] with `pool` (tests serve their own cluster).
+    ///
+    /// # Panics
+    /// If the tokio runtime cannot be created.
+    pub fn init_with(pool: ClientPool, cx: &mut App) {
         let rt = TokioThread::spawn().expect("failed to start tokio runtime");
         cx.set_global(Self {
             rt,
-            pool: kubeconfig_store::Store::default_location()
-                .map_or_else(ClientPool::default, ClientPool::with_store),
+            pool,
             cleanups: RefCell::default(),
             next_cleanup: std::cell::Cell::new(0),
         });

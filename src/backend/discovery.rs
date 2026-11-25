@@ -110,3 +110,43 @@ pub async fn discover(client: Client) -> Result<Vec<ApiResourceInfo>> {
     out.sort_by(|a, b| (&a.group, &a.kind).cmp(&(&b.group, &b.kind)));
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::testutil;
+
+    #[test]
+    fn nav_id_and_group_label() {
+        let i = ApiResourceInfo {
+            group: String::new(),
+            version: "v1".into(),
+            kind: "Pod".into(),
+            plural: "pods".into(),
+            namespaced: true,
+            is_crd: false,
+        };
+        assert_eq!(i.nav_id(), "api:/pods");
+        assert_eq!(i.api_resource().plural, "pods");
+        assert_eq!(group_label(""), "core");
+        assert_eq!(group_label("apps"), "apps");
+    }
+
+    #[tokio::test]
+    async fn discovers_builtin_resources_on_a_real_cluster() {
+        let Some(client) = testutil::client().await else { return };
+        let all = discover(client.clone()).await.unwrap();
+        let pods = all.iter().find(|r| r.kind == "Pod" && r.group.is_empty()).unwrap();
+        assert!(pods.namespaced && !pods.is_crd);
+        let nodes = all.iter().find(|r| r.kind == "Node").unwrap();
+        assert!(!nodes.namespaced);
+        assert!(all.iter().any(|r| r.is_crd), "k3s ships CRDs (e.g. helm)");
+        let sorted = all.windows(2).all(|w| (&w[0].group, &w[0].kind) <= (&w[1].group, &w[1].kind));
+        assert!(sorted);
+
+        let cols = printer_columns(client.clone(), pods, None).await;
+        assert!(cols.iter().any(|c| c.name.eq_ignore_ascii_case("status")));
+        let crd = all.iter().find(|r| r.is_crd).unwrap();
+        let _ = printer_columns(client, crd, None).await;
+    }
+}

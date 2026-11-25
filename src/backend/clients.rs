@@ -82,9 +82,21 @@ pub struct ClientPool {
     sources: Arc<Mutex<Vec<Source>>>,
     /// Where loaded sources persist; `None` keeps them in memory only.
     store: Option<Arc<Store>>,
+    /// Tests: never read the default kubeconfig.
+    #[cfg(test)]
+    isolated: bool,
 }
 
 impl ClientPool {
+    /// A pool that ignores the default kubeconfig and persists nothing.
+    #[cfg(test)]
+    pub fn isolated() -> Self {
+        Self {
+            isolated: true,
+            ..Self::default()
+        }
+    }
+
     /// Pool whose loaded kubeconfigs persist in `store`; reads the
     /// remembered sources now.
     pub fn with_store(store: Store) -> Self {
@@ -187,10 +199,17 @@ impl ClientPool {
 
     async fn load_with(&self, sources: Vec<Source>) -> Result<KubeconfigSummary> {
         let pasted = self.store.as_ref().map(|s| s.pasted_dir());
-        let loaded =
-            tokio::task::spawn_blocking(move || kubeconfig::load(&sources, pasted.as_deref()))
-                .await
-                .context("kubeconfig loader panicked")?;
+        #[cfg(test)]
+        let isolated = self.isolated;
+        let loaded = tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            if isolated {
+                return kubeconfig::load_isolated(&sources, pasted.as_deref());
+            }
+            kubeconfig::load(&sources, pasted.as_deref())
+        })
+        .await
+        .context("kubeconfig loader panicked")?;
         *self.kubeconfig.write().await = Some(Arc::new(loaded.raw));
         self.invalidate_all().await;
         Ok(KubeconfigSummary {

@@ -959,3 +959,46 @@ fn size(bytes: u64) -> String {
         format!("{:.1} MiB", b / (1024.0 * 1024.0))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::ui::testutil::{settle, shell_on_pod};
+
+    // The scenario is a plain fn: `#[gpui::test]` overflows rustc's stack on
+    // long bodies.
+    #[gpui::test]
+    async fn log_tab_follows_wraps_searches_and_clears(cx: &mut gpui::TestAppContext) {
+        use_the_log_tab(cx).await;
+    }
+
+    async fn use_the_log_tab(cx: &mut gpui::TestAppContext) {
+        let script = "for i in 1 2 3 4 5 6 7 8 9 10; do echo \"line $i\"; done; sleep 3600";
+        let Some((mut vcx, app, uid)) = shell_on_pod(cx, "logs", "logs-pod", script).await else {
+            return;
+        };
+        app.update_in(&mut vcx, |shell, window, cx| shell.open_logs(&uid, None, false, window, cx));
+        settle(&mut vcx, 4000).await;
+        let view = app.read_with(&vcx, |shell, _| shell.logs[0].view.clone());
+        view.read_with(&vcx, |v, _| assert!(v.len() >= 10, "{} lines", v.len()));
+
+        view.update_in(&mut vcx, |v, window, cx| {
+            v.toggle_wrap(cx);
+            v.toggle_wrap(cx);
+            v.set_following(false);
+            assert!(!v.following());
+            v.set_following(true);
+            v.step_match(true, window, cx);
+            v.step_match(false, window, cx);
+        });
+        settle(&mut vcx, 300).await;
+        // The previous instance of a container that never restarted: an error, shown in the tab.
+        app.update_in(&mut vcx, |shell, window, cx| shell.open_logs(&uid, None, true, window, cx));
+        settle(&mut vcx, 2000).await;
+        view.update(&mut vcx, |v, cx| v.clear(cx));
+        view.read_with(&vcx, |v, _| assert_eq!(v.len(), 0));
+        app.update_in(&mut vcx, |shell, _, cx| {
+            let id = shell.logs[0].id;
+            shell.close_log_tab(id, cx);
+        });
+    }
+}

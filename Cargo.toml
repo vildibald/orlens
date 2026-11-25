@@ -39,6 +39,13 @@ gpui-kit = { git = "https://github.com/longbridge/gpui-component.git", rev = "70
 # Frame-time HUD, shown with ORLENS_FPS=1; same rev as gpui-kit.
 gpui-fps = { git = "https://github.com/longbridge/gpui-component.git", rev = "70a70565b6d037e41fecfe1a65645ff29cfa368d" }
 
+[dev-dependencies]
+# Integration tests run against a real k3s cluster in Docker (src/backend/testutil.rs).
+# Headless UI tests (`#[gpui::test]`); same package gpui-kit re-exports.
+gpui = { package = "gpui-pre", version = "0.3", features = ["test-support"] }
+testcontainers = "0.27"
+testcontainers-modules = { version = "0.15", features = ["k3s"] }
+
 [lints.rust]
 unsafe_code = "forbid"
 

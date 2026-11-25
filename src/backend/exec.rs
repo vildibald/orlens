@@ -374,4 +374,56 @@ mod tests {
             Some("command terminated with non-zero exit code: 2")
         );
     }
+
+    use crate::backend::testutil;
+
+    #[tokio::test]
+    async fn runs_a_shell_in_a_real_pod() {
+        let Some(pool) = testutil::pool().await else { return };
+        let client = pool.client(Some(testutil::CONTEXT)).await.unwrap();
+        testutil::run_pod(&client, "exec-pod", 9, "sleep 3600").await;
+        let target = ExecTarget { context: testutil::CONTEXT.into(), namespace: "default".into(), pod: "exec-pod".into(), container: None };
+        let (itx, irx) = mpsc::unbounded_channel();
+        let (rtx, rrx) = mpsc::unbounded_channel();
+        let mut events = Box::pin(session(pool.clone(), target, pod_shell(), irx, rrx, (80, 24)));
+        assert!(matches!(events.next().await, Some(ExecEvent::Connected)));
+        rtx.send((100, 30)).unwrap();
+        itx.send(b"echo orlens-$((20+22))\n".to_vec()).unwrap();
+        let mut out = String::new();
+        while !out.contains("orlens-42\r") {
+            match tokio::time::timeout(std::time::Duration::from_secs(30), events.next()).await.unwrap().unwrap() {
+                ExecEvent::Output(b) => out.push_str(&String::from_utf8_lossy(&b)),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        itx.send(b"exit 3\n".to_vec()).unwrap();
+        loop {
+            match tokio::time::timeout(std::time::Duration::from_secs(30), events.next()).await.unwrap() {
+                Some(ExecEvent::Exited(why)) => { assert!(why.is_some(), "non-zero exit is reported"); break }
+                Some(_) => {}
+                None => panic!("ended without Exited"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn exec_into_a_missing_pod_errors() {
+        let Some(pool) = testutil::pool().await else { return };
+        let target = ExecTarget { context: testutil::CONTEXT.into(), namespace: "default".into(), pod: "nope".into(), container: None };
+        let (_i, irx) = mpsc::unbounded_channel();
+        let (_r, rrx) = mpsc::unbounded_channel();
+        let mut events = Box::pin(session(pool, target, pod_shell(), irx, rrx, (80, 24)));
+        assert!(matches!(events.next().await, Some(ExecEvent::Error(_))));
+    }
+
+    #[tokio::test]
+    async fn node_shell_pod_lifecycle() {
+        let Some(pool) = testutil::pool().await else { return };
+        let client = pool.client(Some(testutil::CONTEXT)).await.unwrap();
+        let nodes = Api::<k8s_openapi::api::core::v1::Node>::all(client).list(&Default::default()).await.unwrap();
+        let node = nodes.items[0].metadata.name.clone().unwrap();
+        let target = create_node_shell(pool.clone(), testutil::CONTEXT.into(), node).await.unwrap();
+        delete_node_shell(pool.clone(), testutil::CONTEXT.into(), target.pod.clone()).await.unwrap();
+        delete_node_shell(pool, testutil::CONTEXT.into(), target.pod).await.unwrap();
+    }
 }

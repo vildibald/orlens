@@ -454,4 +454,107 @@ mod tests {
         );
         assert_eq!(Scalable::from_kind("DaemonSet"), None);
     }
+
+    use crate::backend::testutil;
+    use kube::api::{ApiResource, DynamicObject, GroupVersionKind, PostParams};
+
+    /// Create a zero-replica `kind` (Deployment, StatefulSet or DaemonSet).
+    async fn create_workload(client: &Client, name: &str, kind: &str) {
+        let mut spec = json!({
+            "selector": {"matchLabels": {"app": name}},
+            "template": {
+                "metadata": {"labels": {"app": name}},
+                "spec": {"containers": [{"name": "c", "image": "busybox:1.36", "command": ["sleep", "3600"]}]}
+            }
+        });
+        match kind {
+            "Deployment" => spec["replicas"] = json!(0),
+            "StatefulSet" => {
+                spec["replicas"] = json!(0);
+                spec["serviceName"] = json!(name);
+            }
+            // A DaemonSet that matches no node.
+            _ => spec["template"]["spec"]["nodeSelector"] = json!({"orlens-test": "none"}),
+        }
+        let body = json!({"apiVersion": "apps/v1", "kind": kind, "metadata": {"name": name}, "spec": spec});
+        let ar = ApiResource::from_gvk(&GroupVersionKind::gvk("apps", "v1", kind));
+        let obj: DynamicObject = serde_json::from_value(body).unwrap();
+        Api::<DynamicObject>::namespaced_with(client.clone(), "default", &ar)
+            .create(&PostParams::default(), &obj)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn scales_and_restarts_workloads_on_a_real_cluster() {
+        let Some(client) = testutil::client().await else { return };
+        for (name, kind) in [("act-dep", "Deployment"), ("act-sts", "StatefulSet"), ("act-ds", "DaemonSet")] {
+            create_workload(&client, name, kind).await;
+        }
+        let ns = || "default".to_owned();
+
+        scale(client.clone(), Scalable::Deployment, ns(), "act-dep".into(), 1).await.unwrap();
+        scale(client.clone(), Scalable::StatefulSet, ns(), "act-sts".into(), 1).await.unwrap();
+        let dep = Api::<Deployment>::namespaced(client.clone(), "default").get("act-dep").await.unwrap();
+        assert_eq!(dep.spec.replicas, Some(1));
+        let sts = Api::<StatefulSet>::namespaced(client.clone(), "default").get("act-sts").await.unwrap();
+        assert_eq!(sts.spec.replicas, Some(1));
+
+        for (name, w) in [("act-dep", Workload::Deployment), ("act-sts", Workload::StatefulSet), ("act-ds", Workload::DaemonSet)] {
+            restart(client.clone(), w, ns(), name.into()).await.unwrap();
+        }
+        let ds = Api::<DaemonSet>::namespaced(client.clone(), "default").get("act-ds").await.unwrap();
+        let annotations = ds.spec.template.metadata.unwrap().annotations.unwrap();
+        assert!(annotations.contains_key(RESTARTED_AT));
+
+        let missing = scale(client, Scalable::Deployment, ns(), "nope".into(), 1).await;
+        assert!(matches!(missing, Err(kube::Error::Api(s)) if s.is_not_found()));
+    }
+
+    #[tokio::test]
+    async fn for_each_target_reports_failures_but_not_missing_objects() {
+        let Some(client) = testutil::client().await else { return };
+        create_workload(&client, "act-each", "Deployment").await;
+        let targets = vec![
+            ("default".to_owned(), "act-each".to_owned()),
+            ("default".to_owned(), "gone".to_owned()),
+            ("no-such-namespace".to_owned(), "x".to_owned()),
+        ];
+        let failures = for_each_target(client, targets, |c, ns, name| async move {
+            // Deleting a missing object (404) counts as done.
+            Api::<Deployment>::namespaced(c, &ns).delete(&name, &Default::default()).await.map(drop)
+        })
+        .await;
+        // A missing namespace is a 404 too; nothing is reported.
+        assert!(failures.is_empty(), "{failures:?}");
+
+        let failures = for_each_target(
+            testutil::client().await.unwrap(),
+            vec![("default".to_owned(), "bad name".to_owned())],
+            |c, ns, name| async move { Api::<Deployment>::namespaced(c, &ns).get(&name).await.map(drop) },
+        )
+        .await;
+        assert_eq!(failures.len(), 1, "an invalid name is a real failure: {failures:?}");
+        assert!(failures[0].starts_with("default/bad name: "));
+    }
+
+    #[tokio::test]
+    async fn cordons_uncordons_and_drain_refuses_unmovable_pods() {
+        let Some(client) = testutil::client().await else { return };
+        let nodes = Api::<Node>::all(client.clone());
+        let node = nodes.list(&Default::default()).await.unwrap().items[0].metadata.name.clone().unwrap();
+
+        set_unschedulable(client.clone(), node.clone(), true).await.unwrap();
+        assert_eq!(nodes.get(&node).await.unwrap().spec.unwrap().unschedulable, Some(true));
+        set_unschedulable(client.clone(), node.clone(), false).await.unwrap();
+        assert_ne!(nodes.get(&node).await.unwrap().spec.unwrap().unschedulable, Some(true));
+
+        // Without the force options the node's bare and emptyDir pods block the
+        // drain, so nothing is evicted. (Evicting needs a multi-node cluster.)
+        testutil::run_pod(&client, "act-bare", 9, "sleep 3600").await;
+        let report = drain(client.clone(), node.clone(), DrainOpts::default()).await.unwrap();
+        assert!(report.refused.iter().any(|r| r.starts_with("default/act-bare: ")), "{report:?}");
+        assert_eq!(report.evicted, 0);
+        set_unschedulable(client, node, false).await.unwrap();
+    }
 }

@@ -1187,7 +1187,7 @@ fn format_tick(secs: i64, long: bool) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_local, parse_local, validate_custom_range};
+    use super::{ClusterOverview, Prom, format_local, parse_local, validate_custom_range};
 
     #[test]
     fn custom_range_validation() {
@@ -1222,5 +1222,68 @@ mod tests {
             Ok((start, later))
         );
         assert_eq!(format_local(start), "2026-01-01T10:00");
+    }
+
+    use crate::backend::testutil as cluster;
+    use crate::settings::{AppSettings, MetricKind, MetricsRange, NodeRole, PrometheusOverride};
+    use crate::ui::overview::OverviewPage;
+    use crate::ui::testutil::{settle, shell_on_pod};
+
+    // The scenario is a plain fn: `#[gpui::test]` overflows rustc's stack on
+    // long bodies.
+    #[gpui::test]
+    async fn cluster_page_charts_metrics_from_a_prometheus(cx: &mut gpui::TestAppContext) {
+        show_cluster_page(cx).await;
+    }
+
+    async fn show_cluster_page(cx: &mut gpui::TestAppContext) {
+        let Some((mut vcx, app, _uid)) =
+            shell_on_pod(cx, "cluster-page", "cluster-pod", "sleep 3600").await
+        else {
+            return;
+        };
+        let client = cluster::block_on(cluster::client()).unwrap();
+        cluster::block_on(cluster::fake_prometheus(&client));
+        vcx.update(|_, cx| {
+            AppSettings::set(cx, |s| {
+                s.prometheus.insert(
+                    cluster::CONTEXT.to_owned(),
+                    PrometheusOverride {
+                        provider: None,
+                        service: None,
+                        prefix: "/cgi-bin".into(),
+                        https: false,
+                    },
+                );
+            });
+        });
+        app.update_in(&mut vcx, |shell, window, cx| {
+            shell.select_nav("Cluster".into(), "Cluster".into(), window, cx);
+        });
+        settle(&mut vcx, 8000).await;
+
+        let page = app.read_with(&vcx, |shell, _| match &shell.overview {
+            Some(OverviewPage::Cluster(p)) => p.clone(),
+            _ => panic!("the Cluster page is open"),
+        });
+        page.read_with(&vcx, |p, _| assert!(matches!(p.prom, Prom::Live { .. })));
+        for role in [NodeRole::Master, NodeRole::Worker] {
+            page.update(&mut vcx, |p, cx| p.set_role(role, cx));
+            settle(&mut vcx, 1500).await;
+        }
+        for kind in [MetricKind::Memory, MetricKind::Cpu] {
+            page.update(&mut vcx, |_, cx| ClusterOverview::set_metric(kind, cx));
+            settle(&mut vcx, 300).await;
+        }
+        for range in [
+            MetricsRange::Last(900),
+            MetricsRange::Custom { start: 1_000, end: 5_000 },
+            MetricsRange::Last(3600),
+        ] {
+            page.update(&mut vcx, |p, cx| p.set_range(range, cx));
+            settle(&mut vcx, 1500).await;
+        }
+        page.update_in(&mut vcx, |_, window, cx| ClusterOverview::open_custom_range(window, cx));
+        settle(&mut vcx, 500).await;
     }
 }

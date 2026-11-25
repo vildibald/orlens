@@ -869,3 +869,45 @@ impl AppShell {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::ui::testutil::{settle, shell_on_pod};
+
+    // The scenario is a plain fn: `#[gpui::test]` overflows rustc's stack on
+    // long bodies.
+    #[gpui::test]
+    async fn pod_shell_takes_keys_and_shows_output(cx: &mut gpui::TestAppContext) {
+        type_into_a_shell(cx).await;
+    }
+
+    async fn type_into_a_shell(cx: &mut gpui::TestAppContext) {
+        let Some((mut vcx, app, uid)) = shell_on_pod(cx, "term", "term-pod", "sleep 3600").await else {
+            return;
+        };
+        app.update_in(&mut vcx, |shell, window, cx| {
+            shell.open_shell(&uid, None, window, cx);
+        });
+        settle(&mut vcx, 4000).await;
+        let (id, view) = app.read_with(&vcx, |shell, _| {
+            (shell.shells[0].id, shell.shells[0].view.clone())
+        });
+        app.update_in(&mut vcx, |shell, window, cx| shell.focus_shell(id, window, cx));
+        vcx.simulate_input("echo orlens-$((6*7))");
+        vcx.simulate_keystrokes("enter");
+        settle(&mut vcx, 2500).await;
+        view.update_in(&mut vcx, |v, _, cx| {
+            v.type_bytes(b"echo second\n".to_vec(), cx);
+            v.resize_to((100, 30), cx);
+            v.copy(cx);
+        });
+        settle(&mut vcx, 1500).await;
+        // Exiting the shell ends the session; restarting reconnects.
+        view.update(&mut vcx, |v, cx| v.type_bytes(b"exit\n".to_vec(), cx));
+        settle(&mut vcx, 2500).await;
+        view.update(&mut vcx, |v, cx| v.restart(cx));
+        settle(&mut vcx, 2500).await;
+        view.update(&mut vcx, |v, cx| v.shutdown(cx));
+        app.update_in(&mut vcx, |shell, _, cx| shell.close_shell_tab(id, cx));
+    }
+}

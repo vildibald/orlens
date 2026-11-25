@@ -23,4 +23,6 @@ pub mod sidebar;
 pub mod status_bar;
 pub mod terminal;
 pub mod theme;
+#[cfg(test)]
+pub mod testutil;
 pub mod yaml_edit;

@@ -161,3 +161,87 @@ impl AppShell {
         cx.notify();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::backend::testutil as cluster;
+    use crate::ui::keymap::{
+        CloseDockTab, EditSidebarSections, FindAction, FocusFilter, FocusOtherPane, GotoKind,
+        GotoObject, MoveTabToOtherPane, NextDockTab, PrevDockTab, ReloadSettings, SearchEverywhere,
+        ShowContexts, ToggleDock, TogglePinned, ToggleReadOnly,
+    };
+    use crate::ui::testutil::{settle, shell_on_pod};
+
+    // The scenario is a plain fn: `#[gpui::test]` overflows rustc's stack on
+    // long bodies.
+    #[gpui::test]
+    async fn keyboard_actions_and_confirmation_dialogs(cx: &mut gpui::TestAppContext) {
+        run_actions(cx).await;
+    }
+
+    async fn run_actions(cx: &mut gpui::TestAppContext) {
+        let Some((mut vcx, app, uid)) =
+            shell_on_pod(cx, "commands", "cmd-pod", "echo hi; sleep 3600").await
+        else {
+            return;
+        };
+        app.update_in(&mut vcx, |shell, window, cx| {
+            shell.open_logs(&uid, None, false, window, cx);
+            shell.open_shell(&uid, None, window, cx);
+            shell.open_terminal(window, cx);
+            shell.yaml_edit(window, cx);
+        });
+        settle(&mut vcx, 2000).await;
+
+        vcx.dispatch_action(ToggleDock);
+        vcx.dispatch_action(ToggleDock);
+        vcx.dispatch_action(NextDockTab);
+        vcx.dispatch_action(PrevDockTab);
+        vcx.dispatch_action(MoveTabToOtherPane);
+        vcx.dispatch_action(FocusOtherPane);
+        vcx.dispatch_action(FocusFilter);
+        vcx.dispatch_action(CloseDockTab);
+        vcx.dispatch_action(ReloadSettings);
+        vcx.dispatch_action(TogglePinned);
+        vcx.dispatch_action(ToggleReadOnly);
+        vcx.dispatch_action(ToggleReadOnly);
+        vcx.dispatch_action(SearchEverywhere);
+        settle(&mut vcx, 300).await;
+        vcx.dispatch_action(GotoKind);
+        settle(&mut vcx, 300).await;
+        vcx.dispatch_action(GotoObject);
+        settle(&mut vcx, 300).await;
+        vcx.dispatch_action(FindAction);
+        settle(&mut vcx, 300).await;
+        vcx.dispatch_action(EditSidebarSections);
+        settle(&mut vcx, 300).await;
+        vcx.dispatch_action(ShowContexts);
+        settle(&mut vcx, 500).await;
+
+        // Dialogs of the actions on the selected pod and on workloads and nodes.
+        app.update_in(&mut vcx, |shell, window, cx| {
+            shell.open_port_forward(window, cx);
+            shell.confirm_delete(window, cx);
+        });
+        settle(&mut vcx, 500).await;
+        for nav in ["Deployments", "StatefulSets", "DaemonSets", "Nodes", "Namespaces"] {
+            app.update_in(&mut vcx, |shell, window, cx| {
+                shell.select_nav(nav.into(), nav.into(), window, cx);
+            });
+            settle(&mut vcx, 1500).await;
+            app.update_in(&mut vcx, |shell, window, cx| {
+                shell.view.select_all(cx);
+                shell.confirm_restart(window, cx);
+                shell.confirm_scale(window, cx);
+                shell.confirm_cordon(true, window, cx);
+                shell.confirm_cordon(false, window, cx);
+                shell.confirm_drain(window, cx);
+                shell.confirm_delete(window, cx);
+                shell.copy_selection(true, cx);
+                shell.copy_selection(false, cx);
+            });
+            settle(&mut vcx, 300).await;
+        }
+        let _ = cluster::CONTEXT;
+    }
+}

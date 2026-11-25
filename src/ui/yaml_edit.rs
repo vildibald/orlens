@@ -804,3 +804,55 @@ fn line_diagnostic(text: &str, line: u32, msg: String) -> Diagnostic {
     Diagnostic::new(Position::new(line, 0)..Position::new(line, len), msg)
         .with_severity(DiagnosticSeverity::Error)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Stage;
+    use crate::backend::testutil as cluster;
+    use crate::ui::testutil::{settle, shell_on_pod};
+    use k8s_openapi::api::core::v1::Pod;
+
+    // The scenario lives in a plain fn: `#[gpui::test]` overflows rustc's
+    // stack expanding long bodies.
+    #[gpui::test]
+    async fn edits_reviews_and_applies_a_pod_label(cx: &mut gpui::TestAppContext) {
+        edit_a_pod_label(cx).await;
+    }
+
+    async fn edit_a_pod_label(cx: &mut gpui::TestAppContext) {
+        let Some((mut vcx, app, _uid)) = shell_on_pod(cx, "yaml", "yaml-pod", "sleep 3600").await
+        else {
+            return;
+        };
+        app.update_in(&mut vcx, |shell, window, cx| shell.yaml_edit(window, cx));
+        settle(&mut vcx, 500).await;
+        let editor = app.read_with(&vcx, |shell, _| shell.yaml_edits[0].view.clone());
+
+        // Invalid YAML is refused before anything is sent.
+        editor.update_in(&mut vcx, |e, window, cx| {
+            e.editor.update(cx, |s, cx| s.set_value("a: [unclosed", window, cx));
+            e.review(false, window, cx);
+        });
+        settle(&mut vcx, 500).await;
+        editor.read_with(&vcx, |e, _| assert!(matches!(e.stage, Stage::Editing)));
+
+        // A real change: dry-run, review, apply.
+        editor.update_in(&mut vcx, |e, window, cx| {
+            let edited = e.original.replace("    app: yaml-pod", "    app: yaml-pod\n    edited: \"yes\"");
+            assert_ne!(edited, e.original);
+            e.editor.update(cx, |s, cx| s.set_value(edited, window, cx));
+            e.review(false, window, cx);
+        });
+        settle(&mut vcx, 3000).await;
+        editor.read_with(&vcx, |e, _| {
+            assert!(matches!(&e.stage, Stage::Reviewing { additions, .. } if *additions > 0));
+        });
+        editor.update_in(&mut vcx, |e, window, cx| e.apply(window, cx));
+        settle(&mut vcx, 3000).await;
+
+        let client = cluster::block_on(cluster::client()).unwrap();
+        let pod = cluster::block_on(kube::Api::<Pod>::namespaced(client, "default").get("yaml-pod")).unwrap();
+        assert_eq!(pod.metadata.labels.unwrap().get("edited").map(String::as_str), Some("yes"));
+        app.read_with(&vcx, |shell, _| assert!(shell.yaml_edits.is_empty(), "applied edits close their tab"));
+    }
+}

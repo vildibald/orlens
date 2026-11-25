@@ -1569,7 +1569,8 @@ impl Render for AppShell {
 
 #[cfg(test)]
 mod tests {
-    use super::{BTreeSet, main_area, ns_items};
+    use super::{BTreeSet, ConnState, main_area, ns_items};
+    use gpui::SharedString;
 
     #[test]
     fn ns_items_keep_selection() {
@@ -1586,5 +1587,107 @@ mod tests {
             ns_items(&names, Some("gone")),
             [main_area::ALL_NAMESPACES, "a", "b", "gone"]
         );
+    }
+
+    use crate::backend::testutil as cluster;
+    use crate::ui::testutil;
+
+    /// Give the backend's tokio thread and the app's tasks time to run.
+    async fn settle(cx: &mut gpui::VisualTestContext, ms: u64) {
+        for _ in 0..(ms / 50) {
+            cx.background_executor.timer(std::time::Duration::from_millis(50)).await;
+            cx.run_until_parked();
+        }
+    }
+
+    #[gpui::test]
+    async fn shell_connects_to_the_cluster_and_lists_pods(cx: &mut gpui::TestAppContext) {
+        let Some(pool) = cluster::pool_blocking() else { return };
+        cx.executor().allow_parking();
+        cx.update(|cx| testutil::init(cx, pool, testutil::settings_dir("shell")));
+        let (window, app) = testutil::open_app(cx);
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        settle(&mut vcx, 5000).await;
+        app.update_in(&mut vcx, |shell, window, cx| {
+                shell.pick_context(cluster::CONTEXT.into(), window, cx);
+            });
+        settle(&mut vcx, 5000).await;
+        app.update_in(&mut vcx, |shell, _, _| {
+                assert!(matches!(shell.active_conn(), Some(ConnState::Connected(_))));
+            });
+        for id in crate::ui::sidebar::nav_ids() {
+            let id: SharedString = id.to_string().into();
+            app.update_in(&mut vcx, |shell, window, cx| {
+                    shell.select_nav(id.clone(), id.clone(), window, cx);
+                });
+            settle(&mut vcx, 400).await;
+        }
+    }
+
+    #[gpui::test]
+    async fn shell_opens_details_logs_shell_yaml_and_forwards(cx: &mut gpui::TestAppContext) {
+        let Some(pool) = cluster::pool_blocking() else { return };
+        let client = cluster::block_on(pool.client(Some(cluster::CONTEXT))).unwrap();
+        cluster::block_on(cluster::run_pod(
+            &client,
+            "ui-pod",
+            8080,
+            "echo ui-log-line; mkdir /www; echo hi > /www/index.html; httpd -f -p 8080 -h /www",
+        ));
+        cluster::block_on(cluster::wait_ready(&client, "default", "ui-pod"));
+        cx.executor().allow_parking();
+        cx.update(|cx| testutil::init(cx, pool, testutil::settings_dir("scenario")));
+        let (window, app) = testutil::open_app(cx);
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        settle(&mut vcx, 3000).await;
+        app.update_in(&mut vcx, |shell, window, cx| {
+                shell.pick_context(cluster::CONTEXT.into(), window, cx);
+            });
+        settle(&mut vcx, 3000).await;
+
+        // Wait for the pod to show up in the Pods table.
+        let mut uid = None;
+        for _ in 0..40 {
+            uid = app.update_in(&mut vcx, |shell, _, cx| shell.view.find_uid("default", "ui-pod", cx));
+            if uid.is_some() {
+                break;
+            }
+            settle(&mut vcx, 500).await;
+        }
+        let uid = uid.expect("ui-pod listed");
+
+        app.update_in(&mut vcx, |shell, window, cx| {
+                shell.open_drawer(uid.clone(), window, cx);
+                shell.open_logs(&uid, None, false, window, cx);
+                shell.open_shell(&uid, None, window, cx);
+                shell.toggle_managed_fields(window, cx);
+                shell.yaml_edit(window, cx);
+                crate::ui::palette::open(shell, crate::ui::palette::Mode::All, window, cx);
+            });
+        settle(&mut vcx, 6000).await;
+        app.update_in(&mut vcx, |shell, window, cx| {
+                assert_eq!(shell.logs.len(), 1);
+                assert_eq!(shell.shells.len(), 1);
+                let spec = crate::backend::portforward::ForwardSpec {
+                    context: cluster::CONTEXT.into(),
+                    namespace: "default".into(),
+                    target: crate::backend::portforward::ForwardTarget::Pod("ui-pod".into()),
+                    remote_port: 8080,
+                    local_port: None,
+                };
+                shell.start_port_forward(spec, false, window, cx);
+                shell.clear_selection(window, cx);
+            });
+        settle(&mut vcx, 3000).await;
+        app.update_in(&mut vcx, |shell, window, cx| {
+                assert_eq!(shell.port_forwards.len(), 1);
+                let id = shell.port_forwards[0].id;
+                shell.stop_port_forward(id, cx);
+                shell.close_logs(None, cx);
+                shell.close_shells(None, cx);
+                shell.close_yaml_edits(None, cx);
+                let _ = window;
+            });
+        settle(&mut vcx, 500).await;
     }
 }

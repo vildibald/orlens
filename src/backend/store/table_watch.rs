@@ -302,4 +302,56 @@ mod tests {
         let req = as_table(Request::new("/api/v1/pods").list(&ListParams::default())).unwrap();
         assert_eq!(req.headers()[http::header::ACCEPT], TABLE_ACCEPT);
     }
+
+    use crate::backend::testutil;
+    use k8s_openapi::api::core::v1::ConfigMap;
+    use kube::api::{Api, DeleteParams, PostParams};
+    use tokio::time::timeout;
+
+    const WAIT: Duration = Duration::from_secs(30);
+
+    #[test]
+    fn table_rows_of_a_plain_list_is_empty() {
+        let v = k8s_openapi::serde_json::json!({"items": []});
+        assert!(table_rows(&v).is_empty());
+    }
+
+    #[tokio::test]
+    async fn lists_then_follows_changes_on_a_real_cluster() {
+        let Some(client) = testutil::client().await else { return };
+        let ar = ApiResource::from_gvk_with_plural(&GroupVersionKind::gvk("", "v1", "ConfigMap"), "configmaps");
+        let cols = fetch_columns(&client, &ar, true, Some("default")).await.unwrap();
+        assert!(cols.iter().any(|c| c.name == "Data"));
+        let all = fetch_columns(&client, &ar, true, None).await.unwrap();
+        assert_eq!(cols.len(), all.len());
+
+        let path = url(&ar, true, Some("default"));
+        let mut events = Box::pin(with_client(client.clone(), path, cols.into()));
+        match timeout(WAIT, events.next()).await.unwrap().unwrap() {
+            RowEvent::Reset(_) => {}
+            _ => panic!("first event is the initial list"),
+        }
+
+        let api = Api::<ConfigMap>::namespaced(client, "default");
+        let cm: ConfigMap = k8s_openapi::serde_json::from_value(k8s_openapi::serde_json::json!({
+            "metadata": {"name": "orlens-table-watch"}, "data": {"a": "b"}
+        }))
+        .unwrap();
+        api.create(&PostParams::default(), &cm).await.unwrap();
+        loop {
+            match timeout(WAIT, events.next()).await.unwrap().unwrap() {
+                RowEvent::Upsert(row) if &*row.name == "orlens-table-watch" => break,
+                RowEvent::Error(e) => panic!("watch error: {e}"),
+                _ => {}
+            }
+        }
+        api.delete("orlens-table-watch", &DeleteParams::default()).await.unwrap();
+        loop {
+            match timeout(WAIT, events.next()).await.unwrap().unwrap() {
+                RowEvent::Remove(_) => break,
+                RowEvent::Error(e) => panic!("watch error: {e}"),
+                _ => {}
+            }
+        }
+    }
 }

@@ -330,4 +330,53 @@ mod tests {
         let evs: Vec<_> = block_on(chunked(stream::iter(Vec::new())).collect());
         assert!(matches!(&evs[..], [LogEvent::Ended]));
     }
+
+    use crate::backend::testutil;
+
+    fn target(pod: &str) -> LogTarget {
+        LogTarget { context: testutil::CONTEXT.into(), namespace: "default".into(), pod: pod.into(), container: None }
+    }
+
+    #[tokio::test]
+    async fn streams_and_downloads_logs_of_a_real_pod() {
+        let Some(pool) = testutil::pool().await else { return };
+        let client = pool.client(Some(testutil::CONTEXT)).await.unwrap();
+        testutil::run_pod(&client, "log-pod", 9, "echo first; echo second; sleep 3600").await;
+
+        let mut events = Box::pin(stream(pool.clone(), target("log-pod"), LogOpts::default()));
+        let mut seen = Vec::new();
+        while seen.len() < 2 {
+            let ev = tokio::time::timeout(std::time::Duration::from_secs(30), events.next())
+                .await.unwrap().unwrap();
+            match ev {
+                LogEvent::Lines(l) => seen.extend(l.into_iter().map(|l| l.text)),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!(seen, ["first", "second"]);
+
+        let tail = LogOpts { tail_lines: Some(1), ..LogOpts::default() };
+        let mut events = Box::pin(stream(pool.clone(), target("log-pod"), tail));
+        let LogEvent::Lines(l) = events.next().await.unwrap() else { panic!() };
+        assert_eq!(l.len(), 1);
+        assert_eq!(l[0].text, "second");
+
+        let path = std::env::temp_dir().join(format!("orlens-log-{}.txt", std::process::id()));
+        let n = download(pool.clone(), target("log-pod"), false, false, path.clone()).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first\nsecond\n");
+        assert_eq!(n, 13);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn a_missing_pod_is_a_final_error() {
+        let Some(pool) = testutil::pool().await else { return };
+        let mut events = Box::pin(stream(pool.clone(), target("no-such-pod"), LogOpts::default()));
+        match events.next().await.unwrap() {
+            LogEvent::Error { retry, .. } => assert!(!retry),
+            other => panic!("unexpected {other:?}"),
+        }
+        let err = download(pool, target("no-such-pod"), false, false, "/nonexistent/x".into()).await;
+        assert!(err.is_err());
+    }
 }

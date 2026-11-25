@@ -476,3 +476,64 @@ impl AppShell {
         });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Start;
+    use crate::app::AppShell;
+    use crate::settings::{AppSettings, ResourceMatcher, SidebarSection};
+    use crate::ui::testutil::{settle, shell_on_pod};
+
+    // The scenario is a plain fn: `#[gpui::test]` overflows rustc's stack on
+    // long bodies.
+    #[gpui::test]
+    async fn custom_sections_are_added_edited_and_removed(cx: &mut gpui::TestAppContext) {
+        edit_sections(cx).await;
+    }
+
+    fn matcher(kind: &str) -> ResourceMatcher {
+        ResourceMatcher { group: Some("apps".into()), version: None, kind: Some(kind.into()) }
+    }
+
+    async fn edit_sections(cx: &mut gpui::TestAppContext) {
+        let Some((mut vcx, app, _uid)) = shell_on_pod(cx, "sections", "sec-pod", "sleep 3600").await
+        else {
+            return;
+        };
+        let section = SidebarSection { name: "Mine".into(), resources: vec![matcher("Deployment")] };
+        app.update_in(&mut vcx, |shell, window, cx| {
+            let res = AppSettings::set_sections(cx, vec![section.clone()]);
+            shell.sections_changed(res, window, cx);
+            assert_eq!(shell.custom_sections.len(), 1);
+            shell.add_to_section(0, matcher("StatefulSet"), window, cx);
+            shell.add_to_section(0, matcher("StatefulSet"), window, cx);
+            shell.add_to_section(9, matcher("Job"), window, cx);
+        });
+        app.read_with(&vcx, |_, cx| {
+            assert_eq!(AppSettings::get(cx).sections[0].resources.len(), 2);
+        });
+        for start in [
+            Start::All,
+            Start::Section("Mine".into()),
+            Start::New(matcher("DaemonSet")),
+        ] {
+            app.update_in(&mut vcx, |_, window, cx| AppShell::open_sections_editor(start, window, cx));
+            settle(&mut vcx, 600).await;
+            vcx.simulate_keystrokes("escape");
+            settle(&mut vcx, 200).await;
+        }
+        // A section with a bad pattern is skipped with a warning.
+        app.update_in(&mut vcx, |shell, window, cx| {
+            let bad = SidebarSection {
+                name: "Bad".into(),
+                resources: vec![ResourceMatcher { group: Some("/(/".into()), ..Default::default() }],
+            };
+            let res = AppSettings::set_sections(cx, vec![bad]);
+            shell.sections_changed(res, window, cx);
+            shell.remove_section("Mine", window, cx);
+            shell.remove_section("Bad", window, cx);
+            assert!(shell.custom_sections.is_empty());
+        });
+        settle(&mut vcx, 300).await;
+    }
+}
