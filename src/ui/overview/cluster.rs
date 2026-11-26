@@ -1187,6 +1187,17 @@ fn format_tick(secs: i64, long: bool) -> String {
 
 #[cfg(test)]
 mod tests {
+    #![allow(
+        clippy::future_not_send,
+        clippy::too_many_lines,
+        clippy::items_after_statements,
+        clippy::semicolon_if_nothing_returned,
+        clippy::redundant_closure_for_method_calls,
+        clippy::default_trait_access,
+        clippy::large_futures,
+        clippy::needless_pass_by_ref_mut,
+        clippy::doc_markdown
+    )]
     use super::{ClusterOverview, Prom, format_local, parse_local, validate_custom_range};
 
     #[test]
@@ -1225,7 +1236,9 @@ mod tests {
     }
 
     use crate::backend::testutil as cluster;
-    use crate::settings::{AppSettings, MetricKind, MetricsRange, NodeRole, PrometheusOverride};
+    use crate::settings::{
+        AppSettings, MetricKind, MetricsRange, NodeRole, OverviewStyle, PrometheusOverride,
+    };
     use crate::ui::overview::OverviewPage;
     use crate::ui::testutil::{settle, shell_on_pod};
 
@@ -1277,13 +1290,28 @@ mod tests {
         }
         for range in [
             MetricsRange::Last(900),
-            MetricsRange::Custom { start: 1_000, end: 5_000 },
+            MetricsRange::Custom {
+                start: 1_000,
+                end: 5_000,
+            },
             MetricsRange::Last(3600),
         ] {
             page.update(&mut vcx, |p, cx| p.set_range(range, cx));
             settle(&mut vcx, 1500).await;
         }
-        page.update_in(&mut vcx, |_, window, cx| ClusterOverview::open_custom_range(window, cx));
+        page.update_in(&mut vcx, |_, window, cx| {
+            ClusterOverview::open_custom_range(window, cx)
+        });
         settle(&mut vcx, 500).await;
+        vcx.simulate_keystrokes("escape");
+
+        // The other overview style: cards instead of charts.
+        vcx.update(|_, cx| AppSettings::set(cx, |s| s.overview.style = OverviewStyle::Cards));
+        for nav in ["Overview", "Cluster"] {
+            app.update_in(&mut vcx, |shell, window, cx| {
+                shell.select_nav(nav.into(), nav.into(), window, cx);
+            });
+            settle(&mut vcx, 6000).await;
+        }
     }
 }

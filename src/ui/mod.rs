@@ -22,7 +22,7 @@ pub mod sections_editor;
 pub mod sidebar;
 pub mod status_bar;
 pub mod terminal;
-pub mod theme;
 #[cfg(test)]
 pub mod testutil;
+pub mod theme;
 pub mod yaml_edit;

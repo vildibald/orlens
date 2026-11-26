@@ -962,6 +962,17 @@ fn size(bytes: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #![allow(
+        clippy::future_not_send,
+        clippy::too_many_lines,
+        clippy::items_after_statements,
+        clippy::semicolon_if_nothing_returned,
+        clippy::redundant_closure_for_method_calls,
+        clippy::default_trait_access,
+        clippy::large_futures,
+        clippy::needless_pass_by_ref_mut,
+        clippy::doc_markdown
+    )]
     use crate::ui::testutil::{settle, shell_on_pod};
 
     // The scenario is a plain fn: `#[gpui::test]` overflows rustc's stack on
@@ -976,7 +987,9 @@ mod tests {
         let Some((mut vcx, app, uid)) = shell_on_pod(cx, "logs", "logs-pod", script).await else {
             return;
         };
-        app.update_in(&mut vcx, |shell, window, cx| shell.open_logs(&uid, None, false, window, cx));
+        app.update_in(&mut vcx, |shell, window, cx| {
+            shell.open_logs(&uid, None, false, window, cx)
+        });
         settle(&mut vcx, 4000).await;
         let view = app.read_with(&vcx, |shell, _| shell.logs[0].view.clone());
         view.read_with(&vcx, |v, _| assert!(v.len() >= 10, "{} lines", v.len()));
@@ -992,7 +1005,9 @@ mod tests {
         });
         settle(&mut vcx, 300).await;
         // The previous instance of a container that never restarted: an error, shown in the tab.
-        app.update_in(&mut vcx, |shell, window, cx| shell.open_logs(&uid, None, true, window, cx));
+        app.update_in(&mut vcx, |shell, window, cx| {
+            shell.open_logs(&uid, None, true, window, cx)
+        });
         settle(&mut vcx, 2000).await;
         view.update(&mut vcx, |v, cx| v.clear(cx));
         view.read_with(&vcx, |v, _| assert_eq!(v.len(), 0));

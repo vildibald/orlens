@@ -807,6 +807,17 @@ fn line_diagnostic(text: &str, line: u32, msg: String) -> Diagnostic {
 
 #[cfg(test)]
 mod tests {
+    #![allow(
+        clippy::future_not_send,
+        clippy::too_many_lines,
+        clippy::items_after_statements,
+        clippy::semicolon_if_nothing_returned,
+        clippy::redundant_closure_for_method_calls,
+        clippy::default_trait_access,
+        clippy::large_futures,
+        clippy::needless_pass_by_ref_mut,
+        clippy::doc_markdown
+    )]
     use super::Stage;
     use crate::backend::testutil as cluster;
     use crate::ui::testutil::{settle, shell_on_pod};
@@ -830,7 +841,8 @@ mod tests {
 
         // Invalid YAML is refused before anything is sent.
         editor.update_in(&mut vcx, |e, window, cx| {
-            e.editor.update(cx, |s, cx| s.set_value("a: [unclosed", window, cx));
+            e.editor
+                .update(cx, |s, cx| s.set_value("a: [unclosed", window, cx));
             e.review(false, window, cx);
         });
         settle(&mut vcx, 500).await;
@@ -838,7 +850,10 @@ mod tests {
 
         // A real change: dry-run, review, apply.
         editor.update_in(&mut vcx, |e, window, cx| {
-            let edited = e.original.replace("    app: yaml-pod", "    app: yaml-pod\n    edited: \"yes\"");
+            let edited = e.original.replace(
+                "    app: yaml-pod",
+                "    app: yaml-pod\n    edited: \"yes\"",
+            );
             assert_ne!(edited, e.original);
             e.editor.update(cx, |s, cx| s.set_value(edited, window, cx));
             e.review(false, window, cx);
@@ -851,8 +866,19 @@ mod tests {
         settle(&mut vcx, 3000).await;
 
         let client = cluster::block_on(cluster::client()).unwrap();
-        let pod = cluster::block_on(kube::Api::<Pod>::namespaced(client, "default").get("yaml-pod")).unwrap();
-        assert_eq!(pod.metadata.labels.unwrap().get("edited").map(String::as_str), Some("yes"));
-        app.read_with(&vcx, |shell, _| assert!(shell.yaml_edits.is_empty(), "applied edits close their tab"));
+        let pod =
+            cluster::block_on(kube::Api::<Pod>::namespaced(client, "default").get("yaml-pod"))
+                .unwrap();
+        assert_eq!(
+            pod.metadata
+                .labels
+                .unwrap()
+                .get("edited")
+                .map(String::as_str),
+            Some("yes")
+        );
+        app.read_with(&vcx, |shell, _| {
+            assert!(shell.yaml_edits.is_empty(), "applied edits close their tab")
+        });
     }
 }

@@ -146,6 +146,17 @@ where
 
 #[cfg(test)]
 mod tests {
+    #![allow(
+        clippy::future_not_send,
+        clippy::too_many_lines,
+        clippy::items_after_statements,
+        clippy::semicolon_if_nothing_returned,
+        clippy::redundant_closure_for_method_calls,
+        clippy::default_trait_access,
+        clippy::large_futures,
+        clippy::needless_pass_by_ref_mut,
+        clippy::doc_markdown
+    )]
     use super::*;
     use crate::backend::store::rows::test_support::fat_pod;
     use crate::backend::store::rows::{ColType, PodRow};
@@ -216,14 +227,20 @@ mod tests {
     /// Whether the initial list of `R` holds an object called `name` (any
     /// object when `name` is empty).
     async fn lists<R: Row>(pool: &ClientPool, name: &str) -> bool {
-        let mut events = Box::pin(watch_rows::<R>(pool.clone(), testutil::CONTEXT.into(), None));
+        let mut events = Box::pin(watch_rows::<R>(
+            pool.clone(),
+            testutil::CONTEXT.into(),
+            None,
+        ));
         loop {
             match tokio::time::timeout(Duration::from_secs(60), events.next())
                 .await
                 .unwrap_or_else(|_| panic!("no list of {}", std::any::type_name::<R>()))
                 .unwrap()
             {
-                RowEvent::Reset(rows) => return rows.iter().any(|r| name.is_empty() || r.name() == name),
+                RowEvent::Reset(rows) => {
+                    return rows.iter().any(|r| name.is_empty() || r.name() == name);
+                }
                 RowEvent::Error(e) => panic!("{}: {e}", std::any::type_name::<R>()),
                 _ => {}
             }
@@ -232,12 +249,16 @@ mod tests {
 
     #[tokio::test]
     async fn every_row_kind_is_listed_from_a_real_cluster() {
-        let Some(pool) = testutil::pool().await else { return };
+        let Some(pool) = testutil::pool().await else {
+            return;
+        };
         let client = pool.client(Some(testutil::CONTEXT)).await.unwrap();
-        let pod_template = |app: &str| json!({
-            "metadata": {"labels": {"app": app}},
-            "spec": {"containers": [{"name": "c", "image": "busybox:1.36", "command": ["sleep", "3600"]}]}
-        });
+        let pod_template = |app: &str| {
+            json!({
+                "metadata": {"labels": {"app": app}},
+                "spec": {"containers": [{"name": "c", "image": "busybox:1.36", "command": ["sleep", "3600"]}]}
+            })
+        };
         let selector = |app: &str| json!({"matchLabels": {"app": app}});
         let objects = [
             json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "w-cm"}, "data": {"a": "b"}}),
@@ -305,26 +326,71 @@ mod tests {
         assert!(lists::<overview::OvNode>(&pool, "").await);
 
         // A field selector and a namespace scope narrow the list.
-        let mut warnings = Box::pin(watch_rows_with::<EventRow>(pool.clone(), testutil::CONTEXT.into(), Some("default".into()), Some("type=Warning")));
-        let RowEvent::Reset(rows) = warnings.next().await.unwrap() else { panic!("expected Reset") };
+        let mut warnings = Box::pin(watch_rows_with::<EventRow>(
+            pool.clone(),
+            testutil::CONTEXT.into(),
+            Some("default".into()),
+            Some("type=Warning"),
+        ));
+        let RowEvent::Reset(rows) = warnings.next().await.unwrap() else {
+            panic!("expected Reset")
+        };
         assert!(rows.iter().any(|r| r.name() == "w-event"));
     }
 
     #[tokio::test]
     async fn dynamic_watch_by_object_and_by_table() {
-        let Some(pool) = testutil::pool().await else { return };
-        let ar = ApiResource::from_gvk_with_plural(&GroupVersionKind::gvk("", "v1", "Namespace"), "namespaces");
-        let by_object: Arc<[PrinterColumn]> = vec![PrinterColumn::new("Phase", ".status.phase", ColType::String)].into();
-        let mut events = Box::pin(watch_dynamic(pool.clone(), testutil::CONTEXT.into(), None, ar.clone(), false, by_object));
-        let RowEvent::Reset(rows) = tokio::time::timeout(Duration::from_secs(60), events.next()).await.unwrap().unwrap() else { panic!() };
+        let Some(pool) = testutil::pool().await else {
+            return;
+        };
+        let ar = ApiResource::from_gvk_with_plural(
+            &GroupVersionKind::gvk("", "v1", "Namespace"),
+            "namespaces",
+        );
+        let by_object: Arc<[PrinterColumn]> = vec![PrinterColumn::new(
+            "Phase",
+            ".status.phase",
+            ColType::String,
+        )]
+        .into();
+        let mut events = Box::pin(watch_dynamic(
+            pool.clone(),
+            testutil::CONTEXT.into(),
+            None,
+            ar.clone(),
+            false,
+            by_object,
+        ));
+        let RowEvent::Reset(rows) = tokio::time::timeout(Duration::from_secs(60), events.next())
+            .await
+            .unwrap()
+            .unwrap()
+        else {
+            panic!()
+        };
         assert!(rows.iter().any(|r| r.name() == "default"));
 
         let client = pool.client(Some(testutil::CONTEXT)).await.unwrap();
-        let cols = super::super::table_watch::fetch_columns(&client, &ar, false, None).await.unwrap();
+        let cols = super::super::table_watch::fetch_columns(&client, &ar, false, None)
+            .await
+            .unwrap();
         let cols: Arc<[PrinterColumn]> = cols.into();
         assert!(cols.iter().any(PrinterColumn::is_table_cell));
-        let mut events = Box::pin(watch_dynamic(pool, testutil::CONTEXT.into(), None, ar, false, cols));
-        let RowEvent::Reset(rows) = tokio::time::timeout(Duration::from_secs(60), events.next()).await.unwrap().unwrap() else { panic!() };
+        let mut events = Box::pin(watch_dynamic(
+            pool,
+            testutil::CONTEXT.into(),
+            None,
+            ar,
+            false,
+            cols,
+        ));
+        let RowEvent::Reset(rows) = tokio::time::timeout(Duration::from_secs(60), events.next())
+            .await
+            .unwrap()
+            .unwrap()
+        else {
+            panic!()
+        };
         assert!(rows.iter().any(|r| r.name() == "default"));
     }
 }

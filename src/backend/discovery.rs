@@ -113,6 +113,17 @@ pub async fn discover(client: Client) -> Result<Vec<ApiResourceInfo>> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(
+        clippy::future_not_send,
+        clippy::too_many_lines,
+        clippy::items_after_statements,
+        clippy::semicolon_if_nothing_returned,
+        clippy::redundant_closure_for_method_calls,
+        clippy::default_trait_access,
+        clippy::large_futures,
+        clippy::needless_pass_by_ref_mut,
+        clippy::doc_markdown
+    )]
     use super::*;
     use crate::backend::testutil;
 
@@ -134,14 +145,21 @@ mod tests {
 
     #[tokio::test]
     async fn discovers_builtin_resources_on_a_real_cluster() {
-        let Some(client) = testutil::client().await else { return };
+        let Some(client) = testutil::client().await else {
+            return;
+        };
         let all = discover(client.clone()).await.unwrap();
-        let pods = all.iter().find(|r| r.kind == "Pod" && r.group.is_empty()).unwrap();
+        let pods = all
+            .iter()
+            .find(|r| r.kind == "Pod" && r.group.is_empty())
+            .unwrap();
         assert!(pods.namespaced && !pods.is_crd);
         let nodes = all.iter().find(|r| r.kind == "Node").unwrap();
         assert!(!nodes.namespaced);
         assert!(all.iter().any(|r| r.is_crd), "k3s ships CRDs (e.g. helm)");
-        let sorted = all.windows(2).all(|w| (&w[0].group, &w[0].kind) <= (&w[1].group, &w[1].kind));
+        let sorted = all
+            .windows(2)
+            .all(|w| (&w[0].group, &w[0].kind) <= (&w[1].group, &w[1].kind));
         assert!(sorted);
 
         let cols = printer_columns(client.clone(), pods, None).await;

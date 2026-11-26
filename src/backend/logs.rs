@@ -283,6 +283,17 @@ pub fn demo_stream(pod: String, rate: u32) -> impl Stream<Item = LogEvent> + Sen
 
 #[cfg(test)]
 mod tests {
+    #![allow(
+        clippy::future_not_send,
+        clippy::too_many_lines,
+        clippy::items_after_statements,
+        clippy::semicolon_if_nothing_returned,
+        clippy::redundant_closure_for_method_calls,
+        clippy::default_trait_access,
+        clippy::large_futures,
+        clippy::needless_pass_by_ref_mut,
+        clippy::doc_markdown
+    )]
     use super::*;
     use futures::executor::block_on;
 
@@ -334,12 +345,19 @@ mod tests {
     use crate::backend::testutil;
 
     fn target(pod: &str) -> LogTarget {
-        LogTarget { context: testutil::CONTEXT.into(), namespace: "default".into(), pod: pod.into(), container: None }
+        LogTarget {
+            context: testutil::CONTEXT.into(),
+            namespace: "default".into(),
+            pod: pod.into(),
+            container: None,
+        }
     }
 
     #[tokio::test]
     async fn streams_and_downloads_logs_of_a_real_pod() {
-        let Some(pool) = testutil::pool().await else { return };
+        let Some(pool) = testutil::pool().await else {
+            return;
+        };
         let client = pool.client(Some(testutil::CONTEXT)).await.unwrap();
         testutil::run_pod(&client, "log-pod", 9, "echo first; echo second; sleep 3600").await;
 
@@ -347,7 +365,9 @@ mod tests {
         let mut seen = Vec::new();
         while seen.len() < 2 {
             let ev = tokio::time::timeout(std::time::Duration::from_secs(30), events.next())
-                .await.unwrap().unwrap();
+                .await
+                .unwrap()
+                .unwrap();
             match ev {
                 LogEvent::Lines(l) => seen.extend(l.into_iter().map(|l| l.text)),
                 other => panic!("unexpected {other:?}"),
@@ -355,14 +375,21 @@ mod tests {
         }
         assert_eq!(seen, ["first", "second"]);
 
-        let tail = LogOpts { tail_lines: Some(1), ..LogOpts::default() };
+        let tail = LogOpts {
+            tail_lines: Some(1),
+            ..LogOpts::default()
+        };
         let mut events = Box::pin(stream(pool.clone(), target("log-pod"), tail));
-        let LogEvent::Lines(l) = events.next().await.unwrap() else { panic!() };
+        let LogEvent::Lines(l) = events.next().await.unwrap() else {
+            panic!()
+        };
         assert_eq!(l.len(), 1);
         assert_eq!(l[0].text, "second");
 
         let path = std::env::temp_dir().join(format!("orlens-log-{}.txt", std::process::id()));
-        let n = download(pool.clone(), target("log-pod"), false, false, path.clone()).await.unwrap();
+        let n = download(pool.clone(), target("log-pod"), false, false, path.clone())
+            .await
+            .unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "first\nsecond\n");
         assert_eq!(n, 13);
         let _ = std::fs::remove_file(path);
@@ -370,13 +397,26 @@ mod tests {
 
     #[tokio::test]
     async fn a_missing_pod_is_a_final_error() {
-        let Some(pool) = testutil::pool().await else { return };
-        let mut events = Box::pin(stream(pool.clone(), target("no-such-pod"), LogOpts::default()));
+        let Some(pool) = testutil::pool().await else {
+            return;
+        };
+        let mut events = Box::pin(stream(
+            pool.clone(),
+            target("no-such-pod"),
+            LogOpts::default(),
+        ));
         match events.next().await.unwrap() {
             LogEvent::Error { retry, .. } => assert!(!retry),
             other => panic!("unexpected {other:?}"),
         }
-        let err = download(pool, target("no-such-pod"), false, false, "/nonexistent/x".into()).await;
+        let err = download(
+            pool,
+            target("no-such-pod"),
+            false,
+            false,
+            "/nonexistent/x".into(),
+        )
+        .await;
         assert!(err.is_err());
     }
 }

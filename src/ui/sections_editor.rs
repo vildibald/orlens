@@ -479,6 +479,17 @@ impl AppShell {
 
 #[cfg(test)]
 mod tests {
+    #![allow(
+        clippy::future_not_send,
+        clippy::too_many_lines,
+        clippy::items_after_statements,
+        clippy::semicolon_if_nothing_returned,
+        clippy::redundant_closure_for_method_calls,
+        clippy::default_trait_access,
+        clippy::large_futures,
+        clippy::needless_pass_by_ref_mut,
+        clippy::doc_markdown
+    )]
     use super::Start;
     use crate::app::AppShell;
     use crate::settings::{AppSettings, ResourceMatcher, SidebarSection};
@@ -492,15 +503,23 @@ mod tests {
     }
 
     fn matcher(kind: &str) -> ResourceMatcher {
-        ResourceMatcher { group: Some("apps".into()), version: None, kind: Some(kind.into()) }
+        ResourceMatcher {
+            group: Some("apps".into()),
+            version: None,
+            kind: Some(kind.into()),
+        }
     }
 
     async fn edit_sections(cx: &mut gpui::TestAppContext) {
-        let Some((mut vcx, app, _uid)) = shell_on_pod(cx, "sections", "sec-pod", "sleep 3600").await
+        let Some((mut vcx, app, _uid)) =
+            shell_on_pod(cx, "sections", "sec-pod", "sleep 3600").await
         else {
             return;
         };
-        let section = SidebarSection { name: "Mine".into(), resources: vec![matcher("Deployment")] };
+        let section = SidebarSection {
+            name: "Mine".into(),
+            resources: vec![matcher("Deployment")],
+        };
         app.update_in(&mut vcx, |shell, window, cx| {
             let res = AppSettings::set_sections(cx, vec![section.clone()]);
             shell.sections_changed(res, window, cx);
@@ -517,7 +536,9 @@ mod tests {
             Start::Section("Mine".into()),
             Start::New(matcher("DaemonSet")),
         ] {
-            app.update_in(&mut vcx, |_, window, cx| AppShell::open_sections_editor(start, window, cx));
+            app.update_in(&mut vcx, |_, window, cx| {
+                AppShell::open_sections_editor(start, window, cx)
+            });
             settle(&mut vcx, 600).await;
             vcx.simulate_keystrokes("escape");
             settle(&mut vcx, 200).await;
@@ -526,7 +547,10 @@ mod tests {
         app.update_in(&mut vcx, |shell, window, cx| {
             let bad = SidebarSection {
                 name: "Bad".into(),
-                resources: vec![ResourceMatcher { group: Some("/(/".into()), ..Default::default() }],
+                resources: vec![ResourceMatcher {
+                    group: Some("/(/".into()),
+                    ..Default::default()
+                }],
             };
             let res = AppSettings::set_sections(cx, vec![bad]);
             shell.sections_changed(res, window, cx);

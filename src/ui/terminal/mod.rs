@@ -872,6 +872,17 @@ impl AppShell {
 
 #[cfg(test)]
 mod tests {
+    #![allow(
+        clippy::future_not_send,
+        clippy::too_many_lines,
+        clippy::items_after_statements,
+        clippy::semicolon_if_nothing_returned,
+        clippy::redundant_closure_for_method_calls,
+        clippy::default_trait_access,
+        clippy::large_futures,
+        clippy::needless_pass_by_ref_mut,
+        clippy::doc_markdown
+    )]
     use crate::ui::testutil::{settle, shell_on_pod};
 
     // The scenario is a plain fn: `#[gpui::test]` overflows rustc's stack on
@@ -882,7 +893,8 @@ mod tests {
     }
 
     async fn type_into_a_shell(cx: &mut gpui::TestAppContext) {
-        let Some((mut vcx, app, uid)) = shell_on_pod(cx, "term", "term-pod", "sleep 3600").await else {
+        let Some((mut vcx, app, uid)) = shell_on_pod(cx, "term", "term-pod", "sleep 3600").await
+        else {
             return;
         };
         app.update_in(&mut vcx, |shell, window, cx| {
@@ -892,7 +904,9 @@ mod tests {
         let (id, view) = app.read_with(&vcx, |shell, _| {
             (shell.shells[0].id, shell.shells[0].view.clone())
         });
-        app.update_in(&mut vcx, |shell, window, cx| shell.focus_shell(id, window, cx));
+        app.update_in(&mut vcx, |shell, window, cx| {
+            shell.focus_shell(id, window, cx)
+        });
         vcx.simulate_input("echo orlens-$((6*7))");
         vcx.simulate_keystrokes("enter");
         settle(&mut vcx, 2500).await;

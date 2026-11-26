@@ -339,6 +339,17 @@ async fn evict_pod(client: Client, ns: &str, name: &str) -> kube::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(
+        clippy::future_not_send,
+        clippy::too_many_lines,
+        clippy::items_after_statements,
+        clippy::semicolon_if_nothing_returned,
+        clippy::redundant_closure_for_method_calls,
+        clippy::default_trait_access,
+        clippy::large_futures,
+        clippy::needless_pass_by_ref_mut,
+        clippy::doc_markdown
+    )]
     use std::collections::BTreeMap;
 
     use k8s_openapi::api::core::v1::{EmptyDirVolumeSource, PodSpec, PodStatus, Volume};
@@ -487,23 +498,58 @@ mod tests {
 
     #[tokio::test]
     async fn scales_and_restarts_workloads_on_a_real_cluster() {
-        let Some(client) = testutil::client().await else { return };
-        for (name, kind) in [("act-dep", "Deployment"), ("act-sts", "StatefulSet"), ("act-ds", "DaemonSet")] {
+        let Some(client) = testutil::client().await else {
+            return;
+        };
+        for (name, kind) in [
+            ("act-dep", "Deployment"),
+            ("act-sts", "StatefulSet"),
+            ("act-ds", "DaemonSet"),
+        ] {
             create_workload(&client, name, kind).await;
         }
         let ns = || "default".to_owned();
 
-        scale(client.clone(), Scalable::Deployment, ns(), "act-dep".into(), 1).await.unwrap();
-        scale(client.clone(), Scalable::StatefulSet, ns(), "act-sts".into(), 1).await.unwrap();
-        let dep = Api::<Deployment>::namespaced(client.clone(), "default").get("act-dep").await.unwrap();
+        scale(
+            client.clone(),
+            Scalable::Deployment,
+            ns(),
+            "act-dep".into(),
+            1,
+        )
+        .await
+        .unwrap();
+        scale(
+            client.clone(),
+            Scalable::StatefulSet,
+            ns(),
+            "act-sts".into(),
+            1,
+        )
+        .await
+        .unwrap();
+        let dep = Api::<Deployment>::namespaced(client.clone(), "default")
+            .get("act-dep")
+            .await
+            .unwrap();
         assert_eq!(dep.spec.replicas, Some(1));
-        let sts = Api::<StatefulSet>::namespaced(client.clone(), "default").get("act-sts").await.unwrap();
+        let sts = Api::<StatefulSet>::namespaced(client.clone(), "default")
+            .get("act-sts")
+            .await
+            .unwrap();
         assert_eq!(sts.spec.replicas, Some(1));
 
-        for (name, w) in [("act-dep", Workload::Deployment), ("act-sts", Workload::StatefulSet), ("act-ds", Workload::DaemonSet)] {
+        for (name, w) in [
+            ("act-dep", Workload::Deployment),
+            ("act-sts", Workload::StatefulSet),
+            ("act-ds", Workload::DaemonSet),
+        ] {
             restart(client.clone(), w, ns(), name.into()).await.unwrap();
         }
-        let ds = Api::<DaemonSet>::namespaced(client.clone(), "default").get("act-ds").await.unwrap();
+        let ds = Api::<DaemonSet>::namespaced(client.clone(), "default")
+            .get("act-ds")
+            .await
+            .unwrap();
         let annotations = ds.spec.template.metadata.unwrap().annotations.unwrap();
         assert!(annotations.contains_key(RESTARTED_AT));
 
@@ -513,7 +559,9 @@ mod tests {
 
     #[tokio::test]
     async fn for_each_target_reports_failures_but_not_missing_objects() {
-        let Some(client) = testutil::client().await else { return };
+        let Some(client) = testutil::client().await else {
+            return;
+        };
         create_workload(&client, "act-each", "Deployment").await;
         let targets = vec![
             ("default".to_owned(), "act-each".to_owned()),
@@ -522,7 +570,10 @@ mod tests {
         ];
         let failures = for_each_target(client, targets, |c, ns, name| async move {
             // Deleting a missing object (404) counts as done.
-            Api::<Deployment>::namespaced(c, &ns).delete(&name, &Default::default()).await.map(drop)
+            Api::<Deployment>::namespaced(c, &ns)
+                .delete(&name, &Default::default())
+                .await
+                .map(drop)
         })
         .await;
         // A missing namespace is a 404 too; nothing is reported.
@@ -531,29 +582,62 @@ mod tests {
         let failures = for_each_target(
             testutil::client().await.unwrap(),
             vec![("default".to_owned(), "bad name".to_owned())],
-            |c, ns, name| async move { Api::<Deployment>::namespaced(c, &ns).get(&name).await.map(drop) },
+            |c, ns, name| async move {
+                Api::<Deployment>::namespaced(c, &ns)
+                    .get(&name)
+                    .await
+                    .map(drop)
+            },
         )
         .await;
-        assert_eq!(failures.len(), 1, "an invalid name is a real failure: {failures:?}");
+        assert_eq!(
+            failures.len(),
+            1,
+            "an invalid name is a real failure: {failures:?}"
+        );
         assert!(failures[0].starts_with("default/bad name: "));
     }
 
     #[tokio::test]
     async fn cordons_uncordons_and_drain_refuses_unmovable_pods() {
-        let Some(client) = testutil::client().await else { return };
+        let Some(client) = testutil::client().await else {
+            return;
+        };
         let nodes = Api::<Node>::all(client.clone());
-        let node = nodes.list(&Default::default()).await.unwrap().items[0].metadata.name.clone().unwrap();
+        let node = nodes.list(&Default::default()).await.unwrap().items[0]
+            .metadata
+            .name
+            .clone()
+            .unwrap();
 
-        set_unschedulable(client.clone(), node.clone(), true).await.unwrap();
-        assert_eq!(nodes.get(&node).await.unwrap().spec.unwrap().unschedulable, Some(true));
-        set_unschedulable(client.clone(), node.clone(), false).await.unwrap();
-        assert_ne!(nodes.get(&node).await.unwrap().spec.unwrap().unschedulable, Some(true));
+        set_unschedulable(client.clone(), node.clone(), true)
+            .await
+            .unwrap();
+        assert_eq!(
+            nodes.get(&node).await.unwrap().spec.unwrap().unschedulable,
+            Some(true)
+        );
+        set_unschedulable(client.clone(), node.clone(), false)
+            .await
+            .unwrap();
+        assert_ne!(
+            nodes.get(&node).await.unwrap().spec.unwrap().unschedulable,
+            Some(true)
+        );
 
         // Without the force options the node's bare and emptyDir pods block the
         // drain, so nothing is evicted. (Evicting needs a multi-node cluster.)
         testutil::run_pod(&client, "act-bare", 9, "sleep 3600").await;
-        let report = drain(client.clone(), node.clone(), DrainOpts::default()).await.unwrap();
-        assert!(report.refused.iter().any(|r| r.starts_with("default/act-bare: ")), "{report:?}");
+        let report = drain(client.clone(), node.clone(), DrainOpts::default())
+            .await
+            .unwrap();
+        assert!(
+            report
+                .refused
+                .iter()
+                .any(|r| r.starts_with("default/act-bare: ")),
+            "{report:?}"
+        );
         assert_eq!(report.evicted, 0);
         set_unschedulable(client, node, false).await.unwrap();
     }

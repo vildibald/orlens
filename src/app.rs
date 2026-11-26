@@ -1569,7 +1569,18 @@ impl Render for AppShell {
 
 #[cfg(test)]
 mod tests {
-    use super::{BTreeSet, ConnState, main_area, ns_items};
+    #![allow(
+        clippy::future_not_send,
+        clippy::too_many_lines,
+        clippy::items_after_statements,
+        clippy::semicolon_if_nothing_returned,
+        clippy::redundant_closure_for_method_calls,
+        clippy::default_trait_access,
+        clippy::large_futures,
+        clippy::needless_pass_by_ref_mut,
+        clippy::doc_markdown
+    )]
+    use super::{AppShell, BTreeSet, ConnState, DockTab, main_area, ns_items};
     use gpui::SharedString;
 
     #[test]
@@ -1595,38 +1606,44 @@ mod tests {
     /// Give the backend's tokio thread and the app's tasks time to run.
     async fn settle(cx: &mut gpui::VisualTestContext, ms: u64) {
         for _ in 0..(ms / 50) {
-            cx.background_executor.timer(std::time::Duration::from_millis(50)).await;
+            cx.background_executor
+                .timer(std::time::Duration::from_millis(50))
+                .await;
             cx.run_until_parked();
         }
     }
 
     #[gpui::test]
     async fn shell_connects_to_the_cluster_and_lists_pods(cx: &mut gpui::TestAppContext) {
-        let Some(pool) = cluster::pool_blocking() else { return };
+        let Some(pool) = cluster::pool_blocking() else {
+            return;
+        };
         cx.executor().allow_parking();
         cx.update(|cx| testutil::init(cx, pool, testutil::settings_dir("shell")));
         let (window, app) = testutil::open_app(cx);
         let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
         settle(&mut vcx, 5000).await;
         app.update_in(&mut vcx, |shell, window, cx| {
-                shell.pick_context(cluster::CONTEXT.into(), window, cx);
-            });
+            shell.pick_context(cluster::CONTEXT.into(), window, cx);
+        });
         settle(&mut vcx, 5000).await;
         app.update_in(&mut vcx, |shell, _, _| {
-                assert!(matches!(shell.active_conn(), Some(ConnState::Connected(_))));
-            });
+            assert!(matches!(shell.active_conn(), Some(ConnState::Connected(_))));
+        });
         for id in crate::ui::sidebar::nav_ids() {
             let id: SharedString = id.to_string().into();
             app.update_in(&mut vcx, |shell, window, cx| {
-                    shell.select_nav(id.clone(), id.clone(), window, cx);
-                });
+                shell.select_nav(id.clone(), id.clone(), window, cx);
+            });
             settle(&mut vcx, 400).await;
         }
     }
 
     #[gpui::test]
     async fn shell_opens_details_logs_shell_yaml_and_forwards(cx: &mut gpui::TestAppContext) {
-        let Some(pool) = cluster::pool_blocking() else { return };
+        let Some(pool) = cluster::pool_blocking() else {
+            return;
+        };
         let client = cluster::block_on(pool.client(Some(cluster::CONTEXT))).unwrap();
         cluster::block_on(cluster::run_pod(
             &client,
@@ -1641,14 +1658,16 @@ mod tests {
         let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
         settle(&mut vcx, 3000).await;
         app.update_in(&mut vcx, |shell, window, cx| {
-                shell.pick_context(cluster::CONTEXT.into(), window, cx);
-            });
+            shell.pick_context(cluster::CONTEXT.into(), window, cx);
+        });
         settle(&mut vcx, 3000).await;
 
         // Wait for the pod to show up in the Pods table.
         let mut uid = None;
         for _ in 0..40 {
-            uid = app.update_in(&mut vcx, |shell, _, cx| shell.view.find_uid("default", "ui-pod", cx));
+            uid = app.update_in(&mut vcx, |shell, _, cx| {
+                shell.view.find_uid("default", "ui-pod", cx)
+            });
             if uid.is_some() {
                 break;
             }
@@ -1657,37 +1676,164 @@ mod tests {
         let uid = uid.expect("ui-pod listed");
 
         app.update_in(&mut vcx, |shell, window, cx| {
-                shell.open_drawer(uid.clone(), window, cx);
-                shell.open_logs(&uid, None, false, window, cx);
-                shell.open_shell(&uid, None, window, cx);
-                shell.toggle_managed_fields(window, cx);
-                shell.yaml_edit(window, cx);
-                crate::ui::palette::open(shell, crate::ui::palette::Mode::All, window, cx);
-            });
+            shell.open_drawer(uid.clone(), window, cx);
+            shell.open_logs(&uid, None, false, window, cx);
+            shell.open_shell(&uid, None, window, cx);
+            shell.toggle_managed_fields(window, cx);
+            shell.yaml_edit(window, cx);
+            crate::ui::palette::open(shell, crate::ui::palette::Mode::All, window, cx);
+        });
         settle(&mut vcx, 6000).await;
         app.update_in(&mut vcx, |shell, window, cx| {
-                assert_eq!(shell.logs.len(), 1);
-                assert_eq!(shell.shells.len(), 1);
-                let spec = crate::backend::portforward::ForwardSpec {
-                    context: cluster::CONTEXT.into(),
-                    namespace: "default".into(),
-                    target: crate::backend::portforward::ForwardTarget::Pod("ui-pod".into()),
-                    remote_port: 8080,
-                    local_port: None,
-                };
-                shell.start_port_forward(spec, false, window, cx);
-                shell.clear_selection(window, cx);
-            });
+            assert_eq!(shell.logs.len(), 1);
+            assert_eq!(shell.shells.len(), 1);
+            let spec = crate::backend::portforward::ForwardSpec {
+                context: cluster::CONTEXT.into(),
+                namespace: "default".into(),
+                target: crate::backend::portforward::ForwardTarget::Pod("ui-pod".into()),
+                remote_port: 8080,
+                local_port: None,
+            };
+            shell.start_port_forward(spec, false, window, cx);
+            shell.clear_selection(window, cx);
+        });
         settle(&mut vcx, 3000).await;
         app.update_in(&mut vcx, |shell, window, cx| {
-                assert_eq!(shell.port_forwards.len(), 1);
-                let id = shell.port_forwards[0].id;
-                shell.stop_port_forward(id, cx);
-                shell.close_logs(None, cx);
-                shell.close_shells(None, cx);
-                shell.close_yaml_edits(None, cx);
-                let _ = window;
-            });
+            assert_eq!(shell.port_forwards.len(), 1);
+            let id = shell.port_forwards[0].id;
+            shell.stop_port_forward(id, cx);
+            shell.close_logs(None, cx);
+            shell.close_shells(None, cx);
+            shell.close_yaml_edits(None, cx);
+            let _ = window;
+        });
         settle(&mut vcx, 500).await;
+    }
+
+    // The scenario is a plain fn: `#[gpui::test]` overflows rustc's stack on
+    // long bodies.
+    #[gpui::test]
+    async fn unreachable_context_dialogs_and_forwards(cx: &mut gpui::TestAppContext) {
+        use_a_broken_context(cx).await;
+    }
+
+    const BROKEN: &str = "apiVersion: v1
+kind: Config
+clusters:
+- name: broken
+  cluster: { server: 'http://127.0.0.1:1' }
+users:
+- name: broken
+  user: { token: x }
+contexts:
+- name: broken
+  context: { cluster: broken, user: broken }
+";
+
+    async fn use_a_broken_context(cx: &mut gpui::TestAppContext) {
+        let Some((mut vcx, app, _uid)) =
+            testutil::shell_on_pod(cx, "broken", "brk-pod", "sleep 3600").await
+        else {
+            return;
+        };
+        app.update_in(&mut vcx, |shell, window, cx| {
+            shell.add_sources(
+                vec![crate::backend::kubeconfig::Source::Raw(BROKEN.into())],
+                window,
+                cx,
+            );
+        });
+        settle(&mut vcx, 2000).await;
+        app.update_in(&mut vcx, |shell, window, cx| {
+            shell.pick_context("broken".into(), window, cx);
+        });
+        settle(&mut vcx, 6000).await;
+        app.update_in(&mut vcx, |shell, window, cx| {
+            assert!(matches!(shell.active_conn(), Some(ConnState::Error(_))));
+            shell.retry(window, cx);
+        });
+        settle(&mut vcx, 3000).await;
+        for nav in ["Pods", "Nodes", "Cluster", "Overview"] {
+            app.update_in(&mut vcx, |shell, window, cx| {
+                shell.select_nav(nav.into(), nav.into(), window, cx);
+            });
+            settle(&mut vcx, 500).await;
+        }
+        app.update_in(&mut vcx, |_shell, window, cx| {
+            AppShell::manage_kubeconfigs(window, cx);
+        });
+        settle(&mut vcx, 1000).await;
+        vcx.simulate_keystrokes("escape");
+        app.update_in(&mut vcx, |_, window, cx| {
+            AppShell::paste_kubeconfig(window, cx)
+        });
+        settle(&mut vcx, 500).await;
+        vcx.simulate_keystrokes("escape");
+        app.update_in(&mut vcx, |shell, window, cx| {
+            shell.open_clusters(cx);
+            shell.pick_context(cluster::CONTEXT.into(), window, cx);
+        });
+        settle(&mut vcx, 4000).await;
+
+        // A forward left running while the dock renders it.
+        app.update_in(&mut vcx, |shell, window, cx| {
+            let spec = crate::backend::portforward::ForwardSpec {
+                context: cluster::CONTEXT.into(),
+                namespace: "default".into(),
+                target: crate::backend::portforward::ForwardTarget::Pod("brk-pod".into()),
+                remote_port: 8080,
+                local_port: None,
+            };
+            shell.start_port_forward(spec, false, window, cx);
+        });
+        settle(&mut vcx, 3000).await;
+        app.update_in(&mut vcx, |shell, window, cx| {
+            assert_eq!(shell.port_forwards.len(), 1);
+            shell.show_dock_tab(DockTab::Yaml, window, cx);
+        });
+        settle(&mut vcx, 500).await;
+    }
+
+    // The scenario is a plain fn: `#[gpui::test]` overflows rustc's stack on
+    // long bodies.
+    #[gpui::test]
+    async fn overview_pages_show_unhealthy_workloads(cx: &mut gpui::TestAppContext) {
+        show_unhealthy_workloads(cx).await;
+    }
+
+    async fn show_unhealthy_workloads(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        let Some((mut vcx, app, _uid)) =
+            testutil::shell_on_pod(cx, "unhealthy", "healthy-pod", "sleep 3600").await
+        else {
+            return;
+        };
+        let client = cluster::block_on(cluster::client()).unwrap();
+        let container = |image: &str, cmd: serde_json::Value| json!([{"name": "c", "image": image, "command": cmd}]);
+        for obj in [
+            json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "bad-image"},
+                "spec": {"containers": container("orlens.invalid/none:1", json!(["true"]))}}),
+            json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "crasher"},
+                "spec": {"containers": container("busybox:1.36", json!(["sh", "-c", "exit 1"]))}}),
+            json!({"apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": "failing-job"},
+                "spec": {"backoffLimit": 0, "template": {"spec": {"restartPolicy": "Never",
+                    "containers": container("busybox:1.36", json!(["sh", "-c", "exit 1"]))}}}}),
+            json!({"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "stuck-dep"},
+                "spec": {"replicas": 2, "selector": {"matchLabels": {"app": "stuck"}},
+                    "template": {"metadata": {"labels": {"app": "stuck"}},
+                        "spec": {"containers": container("orlens.invalid/none:2", json!(["true"]))}}}}),
+            json!({"apiVersion": "batch/v1", "kind": "CronJob", "metadata": {"name": "ticker"},
+                "spec": {"schedule": "* * * * *", "jobTemplate": {"spec": {"template": {"spec": {"restartPolicy": "Never",
+                    "containers": container("busybox:1.36", json!(["true"]))}}}}}}),
+        ] {
+            cluster::block_on(cluster::create_json(&client, obj));
+        }
+        settle(&mut vcx, 15000).await;
+        for nav in ["Overview", "Cluster", "Pods", "Jobs", "Events"] {
+            app.update_in(&mut vcx, |shell, window, cx| {
+                shell.select_nav(nav.into(), nav.into(), window, cx);
+            });
+            settle(&mut vcx, 4000).await;
+        }
     }
 }

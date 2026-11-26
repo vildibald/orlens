@@ -164,6 +164,17 @@ impl AppShell {
 
 #[cfg(test)]
 mod tests {
+    #![allow(
+        clippy::future_not_send,
+        clippy::too_many_lines,
+        clippy::items_after_statements,
+        clippy::semicolon_if_nothing_returned,
+        clippy::redundant_closure_for_method_calls,
+        clippy::default_trait_access,
+        clippy::large_futures,
+        clippy::needless_pass_by_ref_mut,
+        clippy::doc_markdown
+    )]
     use crate::backend::testutil as cluster;
     use crate::ui::keymap::{
         CloseDockTab, EditSidebarSections, FindAction, FocusFilter, FocusOtherPane, GotoKind,
@@ -224,7 +235,13 @@ mod tests {
             shell.confirm_delete(window, cx);
         });
         settle(&mut vcx, 500).await;
-        for nav in ["Deployments", "StatefulSets", "DaemonSets", "Nodes", "Namespaces"] {
+        for nav in [
+            "Deployments",
+            "StatefulSets",
+            "DaemonSets",
+            "Nodes",
+            "Namespaces",
+        ] {
             app.update_in(&mut vcx, |shell, window, cx| {
                 shell.select_nav(nav.into(), nav.into(), window, cx);
             });
@@ -243,5 +260,131 @@ mod tests {
             settle(&mut vcx, 300).await;
         }
         let _ = cluster::CONTEXT;
+    }
+
+    #[gpui::test]
+    async fn confirmed_actions_change_the_cluster(cx: &mut gpui::TestAppContext) {
+        confirm_actions(cx).await;
+    }
+
+    async fn confirm_actions(cx: &mut gpui::TestAppContext) {
+        use k8s_openapi::api::apps::v1::Deployment;
+        use k8s_openapi::api::core::v1::{Node, Pod};
+        use serde_json::json;
+        let Some((mut vcx, app, _uid)) =
+            shell_on_pod(cx, "confirm", "confirm-pod", "sleep 3600").await
+        else {
+            return;
+        };
+        let client = cluster::block_on(cluster::client()).unwrap();
+        cluster::block_on(cluster::create_json(
+            &client,
+            json!({
+                "apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "confirm-dep"},
+                "spec": {"replicas": 0, "selector": {"matchLabels": {"app": "c"}},
+                    "template": {"metadata": {"labels": {"app": "c"}},
+                        "spec": {"containers": [{"name": "c", "image": "busybox:1.36", "command": ["sleep", "3600"]}]}}}
+            }),
+        ));
+        cluster::block_on(cluster::create_json(
+            &client,
+            json!({
+                "apiVersion": "v1", "kind": "Pod", "metadata": {"name": "confirm-del"},
+                "spec": {"containers": [{"name": "c", "image": "busybox:1.36", "command": ["sleep", "3600"]}]}
+            }),
+        ));
+
+        // Pick one object on a page, open an action's dialog and confirm it.
+        async fn pick(
+            vcx: &mut gpui::VisualTestContext,
+            app: &gpui::Entity<crate::app::AppShell>,
+            nav: &str,
+            ns: &str,
+            name: &str,
+        ) {
+            app.update_in(vcx, |shell, window, cx| {
+                shell.select_nav(nav.into(), nav.into(), window, cx)
+            });
+            for _ in 0..40 {
+                let found = app.update_in(vcx, |shell, _, cx| {
+                    let uid = shell.view.find_uid(ns, name, cx)?;
+                    shell.view.select_uid(&uid, cx);
+                    Some(())
+                });
+                if found.is_some() {
+                    break;
+                }
+                settle(vcx, 500).await;
+            }
+        }
+
+        pick(&mut vcx, &app, "Deployments", "default", "confirm-dep").await;
+        app.update_in(&mut vcx, |shell, window, cx| {
+            shell.confirm_restart(window, cx)
+        });
+        settle(&mut vcx, 500).await;
+        vcx.simulate_keystrokes("enter");
+        settle(&mut vcx, 2000).await;
+        app.update_in(&mut vcx, |shell, window, cx| {
+            shell.confirm_scale(window, cx)
+        });
+        settle(&mut vcx, 500).await;
+        vcx.simulate_keystrokes("enter");
+        settle(&mut vcx, 2000).await;
+        let dep = cluster::block_on(
+            kube::Api::<Deployment>::namespaced(client.clone(), "default").get("confirm-dep"),
+        )
+        .unwrap();
+        let annotations = dep
+            .spec
+            .template
+            .metadata
+            .and_then(|m| m.annotations)
+            .unwrap_or_default();
+        assert!(
+            annotations.contains_key("kubectl.kubernetes.io/restartedAt"),
+            "{annotations:?}"
+        );
+
+        pick(&mut vcx, &app, "Pods", "default", "confirm-del").await;
+        app.update_in(&mut vcx, |shell, window, cx| {
+            shell.confirm_delete(window, cx)
+        });
+        settle(&mut vcx, 500).await;
+        vcx.simulate_keystrokes("enter");
+        settle(&mut vcx, 3000).await;
+        let gone = cluster::block_on(
+            kube::Api::<Pod>::namespaced(client.clone(), "default").get_opt("confirm-del"),
+        )
+        .unwrap();
+        assert!(
+            gone.is_none_or(|p| p.metadata.deletion_timestamp.is_some()),
+            "pod deleted"
+        );
+
+        // Cordon and uncordon the node through the dialogs.
+        let node =
+            cluster::block_on(kube::Api::<Node>::all(client.clone()).list(&Default::default()))
+                .unwrap()
+                .items[0]
+                .metadata
+                .name
+                .clone()
+                .unwrap();
+        pick(&mut vcx, &app, "Nodes", "", &node).await;
+        for on in [true, false] {
+            app.update_in(&mut vcx, |shell, window, cx| {
+                shell.confirm_cordon(on, window, cx)
+            });
+            settle(&mut vcx, 500).await;
+            vcx.simulate_keystrokes("enter");
+            settle(&mut vcx, 1500).await;
+        }
+        let n = cluster::block_on(kube::Api::<Node>::all(client).get(&node)).unwrap();
+        assert_ne!(
+            n.spec.unwrap().unschedulable,
+            Some(true),
+            "uncordoned again"
+        );
     }
 }

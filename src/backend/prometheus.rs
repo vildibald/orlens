@@ -767,6 +767,17 @@ fn now() -> i64 {
 
 #[cfg(test)]
 mod tests {
+    #![allow(
+        clippy::future_not_send,
+        clippy::too_many_lines,
+        clippy::items_after_statements,
+        clippy::semicolon_if_nothing_returned,
+        clippy::redundant_closure_for_method_calls,
+        clippy::default_trait_access,
+        clippy::large_futures,
+        clippy::needless_pass_by_ref_mut,
+        clippy::doc_markdown
+    )]
     use super::*;
 
     fn q(kind: &str, m: Metric, nodes: Option<&str>) -> String {
@@ -916,7 +927,6 @@ mod tests {
 
     use crate::backend::testutil;
     use futures::StreamExt as _;
-    use k8s_openapi::serde_json::json;
 
     fn over(prefix: &str, provider: Option<&str>, service: Option<&str>) -> PrometheusOverride {
         PrometheusOverride {
@@ -929,29 +939,69 @@ mod tests {
 
     #[tokio::test]
     async fn finds_and_queries_a_prometheus_through_the_service_proxy() {
-        let Some(pool) = testutil::pool().await else { return };
+        let Some(pool) = testutil::pool().await else {
+            return;
+        };
         let client = pool.client(Some(testutil::CONTEXT)).await.unwrap();
         testutil::fake_prometheus(&client).await;
 
-        let found = detect(client.clone(), Some(&over("/cgi-bin", None, None))).await.unwrap();
+        let found = detect(client.clone(), Some(&over("/cgi-bin", None, None)))
+            .await
+            .unwrap();
         assert_eq!(found.provider.kind, "lens");
         assert_eq!(found.path, "lens-metrics/services/prometheus:8080");
 
-        let named = detect(client.clone(), Some(&over("/cgi-bin", Some("lens"), None))).await.unwrap();
+        let named = detect(client.clone(), Some(&over("/cgi-bin", Some("lens"), None)))
+            .await
+            .unwrap();
         assert_eq!(named.path, found.path);
-        let explicit = detect(client.clone(), Some(&over("/cgi-bin", Some("helm"), Some("default/fake:80")))).await.unwrap();
+        let explicit = detect(
+            client.clone(),
+            Some(&over("/cgi-bin", Some("helm"), Some("default/fake:80"))),
+        )
+        .await
+        .unwrap();
         assert_eq!(explicit.path, "default/services/fake:80");
-        assert!(detect(client.clone(), Some(&over("", Some("nope"), None))).await.is_err());
-        assert!(detect(client.clone(), Some(&over("", None, Some("a/b:1")))).await.is_err());
-        assert!(detect(client.clone(), Some(&over("", Some("helm"), None))).await.is_err());
+        assert!(
+            detect(client.clone(), Some(&over("", Some("nope"), None)))
+                .await
+                .is_err()
+        );
+        assert!(
+            detect(client.clone(), Some(&over("", None, Some("a/b:1"))))
+                .await
+                .is_err()
+        );
+        assert!(
+            detect(client.clone(), Some(&over("", Some("helm"), None)))
+                .await
+                .is_err()
+        );
 
         let span = time_span(MetricsRange::Last(3600), now());
-        let series = cluster_metrics(&client, &found, Some("node-a|node-b".into()), span).await.unwrap();
+        let series = cluster_metrics(&client, &found, Some("node-a|node-b".into()), span)
+            .await
+            .unwrap();
         assert!(series.iter().any(|s| !s.is_empty()));
-        assert!(series.iter().filter(|s| !s.is_empty()).all(|s| s.as_slice() == [(1, 2.5), (2, 3.5)]));
+        assert!(
+            series
+                .iter()
+                .filter(|s| !s.is_empty())
+                .all(|s| s.as_slice() == [(1, 2.5), (2, 3.5)])
+        );
 
-        let mut events = Box::pin(poll_cluster(pool.clone(), testutil::CONTEXT.into(), Some(over("/cgi-bin", None, None)), None, MetricsRange::Last(600)));
-        match tokio::time::timeout(Duration::from_secs(60), events.next()).await.unwrap().unwrap() {
+        let mut events = Box::pin(poll_cluster(
+            pool.clone(),
+            testutil::CONTEXT.into(),
+            Some(over("/cgi-bin", None, None)),
+            None,
+            MetricsRange::Last(600),
+        ));
+        match tokio::time::timeout(Duration::from_secs(60), events.next())
+            .await
+            .unwrap()
+            .unwrap()
+        {
             PromEvent::Metrics { provider, series } => {
                 assert_eq!(provider, "lens");
                 assert!(series.iter().any(|s| !s.is_empty()));
@@ -959,13 +1009,34 @@ mod tests {
             PromEvent::Unavailable(e) => panic!("unavailable: {e}"),
         }
 
-        let fixed = MetricsRange::Custom { start: 1000, end: 2000 };
-        let mut events = Box::pin(poll_cluster(pool.clone(), testutil::CONTEXT.into(), Some(over("/cgi-bin", None, None)), None, fixed));
-        assert!(matches!(events.next().await, Some(PromEvent::Metrics { .. })));
+        let fixed = MetricsRange::Custom {
+            start: 1000,
+            end: 2000,
+        };
+        let mut events = Box::pin(poll_cluster(
+            pool.clone(),
+            testutil::CONTEXT.into(),
+            Some(over("/cgi-bin", None, None)),
+            None,
+            fixed,
+        ));
+        assert!(matches!(
+            events.next().await,
+            Some(PromEvent::Metrics { .. })
+        ));
 
         // A service that does not exist: every query is rejected.
         let missing = over("", Some("lens"), Some("default/nope:1"));
-        let mut events = Box::pin(poll_cluster(pool, testutil::CONTEXT.into(), Some(missing), None, MetricsRange::Last(600)));
-        assert!(matches!(events.next().await, Some(PromEvent::Unavailable(_))));
+        let mut events = Box::pin(poll_cluster(
+            pool,
+            testutil::CONTEXT.into(),
+            Some(missing),
+            None,
+            MetricsRange::Last(600),
+        ));
+        assert!(matches!(
+            events.next().await,
+            Some(PromEvent::Unavailable(_))
+        ));
     }
 }

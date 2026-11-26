@@ -290,6 +290,17 @@ fn pod_ports(pod: &Pod) -> Vec<PortInfo> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(
+        clippy::future_not_send,
+        clippy::too_many_lines,
+        clippy::items_after_statements,
+        clippy::semicolon_if_nothing_returned,
+        clippy::redundant_closure_for_method_calls,
+        clippy::default_trait_access,
+        clippy::large_futures,
+        clippy::needless_pass_by_ref_mut,
+        clippy::doc_markdown
+    )]
     use k8s_openapi::api::core::v1::{Container, ContainerPort, PodSpec};
 
     use super::*;
@@ -360,34 +371,76 @@ mod tests {
 
     #[tokio::test]
     async fn forwards_a_local_port_to_a_real_pod_and_service() {
-        let Some(pool) = testutil::pool().await else { return };
+        let Some(pool) = testutil::pool().await else {
+            return;
+        };
         let client = pool.client(Some(testutil::CONTEXT)).await.unwrap();
-        testutil::run_pod(&client, "pf-echo", 8080, "mkdir /www && echo hello > /www/index.html && httpd -f -p 8080 -h /www").await;
+        testutil::run_pod(
+            &client,
+            "pf-echo",
+            8080,
+            "mkdir /www && echo hello > /www/index.html && httpd -f -p 8080 -h /www",
+        )
+        .await;
         testutil::wait_ready(&client, "default", "pf-echo").await;
         let svc: Service = k8s_openapi::serde_json::from_value(k8s_openapi::serde_json::json!({
             "metadata": {"name": "pf-echo"},
             "spec": {"selector": {"app": "pf-echo"}, "ports": [{"port": 80, "targetPort": 8080}]}
-        })).unwrap();
+        }))
+        .unwrap();
         Api::<Service>::namespaced(client, "default")
-            .create(&Default::default(), &svc).await.unwrap();
+            .create(&Default::default(), &svc)
+            .await
+            .unwrap();
 
-        let pod_ports = list_ports(pool.clone(), testutil::CONTEXT.into(), "default".into(), ForwardTarget::Pod("pf-echo".into())).await.unwrap();
+        let pod_ports = list_ports(
+            pool.clone(),
+            testutil::CONTEXT.into(),
+            "default".into(),
+            ForwardTarget::Pod("pf-echo".into()),
+        )
+        .await
+        .unwrap();
         assert_eq!(pod_ports[0].port, 8080);
-        let svc_ports = list_ports(pool.clone(), testutil::CONTEXT.into(), "default".into(), ForwardTarget::Service("pf-echo".into())).await.unwrap();
+        let svc_ports = list_ports(
+            pool.clone(),
+            testutil::CONTEXT.into(),
+            "default".into(),
+            ForwardTarget::Service("pf-echo".into()),
+        )
+        .await
+        .unwrap();
         assert_eq!(svc_ports[0].port, 80);
 
-        for (target, remote) in [(ForwardTarget::Pod("pf-echo".into()), 8080), (ForwardTarget::Service("pf-echo".into()), 80)] {
-            let spec = ForwardSpec { context: testutil::CONTEXT.into(), namespace: "default".into(), target, remote_port: remote, local_port: None };
+        for (target, remote) in [
+            (ForwardTarget::Pod("pf-echo".into()), 8080),
+            (ForwardTarget::Service("pf-echo".into()), 80),
+        ] {
+            let spec = ForwardSpec {
+                context: testutil::CONTEXT.into(),
+                namespace: "default".into(),
+                target,
+                remote_port: remote,
+                local_port: None,
+            };
             let mut events = Box::pin(forward(pool.clone(), spec));
-            let ForwardEvent::Listening(port) = events.next().await.unwrap() else { panic!("expected Listening") };
+            let ForwardEvent::Listening(port) = events.next().await.unwrap() else {
+                panic!("expected Listening")
+            };
             // The stream drives the forwarder: keep polling it, as the UI does.
             let driver = tokio::spawn(async move { while events.next().await.is_some() {} });
-            let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
             sock.write_all(b"GET / HTTP/1.0\r\n\r\n").await.unwrap();
             let mut body = String::new();
             let mut buf = [0u8; 256];
             while !body.contains("hello") {
-                let n = tokio::time::timeout(std::time::Duration::from_secs(60), sock.read(&mut buf)).await.unwrap().unwrap();
+                let n =
+                    tokio::time::timeout(std::time::Duration::from_secs(60), sock.read(&mut buf))
+                        .await
+                        .unwrap()
+                        .unwrap();
                 assert!(n > 0, "closed before the body: {body:?}");
                 body.push_str(&String::from_utf8_lossy(&buf[..n]));
             }
@@ -399,7 +452,13 @@ mod tests {
     #[tokio::test]
     async fn reports_a_port_already_in_use() {
         let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let spec = ForwardSpec { context: "x".into(), namespace: "d".into(), target: ForwardTarget::Pod("p".into()), remote_port: 1, local_port: Some(held.local_addr().unwrap().port()) };
+        let spec = ForwardSpec {
+            context: "x".into(),
+            namespace: "d".into(),
+            target: ForwardTarget::Pod("p".into()),
+            remote_port: 1,
+            local_port: Some(held.local_addr().unwrap().port()),
+        };
         let mut events = Box::pin(forward(ClientPool::default(), spec));
         assert!(matches!(events.next().await, Some(ForwardEvent::Failed(_))));
     }

@@ -277,6 +277,17 @@ fn table_rows(table: &Value) -> &[Value] {
 
 #[cfg(test)]
 mod tests {
+    #![allow(
+        clippy::future_not_send,
+        clippy::too_many_lines,
+        clippy::items_after_statements,
+        clippy::semicolon_if_nothing_returned,
+        clippy::redundant_closure_for_method_calls,
+        clippy::default_trait_access,
+        clippy::large_futures,
+        clippy::needless_pass_by_ref_mut,
+        clippy::doc_markdown
+    )]
     use super::*;
     use kube::api::GroupVersionKind;
 
@@ -313,14 +324,21 @@ mod tests {
     #[test]
     fn table_rows_of_a_plain_list_is_empty() {
         let v = k8s_openapi::serde_json::json!({"items": []});
-        assert!(table_rows(&v).is_empty());
+        assert!(matches!(table_rows(&v), []));
     }
 
     #[tokio::test]
     async fn lists_then_follows_changes_on_a_real_cluster() {
-        let Some(client) = testutil::client().await else { return };
-        let ar = ApiResource::from_gvk_with_plural(&GroupVersionKind::gvk("", "v1", "ConfigMap"), "configmaps");
-        let cols = fetch_columns(&client, &ar, true, Some("default")).await.unwrap();
+        let Some(client) = testutil::client().await else {
+            return;
+        };
+        let ar = ApiResource::from_gvk_with_plural(
+            &GroupVersionKind::gvk("", "v1", "ConfigMap"),
+            "configmaps",
+        );
+        let cols = fetch_columns(&client, &ar, true, Some("default"))
+            .await
+            .unwrap();
         assert!(cols.iter().any(|c| c.name == "Data"));
         let all = fetch_columns(&client, &ar, true, None).await.unwrap();
         assert_eq!(cols.len(), all.len());
@@ -345,7 +363,9 @@ mod tests {
                 _ => {}
             }
         }
-        api.delete("orlens-table-watch", &DeleteParams::default()).await.unwrap();
+        api.delete("orlens-table-watch", &DeleteParams::default())
+            .await
+            .unwrap();
         loop {
             match timeout(WAIT, events.next()).await.unwrap().unwrap() {
                 RowEvent::Remove(_) => break,
