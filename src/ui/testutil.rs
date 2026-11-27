@@ -93,10 +93,28 @@ pub async fn shell_on_pod(
     gpui::Entity<crate::app::AppShell>,
     crate::backend::store::Uid,
 )> {
+    shell_on_pod_with(cx, name, pod, script, Vec::new()).await
+}
+
+/// [`shell_on_pod`] with `extra` kubeconfigs loaded besides the cluster's.
+pub async fn shell_on_pod_with(
+    cx: &mut gpui::TestAppContext,
+    name: &str,
+    pod: &str,
+    script: &str,
+    extra: Vec<crate::backend::kubeconfig::Source>,
+) -> Option<(
+    gpui::VisualTestContext,
+    gpui::Entity<crate::app::AppShell>,
+    crate::backend::store::Uid,
+)> {
     use crate::backend::testutil as cluster;
     let pool = cluster::pool_blocking()?;
     let client = cluster::block_on(pool.client(Some(cluster::CONTEXT))).unwrap();
     cluster::block_on(cluster::run_pod(&client, pod, 9, script));
+    if !extra.is_empty() {
+        cluster::block_on(pool.add_sources(extra)).expect("extra kubeconfigs");
+    }
     cx.executor().allow_parking();
     cx.update(|cx| init(cx, pool, settings_dir(name)));
     let (window, app) = open_app(cx);

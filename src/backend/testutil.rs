@@ -52,6 +52,15 @@ async fn try_start() -> Option<Cluster> {
     let container = K3s::default()
         .with_conf_mount(&tmp)
         .with_label("orlens-test", "k3s")
+        // Developer disks are often nearly full: don't let the kubelet's
+        // disk-pressure taint stop test pods from scheduling.
+        .with_cmd([
+            "server",
+            "--snapshotter=native",
+            "--kubelet-arg=eviction-hard=imagefs.available<1%,nodefs.available<1%",
+            "--kubelet-arg=image-gc-high-threshold=100",
+            "--kubelet-arg=image-gc-low-threshold=99",
+        ])
         .with_privileged(true)
         .with_userns_mode("host")
         .start()

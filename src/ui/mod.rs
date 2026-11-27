@@ -8,6 +8,8 @@ pub mod fonts;
 pub mod guard;
 pub mod hotbar;
 pub mod icons;
+#[cfg(test)]
+mod interaction_tests;
 pub mod island;
 pub mod keymap;
 pub mod kubeconfig_manager;
