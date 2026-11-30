@@ -71,8 +71,9 @@ pub const fn group_label(group: &str) -> &str {
     if group.is_empty() { "core" } else { group }
 }
 
-/// Discover all listable resources at their preferred version, sorted by
-/// (group, kind). CRD-backed resources are flagged when CRDs can be listed;
+/// Discover all listable resources, each at its most stable served version,
+/// sorted by (group, kind). A kind served only at a non-preferred version of
+/// its group is still included. CRD-backed resources are flagged when CRDs can be listed;
 /// without that permission everything is reported as built-in.
 ///
 /// # Errors
@@ -94,7 +95,7 @@ pub async fn discover(client: Client) -> Result<Vec<ApiResourceInfo>> {
 
     let mut out: Vec<ApiResourceInfo> = discovery
         .groups()
-        .flat_map(kube::discovery::ApiGroup::recommended_resources)
+        .flat_map(kube::discovery::ApiGroup::resources_by_stability)
         .filter(|(_, caps)| caps.supports_operation(verbs::LIST))
         .map(|(ar, caps)| ApiResourceInfo {
             // CRD names are `<plural>.<group>`.
