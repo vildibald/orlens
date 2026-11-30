@@ -137,8 +137,8 @@ fn avatar(i: usize, c: &ContextInfo, shell: &AppShell, cx: &Context<AppShell>) -
         .context_menu(move |menu, _, cx| context_menu_items(menu, &weak, &menu_name, cx))
 }
 
-/// Pin and read-only toggles for `context`, shared by the hotbar and the
-/// contexts list.
+/// Pin and read-only toggles, disconnect and delete for `context`, shared
+/// by the hotbar and the contexts list.
 pub fn context_menu_items(
     menu: PopupMenu,
     shell: &WeakEntity<AppShell>,
@@ -157,13 +157,38 @@ pub fn context_menu_items(
             }),
     );
     let (weak, name) = (shell.clone(), context.to_owned());
-    menu.item(
-        PopupMenuItem::new("Read-only")
-            .checked(read_only)
-            .on_click(move |_, window, cx| {
+    let menu =
+        menu.item(PopupMenuItem::new("Read-only").checked(read_only).on_click(
+            move |_, window, cx| {
                 weak.update(cx, |this, cx| this.toggle_read_only(&name, window, cx))
                     .ok();
-            }),
+            },
+        ))
+        .separator();
+    let conn_label = shell
+        .upgrade()
+        .and_then(|s| match s.read(cx).conn.get(context)? {
+            ConnState::Connecting | ConnState::WaitingForLogin(_) => Some("Stop connecting"),
+            ConnState::Connected(_) | ConnState::Error(_) => Some("Disconnect"),
+        });
+    let menu = match conn_label {
+        Some(label) => {
+            let (weak, name) = (shell.clone(), SharedString::from(context.to_owned()));
+            menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                weak.update(cx, |this, cx| this.disconnect(&name, window, cx))
+                    .ok();
+            }))
+        }
+        None => menu,
+    };
+    let (weak, name) = (shell.clone(), SharedString::from(context.to_owned()));
+    menu.item(
+        PopupMenuItem::new("Delete context…").on_click(move |_, window, cx| {
+            weak.update(cx, |_, cx| {
+                AppShell::confirm_delete_context(name.clone(), window, cx);
+            })
+            .ok();
+        }),
     )
 }
 

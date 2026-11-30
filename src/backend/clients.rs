@@ -17,6 +17,7 @@ use kube::config::{Config, ExecConfig, KubeConfigOptions, Kubeconfig};
 use tokio::sync::{Mutex, RwLock, oneshot, watch};
 
 use super::kubeconfig::{self, AuthKind, ContextInfo, Source};
+use super::kubeconfig_edit;
 use super::kubeconfig_store::Store;
 use super::login::{self, LOGIN_TIMEOUT, LoginError};
 
@@ -59,6 +60,15 @@ pub struct SourceInfo {
     pub source: LoadedSource,
     /// Context names it provides, or why it cannot be read.
     pub contexts: Result<Vec<String>, String>,
+}
+
+/// What deleting a context changes, for the confirm dialog.
+#[derive(Clone, Debug)]
+pub struct ContextDeletion {
+    /// The file (or "the pasted kubeconfig") that defines the context.
+    pub location: String,
+    /// Whether it holds no other context, so it is deleted too.
+    pub deletes_file: bool,
 }
 
 /// Cheap to clone; all clones share the cache.
@@ -206,6 +216,101 @@ impl ClientPool {
                     next.retain(|s| *s != src);
                     if let Some(store) = store {
                         store.write_sources(&next)?;
+                    }
+                }
+            }
+            Ok(next)
+        })
+        .await
+        .context("kubeconfig writer panicked")??;
+        sources.clone_from(&next);
+        drop(sources);
+        self.load_with(next).await
+    }
+
+    /// Default kubeconfig files to search for a context's origin; none in
+    /// isolated tests.
+    #[cfg_attr(not(test), allow(clippy::unused_self))]
+    fn default_paths(&self) -> Vec<PathBuf> {
+        #[cfg(test)]
+        if self.isolated {
+            return Vec::new();
+        }
+        kubeconfig_edit::default_paths()
+    }
+
+    /// What deleting context `name` would change, for the confirm dialog.
+    ///
+    /// # Errors
+    /// If no kubeconfig defines `name`.
+    pub async fn context_origin(&self, name: String) -> Result<ContextDeletion> {
+        let sources = self.sources.lock().await.clone();
+        let pasted = self.store.as_ref().map(|s| s.pasted_dir());
+        let defaults = self.default_paths();
+        tokio::task::spawn_blocking(move || {
+            let origin =
+                kubeconfig_edit::locate_context(&defaults, &sources, pasted.as_deref(), &name)
+                    .with_context(|| format!("no kubeconfig defines context {name}"))?;
+            let (location, text) = match &origin {
+                kubeconfig_edit::ContextOrigin::File(p) => (
+                    p.display().to_string(),
+                    std::fs::read_to_string(p)
+                        .with_context(|| format!("reading {}", p.display()))?,
+                ),
+                kubeconfig_edit::ContextOrigin::Raw(i) => match &sources[*i] {
+                    Source::Raw(t) => ("the pasted kubeconfig".to_owned(), t.clone()),
+                    _ => unreachable!("Raw origin points at a Raw source"),
+                },
+            };
+            let others = kubeconfig_edit::context_names(&text)
+                .into_iter()
+                .filter(|n| *n != name)
+                .count();
+            Ok(ContextDeletion {
+                location,
+                deletes_file: others == 0,
+            })
+        })
+        .await
+        .context("kubeconfig reader panicked")?
+    }
+
+    /// Delete context `name` from the kubeconfig that defines it (the file
+    /// goes when no context remains) and reload.
+    ///
+    /// # Errors
+    /// If no kubeconfig defines `name` or the change cannot be saved.
+    pub async fn delete_context(&self, name: String) -> Result<KubeconfigSummary> {
+        let mut sources = self.sources.lock().await;
+        let current = sources.clone();
+        let store = self.store.clone();
+        let defaults = self.default_paths();
+        let next = tokio::task::spawn_blocking(move || -> Result<Vec<Source>> {
+            let pasted = store.as_ref().map(|s| s.pasted_dir());
+            let origin =
+                kubeconfig_edit::locate_context(&defaults, &current, pasted.as_deref(), &name)
+                    .with_context(|| format!("no kubeconfig defines context {name}"))?;
+            let mut next = current;
+            match origin {
+                kubeconfig_edit::ContextOrigin::File(path) => {
+                    let deleted = kubeconfig_edit::delete_from_file(&path, &name)?;
+                    let remembered = Source::File(path);
+                    if deleted && next.contains(&remembered) {
+                        next.retain(|s| *s != remembered);
+                        if let Some(store) = store.as_deref() {
+                            store.write_sources(&next)?;
+                        }
+                    }
+                }
+                kubeconfig_edit::ContextOrigin::Raw(i) => {
+                    let Source::Raw(text) = &next[i] else {
+                        unreachable!("Raw origin points at a Raw source");
+                    };
+                    let (yaml, remaining) = kubeconfig_edit::remove_context(text, &name)?;
+                    if remaining == 0 {
+                        next.remove(i);
+                    } else {
+                        next[i] = Source::Raw(yaml);
                     }
                 }
             }
@@ -453,6 +558,14 @@ impl ClientPool {
         }
     }
 
+    /// Stop using `context`: kill its running login and drop its cached
+    /// client. It stays blocked from new logins until the user picks it
+    /// again ([`Self::allow_login`]).
+    pub async fn disconnect(&self, context: &str) {
+        self.cancel_login(context);
+        self.clients.lock().await.remove(context);
+    }
+
     /// Drop every cached client.
     pub async fn invalidate_all(&self) {
         lock(&self.blocked).clear();
@@ -677,6 +790,55 @@ contexts:
         let remembered = rt().block_on(pool.sources.lock()).clone();
         assert!(remembered.contains(&Source::Folder(dir.join("empty-kube"))));
         assert_eq!(kubeconfig::folder_files(&pasted).unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_context_edits_files_and_forgets_emptied_ones() {
+        let dir = std::env::temp_dir().join(format!("orlens-delete-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::new(dir.join("store"));
+        let pasted = store.save_pasted(MISSING_PLUGIN, "ctx").unwrap();
+        let two = dir.join("two.yaml");
+        std::fs::write(
+            &two,
+            format!(
+                "{}- name: other\n  context: {{ cluster: c, user: u }}\n",
+                MISSING_PLUGIN.replace("name: ctx", "name: one")
+            ),
+        )
+        .unwrap();
+        let pool = ClientPool {
+            isolated: true,
+            ..ClientPool::with_store(store)
+        };
+        let names = |s: &KubeconfigSummary| -> Vec<String> {
+            s.contexts.iter().map(|c| c.name.clone()).collect()
+        };
+        rt().block_on(pool.add_sources(vec![Source::File(two.clone())]))
+            .unwrap();
+
+        let origin = rt().block_on(pool.context_origin("one".into())).unwrap();
+        assert!(!origin.deletes_file);
+        let s = rt().block_on(pool.delete_context("one".into())).unwrap();
+        assert_eq!(names(&s), ["other", "ctx"]);
+        assert!(two.exists());
+
+        assert!(
+            rt().block_on(pool.context_origin("other".into()))
+                .unwrap()
+                .deletes_file
+        );
+        let s = rt().block_on(pool.delete_context("other".into())).unwrap();
+        assert_eq!(names(&s), ["ctx"]);
+        assert!(!two.exists());
+        assert!(rt().block_on(pool.sources.lock()).is_empty());
+
+        let s = rt().block_on(pool.delete_context("ctx".into())).unwrap();
+        assert_eq!(names(&s), Vec::<String>::new());
+        assert!(!pasted.exists());
+        assert!(rt().block_on(pool.delete_context("ctx".into())).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

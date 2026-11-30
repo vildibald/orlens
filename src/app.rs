@@ -420,6 +420,7 @@ impl AppShell {
         self.close_logs(exists, cx);
         self.close_shells(exists, cx);
         self.saved_views.retain(|c, _| exists(c));
+        self.port_forwards.retain(|p| exists(&p.spec.context));
         let keep = self
             .active_context
             .clone()
@@ -441,12 +442,19 @@ impl AppShell {
         self.contexts_list.open |= list_open;
     }
 
-    /// Show no cluster: stop probing and watching and empty the main area.
+    /// Show no cluster: close every context's tabs, stop probing and
+    /// watching and empty the main area.
     fn clear_active_context(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_yaml_edits(|_| false, cx);
         self.close_logs(|_| false, cx);
         self.close_shells(|_| false, cx);
         self.saved_views.clear();
+        self.deactivate(window, cx);
+    }
+
+    /// Leave the active context without closing other contexts' tabs: stop
+    /// probing and watching and empty the main area.
+    fn deactivate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dock = DockLayout::default();
         self.active_context = None;
         self.api_resources = ApiResources::Idle;
@@ -776,6 +784,119 @@ impl AppShell {
             });
         });
         cx.notify();
+    }
+
+    /// Stop connecting to, or disconnect from, context `name`: kill its
+    /// login, drop its client, close its tabs and port forwards and forget
+    /// its status. The active context is left for the contexts list.
+    pub fn disconnect(&mut self, name: &SharedString, window: &mut Window, cx: &mut Context<Self>) {
+        let ctx = name.to_string();
+        let disconnect = Backend::global(cx).request(async move |pool| {
+            pool.disconnect(&ctx).await;
+            Ok(())
+        });
+        cx.background_executor()
+            .spawn(async move {
+                let _ = disconnect.await;
+            })
+            .detach();
+        let keep = |c: &str| c != name.as_ref();
+        self.close_yaml_edits(keep, cx);
+        self.close_logs(keep, cx);
+        self.close_shells(keep, cx);
+        self.port_forwards.retain(|p| keep(&p.spec.context));
+        self.saved_views.remove(name);
+        if self.active_context.as_ref() == Some(name) {
+            self.deactivate(window, cx);
+            self.contexts_list.open = true;
+        }
+        self.conn.remove(name);
+        self.pre_login.remove(name);
+        cx.notify();
+    }
+
+    /// Ask whether to delete context `name` from the kubeconfig that
+    /// defines it, saying which file changes or goes; then delete it.
+    pub fn confirm_delete_context(name: SharedString, window: &Window, cx: &Context<Self>) {
+        let ctx = name.to_string();
+        let origin = Backend::global(cx).request(async move |pool| pool.context_origin(ctx).await);
+        cx.spawn_in(window, async move |this, cx| {
+            let res = origin.await;
+            let _ = this.update_in(cx, |_, window, cx| {
+                let origin = match res {
+                    Ok(o) => o,
+                    Err(e) => {
+                        window.push_notification(
+                            Notification::error(format!("{e:#}")).title("Cannot delete context"),
+                            cx,
+                        );
+                        return;
+                    }
+                };
+                let description = if origin.deletes_file {
+                    format!(
+                        "{} holds no other context and will be deleted. This cannot be undone.",
+                        origin.location
+                    )
+                } else {
+                    format!(
+                        "It is removed from {}; the other contexts there stay. \
+                         This cannot be undone.",
+                        origin.location
+                    )
+                };
+                let title = format!("Delete context {name}?");
+                let weak = cx.entity().downgrade();
+                window.open_alert_dialog(cx, move |alert, _, _| {
+                    let (weak, name) = (weak.clone(), name.clone());
+                    alert
+                        .title(title.clone())
+                        .description(description.clone())
+                        .ok_text("Delete")
+                        .ok_variant(ButtonVariant::Danger)
+                        .show_cancel(true)
+                        .on_ok(move |_, window, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.delete_context(name.clone(), window, cx);
+                            });
+                            true
+                        })
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// Disconnect from context `name`, delete it from its kubeconfig and reload.
+    fn delete_context(&mut self, name: SharedString, window: &mut Window, cx: &mut Context<Self>) {
+        self.disconnect(&name, window, cx);
+        if let Err(e) = AppSettings::set_pinned(cx, &name, false) {
+            window.push_notification(
+                Notification::error(format!("{e:#}")).title("Pinned contexts not saved"),
+                cx,
+            );
+        }
+        let ctx = name.to_string();
+        let delete = Backend::global(cx).request(async move |pool| pool.delete_context(ctx).await);
+        self.kubeconfig_task = cx.spawn_in(window, async move |this, cx| {
+            let res = delete.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                match res {
+                    Ok(summary) => {
+                        window.push_notification(
+                            Notification::success(format!("Deleted context {name}")),
+                            cx,
+                        );
+                        this.on_kubeconfig_loaded(Ok(summary), window, cx);
+                    }
+                    Err(e) => window.push_notification(
+                        Notification::error(format!("{e:#}")).title("Cannot delete context"),
+                        cx,
+                    ),
+                }
+                cx.notify();
+            });
+        });
     }
 
     fn set_conn(&mut self, name: &SharedString, res: Result<String>) {
@@ -1958,6 +2079,26 @@ contexts:
             shell.show_dock_tab(DockTab::Yaml, window, cx);
         });
         settle(&mut vcx, 500).await;
+
+        // Stop connecting to the broken context, then delete it.
+        app.update_in(&mut vcx, |shell, window, cx| {
+            shell.pick_context("broken".into(), window, cx);
+            assert!(matches!(shell.active_conn(), Some(ConnState::Connecting)));
+            shell.disconnect(&"broken".into(), window, cx);
+            assert!(shell.active_context.is_none());
+            assert!(shell.contexts_list.open);
+            assert!(!shell.conn.contains_key("broken"));
+            // The other context's forward survives.
+            assert_eq!(shell.port_forwards.len(), 1);
+            shell.delete_context("broken".into(), window, cx);
+        });
+        settle(&mut vcx, 2000).await;
+        app.update_in(&mut vcx, |shell, _, _| {
+            let super::Contexts::Loaded(list) = &shell.contexts else {
+                panic!("contexts not loaded");
+            };
+            assert!(list.iter().all(|c| c.name != "broken"));
+        });
     }
 
     // The scenario is a plain fn: `#[gpui::test]` overflows rustc's stack on

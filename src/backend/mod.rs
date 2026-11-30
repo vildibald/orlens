@@ -10,6 +10,7 @@ pub mod exec;
 pub mod freelens;
 pub mod gateway;
 pub mod kubeconfig;
+pub mod kubeconfig_edit;
 pub mod kubeconfig_store;
 pub mod local_shell;
 pub mod login;
