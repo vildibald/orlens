@@ -871,21 +871,21 @@ impl AppShell {
         let Some(ix) = self.shells.iter().position(|t| t.id == id) else {
             return;
         };
-        self.forget_dock_tab(DockTab::Shell(id));
+        self.forget_dock_tab(DockTab::Shell(id), cx);
         let tab = self.shells.remove(ix);
         tab.view.update(cx, TerminalView::shutdown);
         cx.notify();
     }
 
-    /// Close every shell tab not of context `keep`. Local terminals stay:
-    /// their `kubectl` keeps the context they were opened on.
-    pub fn close_shells(&mut self, keep: Option<&str>, cx: &mut Context<Self>) {
+    /// Close every shell tab whose context fails `keep`. Local terminals
+    /// stay: their `kubectl` keeps the context they were opened on.
+    pub fn close_shells(&mut self, keep: impl Fn(&str) -> bool, cx: &mut Context<Self>) {
         let gone: Vec<u64> = self
             .shells
             .iter()
             .filter(|t| {
                 let v = t.view.read(cx);
-                !v.is_local() && Some(v.context()) != keep
+                !v.is_local() && !keep(v.context())
             })
             .map(|t| t.id)
             .collect();

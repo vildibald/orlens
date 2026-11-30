@@ -122,7 +122,7 @@ impl DockLayout {
         }
         self.right.retain(|t| *t != tab);
         let remaining: Vec<DockTab> = all.iter().copied().filter(|t| *t != tab).collect();
-        self.normalize(&remaining);
+        self.retain(&remaining);
     }
 
     /// Move `tab` to the other pane and show it there. Moving a pane's last
@@ -143,7 +143,7 @@ impl DockLayout {
             Pane::Left => self.right.push(tab),
             Pane::Right => self.right.retain(|t| *t != tab),
         }
-        self.normalize(all);
+        self.retain(all);
         self.show(tab);
     }
 
@@ -159,9 +159,10 @@ impl DockLayout {
         self.show(list[usize::try_from(next).unwrap_or(0)]);
     }
 
-    /// Keep the invariants: both panes non-empty or no split, and every
-    /// pane's active tab one of its own.
-    fn normalize(&mut self, all: &[DockTab]) {
+    /// Keep the invariants for tabs `all`: both panes non-empty or no
+    /// split, and every pane's active tab one of its own. Drops tabs that
+    /// closed while the layout was put away.
+    pub fn retain(&mut self, all: &[DockTab]) {
         self.right.retain(|t| all.contains(t));
         if self.tabs(all, Pane::Left).is_empty() || self.right.is_empty() {
             self.right.clear();
@@ -246,6 +247,23 @@ mod tests {
         d.move_to_other(L1, &all);
         assert!(!d.is_split());
         assert_eq!(d.current(), L1);
+    }
+
+    #[test]
+    fn retain_drops_closed_tabs() {
+        let mut d = DockLayout::default();
+        let all = [DockTab::Yaml, L1, L2];
+        d.move_to_other(L2, &all);
+        assert_eq!(d.current(), L2);
+        // L2 closed while the layout was put away.
+        d.retain(&[DockTab::Yaml, L1]);
+        assert!(!d.is_split());
+        assert_eq!(d.focused(), Pane::Left);
+        assert_eq!(
+            d.tabs(&[DockTab::Yaml, L1], Pane::Left),
+            [DockTab::Yaml, L1]
+        );
+        assert!([DockTab::Yaml, L1].contains(&d.current()));
     }
 
     #[test]

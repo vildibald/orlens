@@ -199,7 +199,7 @@ pub fn open_settings_file(window: &mut Window, cx: &mut App) {
 impl AppShell {
     /// Show the focused dock pane's tab `delta` places along.
     fn cycle_dock_tab(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
-        let all = self.dock_tabs();
+        let all = self.dock_tabs(cx);
         self.dock.cycle(&all, delta);
         let tab = self.dock.current();
         self.show_dock_tab(tab, window, cx);

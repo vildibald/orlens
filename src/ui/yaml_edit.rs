@@ -164,62 +164,22 @@ impl AppShell {
         let Some(ix) = self.yaml_edits.iter().position(|t| t.id == id) else {
             return;
         };
-        self.forget_dock_tab(DockTab::YamlEdit(id));
+        self.forget_dock_tab(DockTab::YamlEdit(id), cx);
         self.yaml_edits.remove(ix);
         cx.notify();
     }
 
-    /// Labels of the editor tabs not of context `keep` that have
-    /// unapplied changes.
-    pub fn dirty_yaml_edits(&self, keep: Option<&str>, cx: &App) -> Vec<String> {
-        self.yaml_edits
-            .iter()
-            .map(|t| t.view.read(cx))
-            .filter(|v| Some(v.context.as_str()) != keep && v.dirty(cx))
-            .map(|v| v.target.label())
-            .collect()
-    }
-
-    /// Close the editor tabs not of context `keep`, dropping their edits.
-    pub fn close_yaml_edits(&mut self, keep: Option<&str>, cx: &mut Context<Self>) {
+    /// Close the editor tabs whose context fails `keep`, dropping their edits.
+    pub fn close_yaml_edits(&mut self, keep: impl Fn(&str) -> bool, cx: &mut Context<Self>) {
         let gone: Vec<u64> = self
             .yaml_edits
             .iter()
-            .filter(|t| Some(t.view.read(cx).context.as_str()) != keep)
+            .filter(|t| !keep(&t.view.read(cx).context))
             .map(|t| t.id)
             .collect();
         for id in gone {
             self.remove_yaml_edit(id, cx);
         }
-    }
-
-    /// Run `then` now if no editor tab outside context `keep` has
-    /// unapplied changes, otherwise once the user agrees to drop them.
-    pub fn confirm_discard_edits(
-        &mut self,
-        keep: Option<&str>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        then: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
-    ) {
-        let dirty = self.dirty_yaml_edits(keep, cx);
-        if dirty.is_empty() {
-            then(self, window, cx);
-            return;
-        }
-        let what = match dirty.as_slice() {
-            [one] => one.clone(),
-            many => format!("{} objects", many.len()),
-        };
-        let shell = cx.entity().downgrade();
-        confirm_discard(
-            &what,
-            window,
-            cx,
-            Rc::new(move |window, cx| {
-                let _ = shell.update(cx, |this, cx| then(this, window, cx));
-            }),
-        );
     }
 }
 

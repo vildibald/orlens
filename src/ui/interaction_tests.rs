@@ -255,7 +255,7 @@ async fn drain_and_shells(cx: &mut TestAppContext) {
     vcx.simulate_input("exit");
     vcx.simulate_keystrokes("enter");
     settle(&mut vcx, 1500).await;
-    app.update_in(&mut vcx, |shell, _, cx| shell.close_shells(None, cx));
+    app.update_in(&mut vcx, |shell, _, cx| shell.close_shells(|_| false, cx));
     settle(&mut vcx, 500).await;
 }
 

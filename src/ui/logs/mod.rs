@@ -841,17 +841,17 @@ impl AppShell {
         let Some(ix) = self.logs.iter().position(|t| t.id == id) else {
             return;
         };
-        self.forget_dock_tab(DockTab::Logs(id));
+        self.forget_dock_tab(DockTab::Logs(id), cx);
         self.logs.remove(ix);
         cx.notify();
     }
 
-    /// Close every log tab not of context `keep`.
-    pub fn close_logs(&mut self, keep: Option<&str>, cx: &mut Context<Self>) {
+    /// Close every log tab whose context fails `keep`.
+    pub fn close_logs(&mut self, keep: impl Fn(&str) -> bool, cx: &mut Context<Self>) {
         let gone: Vec<u64> = self
             .logs
             .iter()
-            .filter(|t| t.view.read(cx).context() != keep)
+            .filter(|t| !t.view.read(cx).context().is_some_and(&keep))
             .map(|t| t.id)
             .collect();
         for id in gone {

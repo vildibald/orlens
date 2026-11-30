@@ -29,7 +29,7 @@ const TAB_CHROME: Pixels = px(44.);
 
 /// The dock: one pane, or two side by side once a tab is moved right.
 pub fn render(shell: &AppShell, cx: &Context<AppShell>) -> Div {
-    let all = shell.dock_tabs();
+    let all = shell.dock_tabs(cx);
     if !shell.dock.is_split() {
         return pane(shell, Pane::Left, &all, cx);
     }

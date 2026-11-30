@@ -87,6 +87,16 @@ pub struct PendingReveal {
     name: String,
 }
 
+/// What a context showed when the user switched away from it, restored
+/// when it is shown again. Its dock tabs stay open meanwhile, hidden.
+struct SavedView {
+    dock: DockLayout,
+    namespace: Option<String>,
+    nav_selected: SharedString,
+    nav_title: SharedString,
+    nav_expanded: Vec<SharedString>,
+}
+
 /// The selected row's full object, fetched on demand while the drawer is open.
 pub enum FullObject {
     Loading,
@@ -161,6 +171,9 @@ pub struct AppShell {
     pub yaml_edits: Vec<YamlEditTab>,
     /// Shells open in the dock, one tab each, in opening order.
     pub shells: Vec<ShellTab>,
+    /// The view of each context other than the active one that was shown
+    /// this session.
+    saved_views: HashMap<SharedString, SavedView>,
     /// Active port forwards, in starting order; they survive context switches.
     pub port_forwards: Vec<PortForward>,
     /// Id of the last editor, log or shell tab opened.
@@ -314,6 +327,7 @@ impl AppShell {
             reveal_secret: false,
             dock_open: layout.dock_open,
             dock: DockLayout::default(),
+            saved_views: HashMap::new(),
             yaml,
             logs: Vec::new(),
             yaml_edits: Vec::new(),
@@ -399,6 +413,12 @@ impl AppShell {
             );
         }
         let names: Vec<String> = summary.contexts.iter().map(|c| c.name.clone()).collect();
+        // Tabs of contexts that are gone could not reconnect or apply.
+        let exists = |c: &str| names.iter().any(|n| n == c);
+        self.close_yaml_edits(exists, cx);
+        self.close_logs(exists, cx);
+        self.close_shells(exists, cx);
+        self.saved_views.retain(|c, _| exists(c));
         let keep = self
             .active_context
             .clone()
@@ -422,9 +442,11 @@ impl AppShell {
 
     /// Show no cluster: stop probing and watching and empty the main area.
     fn clear_active_context(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_yaml_edits(None, cx);
-        self.close_logs(None, cx);
-        self.close_shells(None, cx);
+        self.close_yaml_edits(|_| false, cx);
+        self.close_logs(|_| false, cx);
+        self.close_shells(|_| false, cx);
+        self.saved_views.clear();
+        self.dock = DockLayout::default();
         self.active_context = None;
         self.api_resources = ApiResources::Idle;
         self.conn_task = Task::ready(());
@@ -584,9 +606,7 @@ impl AppShell {
         });
     }
 
-    /// The user picked context `name` in the selector. Edits in other
-    /// contexts would be dropped, so that asks first and puts the selector
-    /// back if the user keeps them.
+    /// The user picked context `name` in the selector.
     pub fn pick_context(
         &mut self,
         name: SharedString,
@@ -594,20 +614,6 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         if self.active_context.as_ref() == Some(&name) {
-            return;
-        }
-        // Clean edits just close with the switch.
-        if !self.dirty_yaml_edits(Some(&name), cx).is_empty() {
-            let previous = self.active_context.clone();
-            let keep = name.to_string();
-            self.confirm_discard_edits(Some(&keep), window, cx, move |this, window, cx| {
-                this.switch_context(name.clone(), window, cx);
-            });
-            if let Some(prev) = previous {
-                self.context_select.update(cx, |s, cx| {
-                    s.set_selected_value(&prev.to_string(), window, cx);
-                });
-            }
             return;
         }
         self.switch_context(name, window, cx);
@@ -635,8 +641,9 @@ impl AppShell {
         }
     }
 
-    /// Make `name` the active context: reset per-cluster view state, probe the
-    /// API server, then run discovery once it answers.
+    /// Make `name` the active context: put the previous context's view
+    /// away and restore `name`'s (its dock tabs, namespace and nav item),
+    /// probe the API server, then run discovery once it answers.
     pub fn switch_context(
         &mut self,
         name: SharedString,
@@ -644,21 +651,21 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         self.contexts_list.open = false;
-        self.close_yaml_edits(Some(&name), cx);
-        self.close_logs(Some(&name), cx);
-        self.close_shells(Some(&name), cx);
-        // A login nobody waits for any more would only time out.
-        if let Some(prev) = self.active_context.clone()
-            && prev != name
-            && self.logins.contains_key(prev.as_ref())
-        {
-            Self::cancel_login(&prev, cx);
+        let prev = self.active_context.replace(name.clone());
+        if prev.as_ref() != Some(&name) {
+            if let Some(prev) = prev {
+                // A login nobody waits for any more would only time out.
+                if self.logins.contains_key(prev.as_ref()) {
+                    Self::cancel_login(&prev, cx);
+                }
+                let saved = self.save_view();
+                self.saved_views.insert(prev, saved);
+            }
+            let saved = self.saved_views.remove(&name);
+            self.restore_view(saved, window, cx);
         }
-        self.active_context = Some(name.clone());
         self.conn.insert(name.clone(), ConnState::Connecting);
         self.api_resources = ApiResources::Loading;
-        self.nav_expanded.clear();
-        self.namespace = None;
         self.ns_watch = None;
         self.namespaces.clear();
         self.refresh_ns_items(window, cx);
@@ -667,8 +674,12 @@ impl AppShell {
         if demo::demo_pods().is_some() {
             self.start_ns_watch(&name, window, cx);
         }
+        let ns = self
+            .namespace
+            .clone()
+            .unwrap_or_else(|| main_area::ALL_NAMESPACES.to_owned());
         self.namespace_select.update(cx, |s, cx| {
-            s.set_selected_index(Some(IndexPath::default()), window, cx);
+            s.set_selected_value(&ns, window, cx);
         });
         self.context_select.update(cx, |s, cx| {
             if s.selected_value().map(String::as_str) != Some(name.as_ref()) {
@@ -699,6 +710,46 @@ impl AppShell {
             });
         });
         cx.notify();
+    }
+
+    /// The active context's view, to restore when it is shown again.
+    fn save_view(&mut self) -> SavedView {
+        SavedView {
+            dock: std::mem::take(&mut self.dock),
+            namespace: self.namespace.take(),
+            nav_selected: self.nav_selected.clone(),
+            nav_title: self.nav_title.clone(),
+            nav_expanded: std::mem::take(&mut self.nav_expanded),
+        }
+    }
+
+    /// Show the just-activated context's `saved` view; a context not shown
+    /// before starts on all namespaces and the current nav item.
+    fn restore_view(
+        &mut self,
+        saved: Option<SavedView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(saved) = saved {
+            self.dock = saved.dock;
+            self.namespace = saved.namespace;
+            self.nav_expanded = saved.nav_expanded;
+            if self.nav_selected != saved.nav_selected {
+                self.nav_selected = saved.nav_selected;
+                self.nav_title = saved.nav_title;
+                let placeholder = filter_placeholder(&self.nav_title);
+                self.search
+                    .update(cx, |s, cx| s.set_placeholder(placeholder, window, cx));
+            }
+        }
+        let all = self.dock_tabs(cx);
+        self.dock.retain(&all);
+        // Keys must not go to a terminal that is now hidden.
+        match self.dock.current() {
+            DockTab::Shell(id) if self.dock_open => self.focus_shell(id, window, cx),
+            _ => self.focus.focus(window, cx),
+        }
     }
 
     /// Drop the cached client and reconnect to the active context.
@@ -1366,13 +1417,33 @@ impl AppShell {
         bounds_sub
     }
 
-    /// Every dock tab: YAML, then editor, log and shell tabs, each in
-    /// opening order.
-    pub fn dock_tabs(&self) -> Vec<DockTab> {
+    /// The active context's dock tabs: YAML, then editor, log and shell
+    /// tabs, each in opening order. Local terminals show in every context;
+    /// other contexts' tabs stay open, hidden.
+    pub fn dock_tabs(&self, cx: &App) -> Vec<DockTab> {
+        let active = self.active_context.as_deref();
         std::iter::once(DockTab::Yaml)
-            .chain(self.yaml_edits.iter().map(|e| DockTab::YamlEdit(e.id)))
-            .chain(self.logs.iter().map(|l| DockTab::Logs(l.id)))
-            .chain(self.shells.iter().map(|s| DockTab::Shell(s.id)))
+            .chain(
+                self.yaml_edits
+                    .iter()
+                    .filter(|e| active == Some(e.view.read(cx).context.as_str()))
+                    .map(|e| DockTab::YamlEdit(e.id)),
+            )
+            .chain(
+                self.logs
+                    .iter()
+                    .filter(|l| active.is_some() && l.view.read(cx).context() == active)
+                    .map(|l| DockTab::Logs(l.id)),
+            )
+            .chain(
+                self.shells
+                    .iter()
+                    .filter(|s| {
+                        let v = s.view.read(cx);
+                        v.is_local() || active == Some(v.context())
+                    })
+                    .map(|s| DockTab::Shell(s.id)),
+            )
             .collect()
     }
 
@@ -1394,14 +1465,14 @@ impl AppShell {
     }
 
     /// `tab` is about to be dropped: its pane shows a neighbour instead.
-    pub fn forget_dock_tab(&mut self, tab: DockTab) {
-        let all = self.dock_tabs();
+    pub fn forget_dock_tab(&mut self, tab: DockTab, cx: &App) {
+        let all = self.dock_tabs(cx);
         self.dock.remove(tab, &all);
     }
 
     /// Move `tab` to the other dock pane, splitting the dock if needed.
     pub fn move_dock_tab(&mut self, tab: DockTab, window: &mut Window, cx: &mut Context<Self>) {
-        let all = self.dock_tabs();
+        let all = self.dock_tabs(cx);
         self.dock.move_to_other(tab, &all);
         self.show_dock_tab(tab, window, cx);
     }
@@ -1738,11 +1809,53 @@ mod tests {
             assert_eq!(shell.port_forwards.len(), 1);
             let id = shell.port_forwards[0].id;
             shell.stop_port_forward(id, cx);
-            shell.close_logs(None, cx);
-            shell.close_shells(None, cx);
-            shell.close_yaml_edits(None, cx);
+            shell.close_logs(|_| false, cx);
+            shell.close_shells(|_| false, cx);
+            shell.close_yaml_edits(|_| false, cx);
             let _ = window;
         });
+        settle(&mut vcx, 500).await;
+    }
+
+    #[gpui::test]
+    async fn switching_contexts_keeps_their_tabs(cx: &mut gpui::TestAppContext) {
+        keep_tabs_across_switches(cx).await;
+    }
+
+    async fn keep_tabs_across_switches(cx: &mut gpui::TestAppContext) {
+        let Some((mut vcx, app, uid)) =
+            testutil::shell_on_pod(cx, "keep", "keep-pod", "echo kept; sleep 3600").await
+        else {
+            return;
+        };
+        app.update_in(&mut vcx, |shell, window, cx| {
+            shell.add_sources(
+                vec![crate::backend::kubeconfig::Source::Raw(BROKEN.into())],
+                window,
+                cx,
+            );
+            shell.open_logs(&uid, None, false, window, cx);
+            shell.namespace = Some("default".into());
+        });
+        settle(&mut vcx, 2000).await;
+        let id = app.read_with(&vcx, |shell, _| shell.logs[0].id);
+        app.update_in(&mut vcx, |shell, window, cx| {
+            assert_eq!(shell.dock.current(), DockTab::Logs(id));
+            shell.pick_context("broken".into(), window, cx);
+            assert_eq!(
+                shell.dock_tabs(cx),
+                [DockTab::Yaml],
+                "hidden in other contexts"
+            );
+            assert_eq!(shell.logs.len(), 1, "still open");
+            assert_eq!(shell.namespace, None);
+            shell.pick_context(cluster::CONTEXT.into(), window, cx);
+            assert!(shell.dock_tabs(cx).contains(&DockTab::Logs(id)));
+            assert_eq!(shell.dock.current(), DockTab::Logs(id));
+            assert_eq!(shell.namespace.as_deref(), Some("default"));
+        });
+        settle(&mut vcx, 1000).await;
+        app.update_in(&mut vcx, |shell, _, cx| shell.close_logs(|_| false, cx));
         settle(&mut vcx, 500).await;
     }
 
