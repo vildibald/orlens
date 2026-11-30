@@ -64,6 +64,16 @@ On Wayland the compositor resolves the window icon from the desktop file matchin
 make install-desktop            # installs into ~/.local, override with PREFIX=...
 ```
 
+### Linux package
+
+```sh
+make package-linux              # target/dist/orlens-<version>-linux-<arch>.tar.gz (bin/, share/applications/, share/icons/)
+make install-linux              # installs binary, desktop entry and icon into ~/.local (override with PREFIX=...)
+make uninstall-linux            # removes them again
+```
+
+The tarball is laid out as a prefix: `tar -xzf orlens-*.tar.gz --strip-components=1 -C ~/.local`.
+
 ### macOS app bundle
 
 ```sh

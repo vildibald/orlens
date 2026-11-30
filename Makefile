@@ -3,7 +3,7 @@ CARGO ?= cargo
 # Strict lint levels (clippy all + pedantic + nursery) are configured in Cargo.toml [lints].
 CLIPPY_FLAGS := -D warnings
 
-.PHONY: all lint fmt test coverage build release run run-release clean install-desktop package-mac install-mac install
+.PHONY: all lint fmt test coverage build release run run-release clean install-desktop package-mac install-mac package-linux install-linux uninstall-linux install
 
 all: lint test build
 
@@ -81,10 +81,41 @@ install-mac: package-mac
 	mdimport $(APPS_DIR)/$(APP_NAME).app
 	@echo "Installed $(APPS_DIR)/$(APP_NAME).app"
 
-# Platform-aware install: the app bundle on macOS, the desktop entry elsewhere.
+# Linux: a tarball laid out as a prefix (bin/, share/applications/, share/icons/),
+# so `tar -xzf ... --strip-components=1 -C ~/.local` installs it.
+LINUX_PKG := $(APP_NAME)-$(VERSION)-linux-$(shell uname -m)
+LINUX_STAGE := $(DIST)/$(LINUX_PKG)
+TARBALL := $(DIST)/$(LINUX_PKG).tar.gz
+
+package-linux: release
+	@[ "$$(uname)" = Linux ] || { echo "package-linux only runs on Linux"; exit 1; }
+	rm -rf $(LINUX_STAGE) $(TARBALL)
+	install -Dm755 target/release/$(APP_NAME) $(LINUX_STAGE)/bin/$(APP_NAME)
+	install -Dm644 assets/icons/orlens.svg $(LINUX_STAGE)/share/icons/hicolor/scalable/apps/orlens.svg
+	install -Dm644 packaging/orlens.desktop $(LINUX_STAGE)/share/applications/orlens.desktop
+	install -Dm644 LICENSE $(LINUX_STAGE)/share/doc/$(APP_NAME)/LICENSE
+	tar -czf $(TARBALL) -C $(DIST) $(LINUX_PKG)
+	rm -rf $(LINUX_STAGE)
+	@echo "Built $(TARBALL)"
+
+# Install the release binary plus desktop entry and icon into PREFIX (default ~/.local;
+# PREFIX/bin must be on PATH for the desktop entry's Exec=orlens).
+install-linux: release install-desktop
+	install -Dm755 target/release/$(APP_NAME) $(PREFIX)/bin/$(APP_NAME)
+	-update-desktop-database $(PREFIX)/share/applications >/dev/null 2>&1
+	-gtk-update-icon-cache -q -t $(PREFIX)/share/icons/hicolor >/dev/null 2>&1
+	@echo "Installed $(PREFIX)/bin/$(APP_NAME)"
+
+uninstall-linux:
+	rm -f $(PREFIX)/bin/$(APP_NAME) \
+		$(PREFIX)/share/applications/orlens.desktop \
+		$(PREFIX)/share/icons/hicolor/scalable/apps/orlens.svg
+	-update-desktop-database $(PREFIX)/share/applications >/dev/null 2>&1
+
+# Platform-aware install: the app bundle on macOS, binary + desktop entry elsewhere.
 install:
 ifeq ($(shell uname),Darwin)
 	$(MAKE) install-mac
 else
-	$(MAKE) install-desktop
+	$(MAKE) install-linux
 endif
