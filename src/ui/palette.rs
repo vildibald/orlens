@@ -13,7 +13,7 @@ use gpui_kit::*;
 
 use super::keymap::{self, ACTIONS, ActionInfo};
 use super::sidebar;
-use super::theme::{Tokens, tokens};
+use super::theme::{Tokens, tokens, zpx};
 use crate::app::{ApiResources, AppShell, Contexts};
 use crate::backend::store::Uid;
 use crate::settings::AppSettings;
@@ -305,7 +305,7 @@ fn item(c: &Candidate, t: &Tokens) -> CommandItem {
                             .ml_auto()
                             .flex_shrink_0()
                             .text_color(t.text_muted)
-                            .text_size(px(12.))
+                            .text_size(zpx(12.))
                             .child(h),
                     )
                 })

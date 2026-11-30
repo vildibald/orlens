@@ -13,7 +13,10 @@ use super::resource_table::{
     Data, Extra, ResourceView, UsageView, age, duration, now, status_color,
 };
 use super::theme::Tokens;
-use super::{island::island, theme::tokens};
+use super::{
+    island::island,
+    theme::{tokens, zpx},
+};
 use crate::app::{AppShell, FullObject};
 use crate::backend::metrics::Usage;
 use crate::backend::store::details::{Condition, Container, EventInfo, ObjectDetails};
@@ -252,7 +255,7 @@ fn usage_section(t: &Tokens, u: &UsageView) -> Div {
     let body = body.when_some(u.error.as_ref(), |d, e| {
         d.child(
             div()
-                .text_size(px(12.))
+                .text_size(zpx(12.))
                 .text_color(t.warning)
                 .line_clamp(2)
                 .child(format!("Last poll failed: {e}")),
@@ -380,7 +383,7 @@ fn pairs(t: &Tokens, pairs: &[(String, String)], sep: &str) -> Div {
     }
     v_flex()
         .font_family(t.font_mono)
-        .text_size(px(12.))
+        .text_size(zpx(12.))
         .children(
             pairs
                 .iter()
@@ -393,7 +396,7 @@ fn pairs(t: &Tokens, pairs: &[(String, String)], sep: &str) -> Div {
 fn rows(t: &Tokens, rows: &[(String, String)]) -> Div {
     v_flex()
         .gap_1()
-        .text_size(px(12.))
+        .text_size(zpx(12.))
         .children(rows.iter().map(|(k, v)| {
             v_flex()
                 .child(
@@ -411,7 +414,7 @@ fn annotations(t: &Tokens, d: &ObjectDetails) -> Div {
     v_flex()
         .gap_1()
         .font_family(t.font_mono)
-        .text_size(px(12.))
+        .text_size(zpx(12.))
         .children(d.annotations.iter().map(|(k, v)| {
             v_flex()
                 .child(div().truncate().text_color(t.text_muted).child(k.clone()))
@@ -459,7 +462,7 @@ fn condition(t: &Tokens, c: &Condition, now: i64) -> Div {
         .when(!c.message.is_empty(), |s| {
             s.child(
                 div()
-                    .text_size(px(12.))
+                    .text_size(zpx(12.))
                     .line_clamp(3)
                     .child(c.message.clone()),
             )
@@ -538,7 +541,7 @@ fn container(
                 .pl_4()
                 .truncate()
                 .font_family(t.font_mono)
-                .text_size(px(12.))
+                .text_size(zpx(12.))
                 .text_color(t.text_muted)
                 .child(c.image.clone()),
         )
@@ -570,7 +573,7 @@ fn events(t: &Tokens, events: &Result<Vec<EventInfo>, String>, now: i64) -> Div 
                 )
                 .child(
                     div()
-                        .text_size(px(12.))
+                        .text_size(zpx(12.))
                         .line_clamp(3)
                         .child(e.message.clone()),
                 )
@@ -609,7 +612,7 @@ fn data_section(data: &Data, reveal: bool, cx: &Context<AppShell>) -> Div {
         v_flex()
             .gap_1()
             .font_family(t.font_mono)
-            .text_size(px(12.))
+            .text_size(zpx(12.))
             .children(data.entries.iter().map(|(k, v)| {
                 v_flex()
                     .child(div().truncate().text_color(t.text_muted).child(k.clone()))

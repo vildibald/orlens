@@ -7,7 +7,7 @@ use gpui_kit::component::{Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::theme::tokens;
+use super::theme::{tokens, zpx};
 use crate::app::AppShell;
 use crate::backend::clients::{LoadedSource, SourceInfo};
 use crate::backend::kubeconfig::Source;
@@ -117,7 +117,7 @@ impl Render for KubeconfigManager {
                             div()
                                 .w(px(52.))
                                 .flex_shrink_0()
-                                .text_size(px(11.))
+                                .text_size(zpx(11.))
                                 .text_color(t.text_muted)
                                 .child(kind),
                         )
@@ -130,12 +130,12 @@ impl Render for KubeconfigManager {
                                     div()
                                         .truncate()
                                         .font_family(t.font_mono)
-                                        .text_size(px(12.))
+                                        .text_size(zpx(12.))
                                         .child(path),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(12.))
+                                        .text_size(zpx(12.))
                                         .text_color(if failed { t.danger } else { t.text_muted })
                                         .child(detail),
                                 ),

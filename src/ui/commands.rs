@@ -9,13 +9,20 @@ use gpui_kit::*;
 
 use super::keymap::{
     self, CloseDockTab, EditSidebarSections, FindAction, FocusFilter, FocusOtherPane, GotoKind,
-    GotoObject, MoveTabToOtherPane, NextDockTab, OpenSettingsFile, PrevDockTab, ReloadSettings,
-    SearchEverywhere, ShowContexts, ToggleDock, TogglePinned, ToggleReadOnly,
+    GotoObject, MoveTabToOtherPane, NextDockTab, OpenSettings, OpenSettingsFile, PrevDockTab,
+    ReloadSettings, SearchEverywhere, ShowContexts, ToggleDock, TogglePinned, ToggleReadOnly,
+    ZoomIn, ZoomOut, ZoomReset,
 };
 use super::palette::{self, Mode};
 use super::sections_editor::Start;
+use super::theme;
 use crate::app::AppShell;
-use crate::settings::AppSettings;
+use crate::settings::{AppSettings, clamp_zoom};
+
+/// How much one zoom step (key press or wheel notch) changes the zoom.
+const ZOOM_STEP: f32 = 0.1;
+/// Pixels of precise (trackpad) scrolling per zoom step.
+const PIXELS_PER_STEP: f32 = 50.;
 
 /// `el` (the shell's root) with the app-wide actions and double-Shift.
 pub fn bind(el: Div, cx: &Context<AppShell>) -> Div {
@@ -81,6 +88,9 @@ pub fn bind(el: Div, cx: &Context<AppShell>) -> Div {
         .on_action(cx.listener(|this, _: &ShowContexts, _, cx| {
             this.open_clusters(cx);
         }))
+        .on_action(cx.listener(|_, _: &OpenSettings, window, cx| {
+            AppShell::open_settings(window, cx);
+        }))
         .on_action(cx.listener(|_, _: &EditSidebarSections, window, cx| {
             AppShell::open_sections_editor(Start::All, window, cx);
         }))
@@ -89,11 +99,83 @@ pub fn bind(el: Div, cx: &Context<AppShell>) -> Div {
                 AppShell::toggle_pinned(&context, window, cx);
             }
         }))
+        .on_action(|_: &ZoomIn, _, cx| step_zoom(1., cx))
+        .on_action(|_: &ZoomOut, _, cx| step_zoom(-1., cx))
+        .on_action(|_: &ZoomReset, _, cx| set_zoom(1., true, cx))
+        .on_pinch(|ev, _, cx| {
+            let zoom = AppSettings::get(cx).zoom * (1. + ev.delta);
+            let done = matches!(ev.phase, TouchPhase::Ended | TouchPhase::Cancelled);
+            set_zoom(zoom, done, cx);
+            cx.stop_propagation();
+        })
+        .child(
+            // Ctrl (Cmd on macOS) + wheel zooms. Caught in the capture
+            // phase so the scroll view under the pointer does not scroll.
+            canvas(
+                |_, _, _| (),
+                |_, (), window, _| {
+                    window.on_mouse_event(|ev: &ScrollEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Capture && ev.modifiers.secondary(cx) {
+                            wheel_zoom(ev, window, cx);
+                            cx.stop_propagation();
+                        }
+                    });
+                },
+            )
+            .absolute()
+            .size_0(),
+        )
+}
+
+/// Precise scrolling not yet turned into a zoom step.
+#[derive(Default)]
+struct WheelZoom(f32);
+
+impl Global for WheelZoom {}
+
+fn wheel_zoom(ev: &ScrollEvent, window: &Window, cx: &mut App) {
+    // Up (away from the user) zooms in.
+    let steps = if ev.delta.precise() {
+        let pending = &mut cx.default_global::<WheelZoom>().0;
+        *pending += f32::from(ev.delta.pixel_delta(window.line_height()).y) / PIXELS_PER_STEP;
+        let whole = pending.trunc();
+        *pending -= whole;
+        whole
+    } else {
+        match ev.delta {
+            ScrollDelta::Lines(d) => d.y.signum(),
+            ScrollDelta::Pixels(_) => 0.,
+        }
+    };
+    if steps != 0. {
+        step_zoom(steps, cx);
+    }
+}
+
+/// Zoom `steps` steps in (negative: out) from the current zoom.
+pub fn step_zoom(steps: f32, cx: &mut App) {
+    set_zoom(
+        steps.mul_add(ZOOM_STEP, AppSettings::get(cx).zoom),
+        true,
+        cx,
+    );
+}
+
+/// Zoom the UI to `zoom` (rounded to whole percents and clamped); `persist`
+/// writes it to settings.toml, else it is kept in memory (mid-gesture).
+pub fn set_zoom(zoom: f32, persist: bool, cx: &mut App) {
+    let zoom = clamp_zoom((zoom * 100.).round() / 100.);
+    if persist {
+        AppSettings::update(cx, |s| s.zoom = zoom);
+    } else {
+        AppSettings::set(cx, |s| s.zoom = zoom);
+    }
+    theme::apply_zoom(zoom, cx);
 }
 
 /// Open settings.toml in the system's editor, writing the defaults first
 /// if there is no file yet.
-fn open_settings_file(window: &mut Window, cx: &mut App) {
+pub fn open_settings_file(window: &mut Window, cx: &mut App) {
     let settings = cx.global::<AppSettings>();
     let Some(path) = settings.path() else {
         window.push_notification(
@@ -125,7 +207,7 @@ impl AppShell {
 
     /// Re-read settings.toml and apply the layout; keymap changes need a
     /// restart (gpui-component's own bindings cannot be re-applied).
-    fn reload_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn reload_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let before = cx.global::<AppSettings>().value.keymap.clone();
         if let Err(e) = cx.global_mut::<AppSettings>().reload() {
             window.push_notification(
@@ -135,6 +217,8 @@ impl AppShell {
             return;
         }
         let s = AppSettings::get(cx).clone();
+        theme::apply_zoom(clamp_zoom(s.zoom), cx);
+        theme::sync(Some(window), cx);
         self.dock_open = s.layout.dock_open;
         self.nav_collapsed = s.layout.nav_collapsed.iter().map(Into::into).collect();
         self.compile_sections(window, cx);
@@ -182,6 +266,110 @@ mod tests {
         ShowContexts, ToggleDock, TogglePinned, ToggleReadOnly,
     };
     use crate::ui::testutil::{settle, shell_on_pod};
+
+    #[gpui::test]
+    fn zoom_by_keys_and_wheel(cx: &mut gpui::TestAppContext) {
+        run_zoom(cx);
+    }
+
+    fn run_zoom(cx: &mut gpui::TestAppContext) {
+        use gpui::{Modifiers, ScrollDelta, ScrollEvent, point, px};
+        use gpui_kit::component::Theme;
+
+        use crate::backend::clients::ClientPool;
+        use crate::settings::AppSettings;
+        use crate::ui::keymap::{ZoomIn, ZoomOut, ZoomReset};
+        use crate::ui::testutil;
+
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            testutil::init(cx, ClientPool::default(), testutil::settings_dir("zoom"));
+        });
+        let (window, _app) = testutil::open_app(cx);
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        vcx.run_until_parked();
+        let zoom = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|_, cx| {
+                let font = f32::from(Theme::global(cx).font_size);
+                (AppSettings::get(cx).zoom, font)
+            })
+        };
+        let close = |(z, font): (f32, f32), want: f32| {
+            assert!((z - want).abs() < 1e-4, "zoom {z}, want {want}");
+            assert!((font / 13. - want).abs() < 1e-4, "font {font}");
+        };
+        close(zoom(&mut vcx), 1.0);
+
+        vcx.dispatch_action(ZoomIn);
+        vcx.dispatch_action(ZoomIn);
+        close(zoom(&mut vcx), 1.2);
+        vcx.dispatch_action(ZoomOut);
+        close(zoom(&mut vcx), 1.1);
+        // Persisted.
+        let saved = vcx.update(|_, cx| {
+            AppSettings::load(
+                cx.global::<AppSettings>()
+                    .path()
+                    .and_then(|p| p.parent().map(Into::into)),
+            )
+            .value
+            .zoom
+        });
+        assert!((saved - 1.1).abs() < 1e-4);
+        vcx.dispatch_action(ZoomReset);
+        close(zoom(&mut vcx), 1.0);
+        for _ in 0..40 {
+            vcx.dispatch_action(ZoomOut);
+        }
+        close(zoom(&mut vcx), crate::settings::ZOOM_RANGE.0);
+        vcx.dispatch_action(ZoomReset);
+
+        // Ctrl + wheel: a notch up zooms in, down zooms out; a plain wheel
+        // does not zoom.
+        let wheel = |vcx: &mut gpui::VisualTestContext, y: f32, modifiers: Modifiers| {
+            vcx.simulate_event(ScrollEvent {
+                position: point(px(700.), px(400.)),
+                delta: ScrollDelta::Lines(point(0., y)),
+                modifiers,
+                ..Default::default()
+            });
+            vcx.run_until_parked();
+        };
+        let secondary = vcx.update(|_, cx| Modifiers::secondary_key(cx));
+        wheel(&mut vcx, 1., secondary);
+        close(zoom(&mut vcx), 1.1);
+        wheel(&mut vcx, -1., secondary);
+        wheel(&mut vcx, -1., secondary);
+        close(zoom(&mut vcx), 0.9);
+        wheel(&mut vcx, -1., Modifiers::none());
+        close(zoom(&mut vcx), 0.9);
+        // A trackpad's small precise deltas add up to one step.
+        for _ in 0..5 {
+            vcx.simulate_event(ScrollEvent {
+                position: point(px(700.), px(400.)),
+                delta: ScrollDelta::Pixels(point(px(0.), px(PIXELS))),
+                modifiers: secondary,
+                ..Default::default()
+            });
+        }
+        vcx.run_until_parked();
+        close(zoom(&mut vcx), 1.0);
+
+        // The default keystrokes.
+        let m = if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "ctrl"
+        };
+        vcx.simulate_keystrokes(&format!("{m}-="));
+        close(zoom(&mut vcx), 1.1);
+        vcx.simulate_keystrokes(&format!("{m}-- {m}--"));
+        close(zoom(&mut vcx), 0.9);
+        vcx.simulate_keystrokes(&format!("{m}-0"));
+        close(zoom(&mut vcx), 1.0);
+    }
+
+    const PIXELS: f32 = super::PIXELS_PER_STEP / 5. + 0.1;
 
     // The scenario is a plain fn: `#[gpui::test]` overflows rustc's stack on
     // long bodies.

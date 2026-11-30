@@ -1,10 +1,12 @@
-//! Islands Dark theme: every color and size token lives here.
-//! Colors are approximated by eye (`IntelliJ` "Islands Dark" style); no `JetBrains` assets are used.
+//! Islands Dark and Islands Light themes: every color and size token lives here.
+//! Colors are approximated by eye (`IntelliJ` "Islands" style); no `JetBrains` assets are used.
 
 #[allow(unused_imports)]
 use gpui_kit::component::{Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
+
+use crate::settings::{AppSettings, ThemePref};
 
 #[derive(Clone, Copy)]
 pub struct Tokens {
@@ -69,7 +71,51 @@ impl Tokens {
             .map(|c| rgb(c).into()),
         }
     }
-    // TODO: light variant (`islands_light`) once needed.
+
+    pub fn islands_light() -> Self {
+        Self {
+            window_bg: rgb(0x00e7_e9ed).into(),
+            island_bg: rgb(0x00f7_f8fa).into(),
+            island_bg_hover: rgb(0x00eb_ecf0).into(),
+            separator: rgb(0x00dc_dee3).into(),
+            text: rgb(0x001e_1f22).into(),
+            text_muted: rgb(0x006c_707e).into(),
+            accent: rgb(0x0035_74f0).into(),
+            accent_bg: rgba(0x3574_f02e).into(),
+            success: rgb(0x0020_8a3c).into(),
+            warning: rgb(0x00c2_7d04).into(),
+            danger: rgb(0x00db_3b4b).into(),
+            ansi: [
+                0x001e_1f22,
+                0x00c4_323f,
+                0x0020_8a3c,
+                0x009e_6a03,
+                0x0035_74f0,
+                0x009b_3fd1,
+                0x000e_7c8c,
+                0x008c_8f98,
+                0x0081_8594,
+                0x00e5_5765,
+                0x003b_a55c,
+                0x00c2_8a0b,
+                0x0054_8af7,
+                0x00b4_66e0,
+                0x0022_a0b0,
+                0x00c9_ccd3,
+            ]
+            .map(|c| rgb(c).into()),
+            ..Self::islands_dark()
+        }
+    }
+
+    /// The tokens for `mode`.
+    pub fn for_mode(mode: ThemeMode) -> Self {
+        if mode.is_dark() {
+            Self::islands_dark()
+        } else {
+            Self::islands_light()
+        }
+    }
 }
 
 /// Avatar colors for contexts; picked by a stable hash of the context name.
@@ -97,15 +143,82 @@ pub fn tokens(cx: &App) -> Tokens {
     *cx.global::<Tokens>()
 }
 
+/// Base UI and monospace font sizes at 100% zoom; one rem at 100%.
+pub const BASE_FONT: Pixels = px(13.);
+
+/// `n` pixels at 100% zoom, as rems so it follows the zoom.
+pub fn zpx(n: f32) -> Rems {
+    rems(n / f32::from(BASE_FONT))
+}
+
+/// The current UI zoom (1.0 = 100%), for sizes kept in pixels.
+pub fn zoom(cx: &App) -> f32 {
+    f32::from(Theme::global(cx).font_size) / f32::from(BASE_FONT)
+}
+
+/// Scale the UI to `zoom`: gpui-component's root sets the window's rem
+/// size from the theme's font size, so text and rem-based sizes follow.
+pub fn apply_zoom(zoom: f32, cx: &mut App) {
+    let theme = Theme::global_mut(cx);
+    theme.font_size = BASE_FONT * zoom;
+    theme.mono_font_size = BASE_FONT * zoom;
+    cx.refresh_windows();
+}
+
+/// Dark or light for `pref`, with `System` following `appearance`.
+pub fn mode_for(pref: ThemePref, appearance: WindowAppearance) -> ThemeMode {
+    match pref {
+        ThemePref::Dark => ThemeMode::Dark,
+        ThemePref::Light => ThemeMode::Light,
+        ThemePref::System => appearance.into(),
+    }
+}
+
+/// The mode the settings ask for. The window's appearance is preferred
+/// over the app's: the latter can fail on Linux.
+fn wanted_mode(window: Option<&Window>, cx: &App) -> ThemeMode {
+    let pref = cx
+        .try_global::<AppSettings>()
+        .map_or_else(ThemePref::default, |s| s.value.theme);
+    let appearance = window.map_or_else(|| cx.window_appearance(), Window::appearance);
+    mode_for(pref, appearance)
+}
+
+/// Install the theme the settings ask for, at startup.
 pub fn init(cx: &mut App) {
-    let t = Tokens::islands_dark();
+    apply(wanted_mode(None, cx), cx);
+}
+
+/// Re-apply the theme if the settings or the system appearance now ask
+/// for another mode (e.g. after a settings reload or an OS switch).
+pub fn sync(window: Option<&Window>, cx: &mut App) {
+    let mode = wanted_mode(window, cx);
+    if Theme::global(cx).mode != mode {
+        apply(mode, cx);
+        cx.refresh_windows();
+    }
+}
+
+/// Pick and save the theme preference, applying it at once.
+pub fn set_theme(pref: ThemePref, window: &Window, cx: &mut App) {
+    AppSettings::update(cx, |s| s.theme = pref);
+    apply(wanted_mode(Some(window), cx), cx);
+    cx.refresh_windows();
+}
+
+/// Switch everything to `mode`: our tokens, and gpui-component's theme
+/// (which also picks the matching syntax highlighting) with our colors
+/// laid over it.
+fn apply(mode: ThemeMode, cx: &mut App) {
+    let t = Tokens::for_mode(mode);
     cx.set_global(t);
 
-    Theme::change(ThemeMode::Dark, None, cx);
+    Theme::change(mode, None, cx);
     let theme = Theme::global_mut(cx);
     theme.font_family = t.font_ui.into();
     theme.mono_font_family = t.font_mono.into();
-    theme.font_size = px(13.);
+    theme.font_size = BASE_FONT;
+    theme.mono_font_size = BASE_FONT;
     theme.radius = px(6.);
     theme.radius_lg = t.radius;
     theme.shadow = false;
@@ -155,4 +268,9 @@ pub fn init(cx: &mut App) {
     c.warning = t.warning;
     c.danger = t.danger;
     c.scrollbar = t.island_bg;
+
+    if let Some(settings) = cx.try_global::<AppSettings>() {
+        let zoom = crate::settings::clamp_zoom(settings.value.zoom);
+        apply_zoom(zoom, cx);
+    }
 }

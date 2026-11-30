@@ -13,7 +13,12 @@ use super::resource_table::delegate::{
     Scale, SelectAll, ShowDetails, ShowLogs, Uncordon,
 };
 use super::resource_table::{ResourceView, each_table};
-use super::{clusters, island::island, port_forwards, theme::tokens};
+use super::{
+    clusters,
+    island::island,
+    port_forwards,
+    theme::{tokens, zpx},
+};
 use crate::app::{ApiResources, AppShell, ConnState, Contexts};
 use crate::backend::discovery::API_NAV_PREFIX;
 use crate::backend::store::demo;
@@ -79,6 +84,14 @@ pub fn render(shell: &AppShell, cx: &Context<AppShell>) -> Div {
     match (shell.active_conn(), &shell.view) {
         (Some(ConnState::Error(e)), ResourceView::None) => {
             return island(cx).child(top_bar).child(conn_error(shell, e, cx));
+        }
+        // Until the probe answers, the page has nothing to show: say so
+        // rather than the nav item's placeholder.
+        (Some(ConnState::Connecting), ResourceView::None) => {
+            let name = shell.active_context.clone().unwrap_or_default();
+            return island(cx)
+                .child(top_bar)
+                .child(placeholder(format!("Connecting to {name}…"), cx));
         }
         (Some(ConnState::WaitingForLogin(url)), ResourceView::None) => {
             return island(cx)
@@ -250,7 +263,7 @@ fn conn_error(shell: &AppShell, err: &str, cx: &Context<AppShell>) -> Div {
                 .max_w(px(640.))
                 .text_color(t.text_muted)
                 .font_family(t.font_mono)
-                .text_size(px(12.))
+                .text_size(zpx(12.))
                 .child(err.to_owned()),
         )
         .child(
@@ -290,7 +303,7 @@ fn waiting_for_login(shell: &AppShell, url: Option<&str>, cx: &Context<AppShell>
                     .max_w(px(640.))
                     .text_color(t.text_muted)
                     .font_family(t.font_mono)
-                    .text_size(px(12.))
+                    .text_size(zpx(12.))
                     .child(url.to_owned()),
             )
         })
@@ -353,7 +366,7 @@ fn no_context(shell: &AppShell, cx: &Context<AppShell>) -> Div {
                     .max_w(px(640.))
                     .text_color(t.danger)
                     .font_family(t.font_mono)
-                    .text_size(px(12.))
+                    .text_size(zpx(12.))
                     .child(e),
             )
         })

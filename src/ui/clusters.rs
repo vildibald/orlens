@@ -14,7 +14,7 @@ use gpui_kit::*;
 use super::hotbar::{conn_color, context_menu_items, initials, load_menu_items, tooltip_text};
 use super::{
     island::island,
-    theme::{avatar_color, tokens},
+    theme::{avatar_color, tokens, zpx},
 };
 use crate::app::{AppShell, ConnState};
 use crate::backend::kubeconfig::ContextInfo;
@@ -175,7 +175,7 @@ fn row(i: usize, c: &ContextInfo, shell: &AppShell, cx: &Context<AppShell>) -> i
                 .child(
                     div()
                         .truncate()
-                        .text_size(px(12.))
+                        .text_size(zpx(12.))
                         .text_color(t.text_muted)
                         .child(details(c)),
                 ),
@@ -186,7 +186,7 @@ fn row(i: usize, c: &ContextInfo, shell: &AppShell, cx: &Context<AppShell>) -> i
                 h_flex()
                     .flex_shrink_0()
                     .gap_1p5()
-                    .text_size(px(12.))
+                    .text_size(zpx(12.))
                     .text_color(t.text_muted)
                     .child(div().size(px(8.)).rounded_full().bg(dot))
                     .child(label),
@@ -212,7 +212,7 @@ fn avatar_square(name: &str) -> Div {
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(12.))
+        .text_size(zpx(12.))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(white())
         .child(initials(name))

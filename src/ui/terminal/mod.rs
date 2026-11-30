@@ -31,13 +31,14 @@ use self::element::{Metrics, Palette};
 use super::guard;
 use super::logs::containers;
 use super::resource_table::ResourceView;
-use super::theme::{Tokens, tokens};
+use super::theme::{Tokens, tokens, zpx};
 use crate::app::{AppShell, DockTab, FullObject};
 use crate::backend::exec::{self, ExecEvent, ExecTarget};
 use crate::backend::local_shell;
 use crate::backend::store::{Uid, demo};
 use crate::backend::{Backend, StreamGuard, bridge};
 
+/// Font size at 100% zoom.
 const FONT_SIZE: Pixels = px(13.);
 /// Lines kept above the screen.
 const SCROLLBACK: usize = 10_000;
@@ -643,7 +644,7 @@ impl TerminalView {
             .items_center()
             .border_b_1()
             .border_color(t.separator)
-            .text_size(px(12.))
+            .text_size(zpx(12.))
             .child(
                 div()
                     .min_w_0()
@@ -686,7 +687,7 @@ impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
         let palette = Palette::new(&t);
-        let metrics = Metrics::measure(window, t.font_mono, FONT_SIZE);
+        let metrics = Metrics::measure(window, t.font_mono, FONT_SIZE * super::theme::zoom(cx));
         self.metrics = Some(metrics.clone());
         let focused = self.focus.is_focused(window);
         let frame = element::snapshot(&self.term, &palette, metrics.clone(), focused);

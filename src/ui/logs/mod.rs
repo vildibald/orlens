@@ -25,7 +25,7 @@ use gpui_kit::*;
 
 use self::buffer::{LogBuffer, Pushed};
 use super::resource_table::{Extra, ResourceView};
-use super::theme::{Tokens, tokens};
+use super::theme::{Tokens, tokens, zpx};
 use crate::app::{AppShell, DockTab, FullObject};
 use crate::backend::logs::{self, LogEvent, LogOpts, LogTarget};
 use crate::backend::store::{Uid, demo};
@@ -33,8 +33,8 @@ use crate::backend::{Backend, StreamGuard, bridge};
 
 /// Lines read from the end when a log opens.
 const TAIL: i64 = 1000;
-/// Height of an unwrapped row.
-const ROW_H: Pixels = px(18.);
+/// Height of an unwrapped row at 100% zoom.
+const ROW_H: f32 = 18.;
 const MIN_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
@@ -259,7 +259,7 @@ impl LogsView {
         if !lines.is_empty() {
             s.backoff = MIN_BACKOFF;
             let pushed = s.buffer.push(lines);
-            self.on_pushed(pushed);
+            self.on_pushed(pushed, cx);
         }
         if let Some(end) = end {
             self.on_end(end, cx);
@@ -305,7 +305,7 @@ impl LogsView {
     }
 
     /// Keep the list in step with lines added and evicted.
-    fn on_pushed(&mut self, p: Pushed) {
+    fn on_pushed(&mut self, p: Pushed, cx: &App) {
         if self.wrap {
             if p.evicted > 0 {
                 self.list.splice(0..p.evicted, 0);
@@ -328,7 +328,7 @@ impl LogsView {
             let base = &self.scroll.0.borrow().base_handle;
             let mut offset = base.offset();
             #[allow(clippy::cast_precision_loss)]
-            let shift = ROW_H * p.evicted as f32;
+            let shift = px(ROW_H) * crate::ui::theme::zoom(cx) * p.evicted as f32;
             offset.y = (offset.y + shift).min(px(0.));
             base.set_offset(offset);
         }
@@ -488,7 +488,7 @@ impl LogsView {
             .py_1()
             .border_b_1()
             .border_color(t.separator)
-            .text_size(px(12.))
+            .text_size(zpx(12.))
             .child(
                 div()
                     .min_w_0()
@@ -654,7 +654,7 @@ impl LogsView {
             .items_start()
             .px_3()
             .gap_3()
-            .when(!self.wrap, |r| r.h(ROW_H).whitespace_nowrap())
+            .when(!self.wrap, |r| r.h(zpx(ROW_H)).whitespace_nowrap())
             .when(active, |r| r.bg(t.island_bg_hover))
             .when(self.timestamps, |r| {
                 r.child(
@@ -721,7 +721,7 @@ impl LogsView {
             .min_h_0()
             .py_1()
             .font_family(t.font_mono)
-            .text_size(px(12.))
+            .text_size(zpx(12.))
             .child(rows)
             .into_any_element()
     }

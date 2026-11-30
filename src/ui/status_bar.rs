@@ -6,7 +6,10 @@ use gpui_kit::component::{Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{island::island, theme::tokens};
+use super::{
+    island::island,
+    theme::{tokens, zpx},
+};
 use crate::app::{AppShell, ConnState, Contexts};
 use crate::ui::guard;
 
@@ -47,7 +50,7 @@ pub fn render(shell: &AppShell, cx: &Context<AppShell>) -> Div {
         .h(px(26.))
         .px_3()
         .gap_4()
-        .text_size(px(12.))
+        .text_size(zpx(12.))
         .text_color(t.text_muted)
         .child(
             h_flex()

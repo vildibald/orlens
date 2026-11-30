@@ -38,7 +38,7 @@ use crate::backend::store::{RowStore, Uid};
 use crate::backend::{Backend, StreamGuard, bridge};
 use crate::settings::{AppSettings, MetricKind, MetricsRange, NodeRole, OverviewStyle};
 use crate::ui::resource_table::{age, now};
-use crate::ui::theme::tokens;
+use crate::ui::theme::{tokens, zpx};
 
 /// The preset ranges, as Freelens offers them: (label, seconds).
 const RANGES: [(&str, u32); 6] = [
@@ -404,7 +404,7 @@ impl ClusterOverview {
                         .child(field("End:", &end_in))
                         .child(
                             div()
-                                .text_size(px(12.))
+                                .text_size(zpx(12.))
                                 .text_color(t.text_muted)
                                 .child("Local time, as YYYY-MM-DDTHH:MM"),
                         ),
@@ -532,7 +532,7 @@ impl ClusterOverview {
                     .gap_2()
                     .child(range)
                     .when_some(custom_label, |d, l| {
-                        d.child(div().text_size(px(12.)).text_color(t.text_muted).child(l))
+                        d.child(div().text_size(zpx(12.)).text_color(t.text_muted).child(l))
                     }),
             )
             .child(
@@ -681,7 +681,7 @@ impl ClusterOverview {
                 let swatch = |c: Hsla, dashed: bool, text: String| {
                     h_flex()
                         .gap_1()
-                        .text_size(px(12.))
+                        .text_size(zpx(12.))
                         .child(div().text_color(c).child(if dashed { "┄┄" } else { "━━" }))
                         .child(text)
                 };
@@ -727,7 +727,7 @@ impl ClusterOverview {
         };
         Some(
             div()
-                .text_size(px(12.))
+                .text_size(zpx(12.))
                 .text_color(t.text_muted)
                 .child(note),
         )
@@ -981,7 +981,7 @@ impl ClusterOverview {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_size(px(20.))
+                        .text_size(zpx(20.))
                         .child("✓"),
                 )
                 .child(
@@ -1109,7 +1109,7 @@ fn no_metrics(t: &crate::ui::theme::Tokens, reason: Option<String>) -> Div {
     if let Some(r) = reason {
         lines.push(r.into());
     }
-    centered(t, lines).text_size(px(12.))
+    centered(t, lines).text_size(zpx(12.))
 }
 
 /// `start`, `end` (`YYYY-MM-DDTHH:MM`, local time) as Unix seconds, with

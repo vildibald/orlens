@@ -275,6 +275,11 @@ impl AppShell {
         });
         let (context_select, ctx_sub) = Self::context_selector(window, cx);
         let bounds_sub = Self::init_persistence(window, cx);
+        // "System" theme: follow the OS switching light/dark.
+        crate::ui::theme::sync(Some(window), cx);
+        let appearance_sub = cx.observe_window_appearance(window, |_, window, cx| {
+            crate::ui::theme::sync(Some(window), cx);
+        });
         let layout = AppSettings::get(cx).layout.clone();
         let mut shell = Self {
             contexts: Contexts::Loading,
@@ -295,7 +300,7 @@ impl AppShell {
             namespace_select,
             namespaces: BTreeSet::new(),
             ns_watch: None,
-            _subscriptions: vec![ns_sub, ctx_sub, search_sub, bounds_sub],
+            _subscriptions: vec![ns_sub, ctx_sub, search_sub, bounds_sub, appearance_sub],
             search,
             selected_row: None,
             view: ResourceView::None,
@@ -1520,7 +1525,7 @@ impl Render for AppShell {
             .w_full()
             .text_color(t.text)
             .font_family(t.font_ui)
-            .text_size(px(13.))
+            .text_size(rems(1.))
             .p(t.gap)
             .gap(t.gap)
             .child(
@@ -1577,7 +1582,7 @@ impl Render for AppShell {
             .bg(t.window_bg)
             .text_color(t.text)
             .font_family(t.font_ui)
-            .text_size(px(13.))
+            .text_size(rems(1.))
             .when(client_decorated, |this| {
                 this.child(
                     TitleBar::new()
@@ -1777,7 +1782,14 @@ contexts:
         settle(&mut vcx, 2000).await;
         app.update_in(&mut vcx, |shell, window, cx| {
             shell.pick_context("broken".into(), window, cx);
+            // The main area says "Connecting to …" until the probe answers.
+            assert!(matches!(shell.active_conn(), Some(ConnState::Connecting)));
+            assert!(matches!(
+                shell.view,
+                crate::ui::resource_table::ResourceView::None
+            ));
         });
+        vcx.run_until_parked();
         settle(&mut vcx, 6000).await;
         app.update_in(&mut vcx, |shell, window, cx| {
             assert!(matches!(shell.active_conn(), Some(ConnState::Error(_))));

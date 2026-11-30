@@ -12,7 +12,7 @@ use gpui_kit::*;
 
 use super::{
     island::island,
-    theme::{Tokens, avatar_color, tokens},
+    theme::{Tokens, avatar_color, tokens, zpx},
 };
 use crate::app::{AppShell, ConnState, Contexts};
 use crate::backend::kubeconfig::ContextInfo;
@@ -94,7 +94,7 @@ fn avatar(i: usize, c: &ContextInfo, shell: &AppShell, cx: &Context<AppShell>) -
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(px(12.))
+                .text_size(zpx(12.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(white())
                 .when(!active, |d| d.opacity(0.6))
@@ -287,6 +287,21 @@ pub fn render(shell: &AppShell, cx: &Context<AppShell>) -> Div {
         .child(div().flex_shrink_0().w(px(24.)).h(px(1.)).bg(t.separator))
         .child(avatars)
         .child(add_button(cx))
+        .child(settings_button(cx))
+}
+
+/// Gear at the bottom: the Settings dialog.
+fn settings_button(cx: &Context<AppShell>) -> impl IntoElement {
+    let t = tokens(cx);
+    Button::new("settings")
+        .ghost()
+        .flex_shrink_0()
+        .size(px(32.))
+        .rounded(px(8.))
+        .text_color(t.text_muted)
+        .icon(Icon::new(IconName::Settings).size(px(18.)))
+        .tooltip("Settings")
+        .on_click(cx.listener(|_, _, window, cx| AppShell::open_settings(window, cx)))
 }
 
 /// "+" below the avatars: a menu of ways to load a kubeconfig.
@@ -302,7 +317,7 @@ fn add_button(cx: &Context<AppShell>) -> impl IntoElement {
         .border_dashed()
         .border_color(t.text_muted)
         .text_color(t.text_muted)
-        .text_size(px(18.))
+        .text_size(zpx(18.))
         .label("+")
         .tooltip("Load kubeconfig")
         .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, window, _| {

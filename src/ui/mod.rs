@@ -21,6 +21,7 @@ pub mod palette;
 pub mod port_forwards;
 pub mod resource_table;
 pub mod sections_editor;
+pub mod settings_dialog;
 pub mod sidebar;
 pub mod status_bar;
 pub mod terminal;

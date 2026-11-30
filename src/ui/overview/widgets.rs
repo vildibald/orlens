@@ -8,7 +8,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::backend::overview::{CARD_ORDER, Counts, Status, StatusColor, Tone};
-use crate::ui::theme::Tokens;
+use crate::ui::theme::{Tokens, zpx};
 
 /// Freelens's capacity colors: usage, requests, limits, allocatable.
 pub const USAGE_COLOR: u32 = 0x00c9_3dce;
@@ -74,7 +74,7 @@ fn dot(color: Hsla) -> Div {
 pub fn legend_row(color: Hsla, text: impl Into<SharedString>) -> Div {
     h_flex()
         .gap_2()
-        .text_size(px(12.))
+        .text_size(zpx(12.))
         .child(dot(color))
         .child(div().truncate().child(text.into()))
 }
@@ -161,7 +161,7 @@ pub fn status_card(
         }));
     let legend: AnyElement = if statuses.is_empty() {
         div()
-            .text_size(px(12.))
+            .text_size(zpx(12.))
             .text_color(t.text_muted)
             .child(if counted > 0 {
                 "No status reported"
@@ -175,7 +175,7 @@ pub fn status_card(
             .children(statuses.iter().map(|&(s, n)| {
                 h_flex()
                     .gap_2()
-                    .text_size(px(12.))
+                    .text_size(zpx(12.))
                     .when(s.tone() == Tone::Failing, |d| d.text_color(t.danger))
                     .child(dot(status_color(t, s)))
                     .child(div().flex_1().child(s.label()))
@@ -216,7 +216,7 @@ pub fn status_card(
                 .items_baseline()
                 .child(
                     div()
-                        .text_size(px(22.))
+                        .text_size(zpx(22.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(counted.to_string()),
                 )
@@ -316,7 +316,7 @@ pub fn capacity_pie(
         .when_some(warning, |d, w| {
             d.child(
                 div()
-                    .text_size(px(12.))
+                    .text_size(zpx(12.))
                     .text_color(t.warning)
                     .child(format!("ⓘ {w}")),
             )
@@ -410,7 +410,7 @@ pub fn capacity_card(c: &CapacityCard, t: &Tokens) -> Div {
     let row = |color: Hsla, label: &str, value: String, pct: Option<String>, warn: bool| {
         h_flex()
             .gap_2()
-            .text_size(px(12.))
+            .text_size(zpx(12.))
             .when(warn, |d| d.text_color(t.danger))
             .child(dot(color))
             .child(div().flex_1().child(label.to_owned()))
@@ -450,7 +450,7 @@ pub fn capacity_card(c: &CapacityCard, t: &Tokens) -> Div {
                 .items_baseline()
                 .child(
                     div()
-                        .text_size(px(22.))
+                        .text_size(zpx(22.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .child((c.headline)(c.usage)),
                 )
@@ -462,7 +462,7 @@ pub fn capacity_card(c: &CapacityCard, t: &Tokens) -> Div {
         )
         .child(bar)
         .child(
-            h_flex().text_size(px(11.)).text_color(t.text_muted).child(
+            h_flex().text_size(zpx(11.)).text_color(t.text_muted).child(
                 div()
                     .w(relative(alloc_frac))
                     .text_right()
@@ -472,7 +472,7 @@ pub fn capacity_card(c: &CapacityCard, t: &Tokens) -> Div {
         .when_some(c.limits.filter(|_| overflow.is_some()), |d, l| {
             d.child(
                 div()
-                    .text_size(px(12.))
+                    .text_size(zpx(12.))
                     .text_color(t.danger)
                     .child(format!("Limits {:.1}× Allocatable", l / c.allocatable)),
             )

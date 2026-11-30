@@ -20,7 +20,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use k8s_openapi::serde_json::Value;
 
-use super::theme::{Tokens, tokens};
+use super::theme::{Tokens, tokens, zpx};
 use crate::app::{AppShell, DockTab, FullObject};
 use crate::backend::apply::{
     self, ApplyError, ApplyOpts, ObjectRef, YamlError, apply_body, field_line,
@@ -676,12 +676,12 @@ impl YamlEditor {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_size(px(12.))
+                    .text_size(zpx(12.))
                     .text_color(t.text_muted)
                     .child(title),
             )
             .when_some(blocked, |r, why| {
-                r.child(div().text_size(px(12.)).text_color(t.warning).child(why))
+                r.child(div().text_size(zpx(12.)).text_color(t.warning).child(why))
             })
     }
 
@@ -787,7 +787,7 @@ impl Render for YamlEditor {
                         .py_2()
                         .border_t_1()
                         .border_color(t.separator)
-                        .text_size(px(12.))
+                        .text_size(zpx(12.))
                         .text_color(t.danger)
                         .children(self.errors.iter().map(|e| div().child(e.clone()))),
                 )

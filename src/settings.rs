@@ -15,11 +15,28 @@ use crate::backend::kubeconfig_store;
 
 pub const FILE_NAME: &str = "settings.toml";
 
+/// The smallest and largest UI zoom.
+pub const ZOOM_RANGE: (f32, f32) = (0.5, 3.0);
+
+/// `zoom` within [`ZOOM_RANGE`]; 1.0 for NaN or infinities (e.g. a bad
+/// settings file).
+pub const fn clamp_zoom(zoom: f32) -> f32 {
+    if zoom.is_finite() {
+        zoom.clamp(ZOOM_RANGE.0, ZOOM_RANGE.1)
+    } else {
+        1.0
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     /// Double-tapping Shift opens Search Everywhere.
     pub double_shift: bool,
+    /// UI zoom factor: 1.0 is 100%; see [`clamp_zoom`].
+    pub zoom: f32,
+    /// Light or dark colors, or whichever the system uses.
+    pub theme: ThemePref,
     pub layout: Layout,
     /// Keystroke (e.g. `"ctrl-shift-a"`) to action name (e.g.
     /// `"FindAction"`); an empty name removes that default binding.
@@ -38,6 +55,17 @@ pub struct Settings {
     /// be used; keyed by context name.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub prometheus: BTreeMap<String, PrometheusOverride>,
+}
+
+/// The color theme the user picked.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemePref {
+    #[default]
+    Dark,
+    Light,
+    /// Follow the system's light/dark appearance.
+    System,
 }
 
 /// How the Workloads Overview and Cluster pages draw, and what the Cluster
@@ -141,6 +169,8 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             double_shift: true,
+            zoom: 1.0,
+            theme: ThemePref::default(),
             layout: Layout::default(),
             keymap: BTreeMap::new(),
             read_only_contexts: BTreeSet::new(),
@@ -552,6 +582,33 @@ mod tests {
         let back = AppSettings::load(Some(dir.clone()));
         assert!(!back.value.layout.dock_open);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zoom_round_trips_and_clamps() {
+        assert!((Settings::parse("").unwrap().zoom - 1.0).abs() < f32::EPSILON);
+        let s = Settings::parse("zoom = 1.5\n[layout]\ndock_open = false\n").unwrap();
+        assert!((s.zoom - 1.5).abs() < f32::EPSILON);
+        let text = toml::to_string(&s).unwrap();
+        assert!((Settings::parse(&text).unwrap().zoom - 1.5).abs() < f32::EPSILON);
+        assert!((clamp_zoom(0.1) - ZOOM_RANGE.0).abs() < f32::EPSILON);
+        assert!((clamp_zoom(9.0) - ZOOM_RANGE.1).abs() < f32::EPSILON);
+        assert!((clamp_zoom(f32::NAN) - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn theme_round_trips() {
+        assert_eq!(Settings::parse("").unwrap().theme, ThemePref::Dark);
+        for (text, pref) in [
+            ("theme = \"light\"", ThemePref::Light),
+            ("theme = \"system\"", ThemePref::System),
+        ] {
+            let s = Settings::parse(text).unwrap();
+            assert_eq!(s.theme, pref);
+            let text = toml::to_string(&s).unwrap();
+            assert_eq!(Settings::parse(&text).unwrap().theme, pref);
+        }
+        assert!(Settings::parse("theme = \"pink\"").is_err());
     }
 
     #[test]

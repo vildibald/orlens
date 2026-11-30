@@ -27,12 +27,16 @@ mod actions {
             CloseDockTab,
             FocusOtherPane,
             FocusFilter,
+            OpenSettings,
             OpenSettingsFile,
             ReloadSettings,
             ToggleReadOnly,
             ShowContexts,
             TogglePinned,
-            EditSidebarSections
+            EditSidebarSections,
+            ZoomIn,
+            ZoomOut,
+            ZoomReset
         ]
     );
 }
@@ -79,6 +83,7 @@ pub const ACTIONS: &[ActionInfo] = &[
     info!(CloseDockTab, "Close Dock Tab", false),
     info!(FocusOtherPane, "Focus Other Dock Pane", false),
     info!(FocusFilter, "Filter Resources", false),
+    info!(OpenSettings, "Settings…", true),
     info!(OpenSettingsFile, "Open Settings File", true),
     info!(ReloadSettings, "Reload Settings", true),
     info!(
@@ -88,6 +93,9 @@ pub const ACTIONS: &[ActionInfo] = &[
     info!(ShowContexts, "Show All Contexts", false),
     info!(TogglePinned, "Pin/Unpin Current Context", false),
     info!(EditSidebarSections, "Edit Sidebar Sections…", false),
+    info!(ZoomIn, "Zoom In", true),
+    info!(ZoomOut, "Zoom Out", true),
+    info!(ZoomReset, "Reset Zoom", true),
 ];
 
 pub fn find(name: &str) -> Option<&'static ActionInfo> {
@@ -105,6 +113,11 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("cmd-shift-[", "PrevDockTab"),
     ("cmd-w", "CloseDockTab"),
     ("cmd-f", "FocusFilter"),
+    ("cmd-,", "OpenSettings"),
+    ("cmd-=", "ZoomIn"),
+    ("cmd-+", "ZoomIn"),
+    ("cmd--", "ZoomOut"),
+    ("cmd-0", "ZoomReset"),
 ];
 #[cfg(not(target_os = "macos"))]
 const DEFAULTS: &[(&str, &str)] = &[
@@ -116,6 +129,11 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("alt-left", "PrevDockTab"),
     ("ctrl-f4", "CloseDockTab"),
     ("ctrl-f", "FocusFilter"),
+    ("ctrl-alt-s", "OpenSettings"),
+    ("ctrl-=", "ZoomIn"),
+    ("ctrl-+", "ZoomIn"),
+    ("ctrl--", "ZoomOut"),
+    ("ctrl-0", "ZoomReset"),
 ];
 
 /// The defaults with `overrides` applied: an action name rebinds the
@@ -170,8 +188,15 @@ pub fn hint(action: &str, settings: &Settings, cx: &App) -> Option<String> {
 pub fn format_keys(keys: &str) -> String {
     keys.split_whitespace()
         .map(|stroke| {
-            stroke
-                .split('-')
+            // A trailing `-` is the minus key itself (`ctrl--`).
+            let (mods, minus) = match stroke.strip_suffix("--") {
+                Some(rest) => (rest, true),
+                None if stroke == "-" => ("", true),
+                None => (stroke, false),
+            };
+            mods.split('-')
+                .filter(|part| !part.is_empty())
+                .chain(minus.then_some("-"))
                 .map(|part| {
                     let mut c = part.chars();
                     c.next()
@@ -290,12 +315,24 @@ mod tests {
         assert_eq!(format_keys("ctrl-shift-a"), "Ctrl+Shift+A");
         assert_eq!(format_keys("alt-f12"), "Alt+F12");
         assert_eq!(format_keys("ctrl-k ctrl-s"), "Ctrl+K Ctrl+S");
+        assert_eq!(format_keys("ctrl--"), "Ctrl+-");
+        assert_eq!(format_keys("cmd-+"), "Cmd++");
+        assert_eq!(format_keys("ctrl-0"), "Ctrl+0");
     }
 
     #[test]
     fn every_default_names_an_action() {
         for (keys, name) in DEFAULTS {
             assert!(find(name).is_some(), "{keys} → {name}");
+            assert!(gpui_kit::Keystroke::parse(keys).is_ok(), "{keys}");
+        }
+    }
+
+    #[test]
+    fn zoom_is_bound_by_default() {
+        let bound = resolve(&BTreeMap::new()).0;
+        for name in ["ZoomIn", "ZoomOut", "ZoomReset"] {
+            assert!(bound.iter().any(|(_, a)| a.name == name), "{name}");
         }
     }
 
