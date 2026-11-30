@@ -6,10 +6,16 @@
 //! Each editor tab is pinned to its object, not to the table cursor, so
 //! several objects can be edited at once while the drawer follows the
 //! selection.
+//!
+//! An editor tab can also create a new object: from an empty skeleton (the
+//! dock's New resource button) or a template of the page's kind (the page's
+//! + button). Review dry-runs the create; Create sends it.
 
 use std::fmt::Write as _;
 use std::rc::Rc;
 
+use futures::FutureExt as _;
+use futures::future::BoxFuture;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
 use gpui_kit::component::diff::{Diff, DiffFile, DiffState};
 use gpui_kit::component::highlighter::{Diagnostic, DiagnosticSeverity};
@@ -22,10 +28,13 @@ use k8s_openapi::serde_json::Value;
 
 use super::theme::{Tokens, tokens, zpx};
 use crate::app::{AppShell, DockTab, FullObject};
+use crate::backend::Backend;
 use crate::backend::apply::{
-    self, ApplyError, ApplyOpts, ObjectRef, YamlError, apply_body, field_line,
+    self, ApplyError, ApplyOpts, ObjectRef, YamlError, apply_body, create_body, field_line,
 };
+use crate::backend::discovery::ApiResourceInfo;
 use crate::backend::store::{Uid, details};
+use crate::backend::template;
 use crate::ui::guard;
 use crate::ui::resource_table::{ApplyTarget, Extra};
 
@@ -122,9 +131,11 @@ impl AppShell {
         let open = self.yaml_edits.iter().find(|t| {
             let v = t.view.read(cx);
             v.context == **context
-                && v.target.kind == target.kind
-                && v.target.namespace == target.namespace
-                && v.target.name == target.name
+                && v.target().is_some_and(|t| {
+                    t.kind == target.kind
+                        && t.namespace == target.namespace
+                        && t.name == target.name
+                })
         });
         if let Some(tab) = open {
             self.show_dock_tab(DockTab::YamlEdit(tab.id), window, cx);
@@ -132,6 +143,31 @@ impl AppShell {
         }
         let (uid, context) = (uid.clone(), context.to_string());
         let view = cx.new(|cx| YamlEditor::new(uid, target, context, &extra.object, window, cx));
+        self.add_yaml_edit(view, window, cx);
+    }
+
+    /// Open an editor tab that creates a new object: a template of `kind`
+    /// (its spec fields read from the cluster's `OpenAPI` schema), or for
+    /// `None` an empty skeleton of any kind.
+    pub fn yaml_new(
+        &mut self,
+        kind: Option<ApiResourceInfo>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(context) = self.active_context.as_ref().map(ToString::to_string) else {
+            return;
+        };
+        if guard::refuse(&context, window, cx) {
+            return;
+        }
+        let ns = self.namespace.clone().unwrap_or_else(|| "default".into());
+        let view = cx.new(|cx| YamlEditor::new_object(kind, ns, context, window, cx));
+        self.add_yaml_edit(view, window, cx);
+    }
+
+    /// Show editor `view` in a new dock tab.
+    fn add_yaml_edit(&mut self, view: Entity<YamlEditor>, window: &Window, cx: &mut Context<Self>) {
         self.next_tab_id += 1;
         let id = self.next_tab_id;
         let sub = cx.subscribe_in(&view, window, move |this, _, ev, window, cx| match ev {
@@ -190,17 +226,14 @@ pub enum YamlEditorEvent {
     Close,
 }
 
-/// An edit of one object's YAML.
+/// An edit of one object's YAML, or a new object's.
 pub struct YamlEditor {
-    /// Table row of the object, to refresh the drawer after applying.
-    uid: Uid,
-    pub target: ApplyTarget,
+    mode: Mode,
     /// Context the object lives in.
     pub context: String,
     editor: Entity<EditorState>,
-    /// What the edit must keep (kind, name, …).
-    live: ObjectRef,
-    /// The YAML the edit started from; the diff's "before" side.
+    /// The YAML the edit started from; the diff's "before" side (empty
+    /// when creating).
     original: String,
     stage: Stage,
     /// A request is running.
@@ -214,6 +247,26 @@ pub struct YamlEditor {
 }
 
 impl EventEmitter<YamlEditorEvent> for YamlEditor {}
+
+enum Mode {
+    /// Editing an existing object.
+    Edit {
+        /// Table row of the object, to refresh the drawer after applying.
+        uid: Uid,
+        target: ApplyTarget,
+        /// What the edit must keep (kind, name, …).
+        live: ObjectRef,
+    },
+    /// Creating a new object.
+    Create {
+        /// The kind the template is of; `None` for any kind.
+        kind: Option<String>,
+        /// Namespace of a namespaced object whose YAML names none.
+        default_ns: String,
+        /// The template is still being built.
+        loading: bool,
+    },
+}
 
 enum Stage {
     Editing,
@@ -244,11 +297,13 @@ impl YamlEditor {
             e.focus(window, cx);
         });
         Self {
-            uid,
-            target,
+            mode: Mode::Edit {
+                uid,
+                target,
+                live: ObjectRef::from_value(object),
+            },
             context,
             editor,
-            live: ObjectRef::from_value(object),
             original,
             stage: Stage::Editing,
             busy: false,
@@ -259,9 +314,163 @@ impl YamlEditor {
         }
     }
 
+    /// An editor creating a new object: `kind`'s template, filled in from
+    /// its schema once fetched, or for `None` an empty skeleton.
+    fn new_object(
+        kind: Option<ApiResourceInfo>,
+        default_ns: String,
+        context: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let text = kind.as_ref().map_or_else(
+            || template::to_yaml(&template::skeleton(None, None, Some(&default_ns))),
+            |k| template::template(k, Some(&default_ns), None),
+        );
+        let editor = yaml_editor(window, cx);
+        editor.update(cx, |e, cx| {
+            e.set_value(text.clone(), window, cx);
+            e.focus(window, cx);
+        });
+        let task = kind.clone().map_or_else(
+            || Task::ready(()),
+            |info| {
+                let (ctx, ns) = (context.clone(), default_ns.clone());
+                let fut = Backend::global(cx).request(async move |pool| {
+                    let client = pool.client(Some(&ctx)).await?;
+                    template::fetch_schema(client, &info)
+                        .await
+                        .map(|s| template::template(&info, Some(&ns), Some(&s)))
+                });
+                cx.spawn_in(window, async move |this, cx| {
+                    let res = fut.await;
+                    let _ =
+                        this.update_in(cx, |this, window, cx| this.on_template(res, window, cx));
+                })
+            },
+        );
+        Self {
+            mode: Mode::Create {
+                loading: kind.is_some(),
+                kind: kind.map(|k| k.kind),
+                default_ns,
+            },
+            context,
+            editor,
+            // Template text is not an edit: it closes without asking.
+            original: text,
+            stage: Stage::Editing,
+            busy: false,
+            stale: false,
+            errors: Vec::new(),
+            task,
+            diff_sub: None,
+        }
+    }
+
+    /// The schema-built template arrived: show it, unless the skeleton was
+    /// edited meanwhile.
+    fn on_template(
+        &mut self,
+        res: anyhow::Result<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Mode::Create { loading, .. } = &mut self.mode {
+            *loading = false;
+        }
+        match res {
+            Ok(text) if !self.dirty(cx) => {
+                self.original.clone_from(&text);
+                self.editor
+                    .update(cx, |e, cx| e.set_value(text, window, cx));
+            }
+            Ok(_) => {}
+            Err(e) => self.errors.push(format!(
+                "No schema for the template, only its skeleton: {e:#}"
+            )),
+        }
+        cx.notify();
+    }
+
+    /// The object being edited; `None` when creating one.
+    pub const fn target(&self) -> Option<&ApplyTarget> {
+        match &self.mode {
+            Mode::Edit { target, .. } => Some(target),
+            Mode::Create { .. } => None,
+        }
+    }
+
+    /// The kind being created; `None` when editing or for any kind.
+    pub fn create_kind(&self) -> Option<&str> {
+        match &self.mode {
+            Mode::Edit { .. } => None,
+            Mode::Create { kind, .. } => kind.as_deref(),
+        }
+    }
+
+    const fn is_create(&self) -> bool {
+        matches!(self.mode, Mode::Create { .. })
+    }
+
+    /// `Deployment default/web`, or `new Deployment` when creating.
+    fn label(&self) -> String {
+        match &self.mode {
+            Mode::Edit { target, .. } => target.label(),
+            Mode::Create { kind, .. } => format!("new {}", kind.as_deref().unwrap_or("resource")),
+        }
+    }
+
     /// Whether the edit changed the text it started from.
     pub fn dirty(&self, cx: &App) -> bool {
         *self.editor.read(cx).value() != *self.original
+    }
+
+    /// Send `body`: an apply of the edited object, or a create. A create
+    /// asks the server which resource its `apiVersion` and `kind` name, and
+    /// puts a namespaced object without a namespace in the default one.
+    fn send(
+        &self,
+        mut body: Value,
+        opts: ApplyOpts,
+        cx: &App,
+    ) -> BoxFuture<'static, Result<Value, ApplyError>> {
+        let default_ns = match &self.mode {
+            Mode::Edit { target, .. } => {
+                return target.apply(self.context.clone(), body, opts, cx);
+            }
+            Mode::Create { default_ns, .. } => default_ns.clone(),
+        };
+        let context = self.context.clone();
+        let fut = Backend::global(cx).request(async move |pool| {
+            let client = pool.client(Some(&context)).await?;
+            let got = ObjectRef::from_value(&body);
+            let (group, version) = got
+                .api_version
+                .rsplit_once('/')
+                .unwrap_or(("", got.api_version.as_str()));
+            let gvk = kube::api::GroupVersionKind::gvk(group, version, &got.kind);
+            let (ar, caps) = match kube::discovery::pinned_kind(&client, &gvk).await {
+                Ok(found) => found,
+                Err(e) => {
+                    return Ok(Err(ApplyError::Other(anyhow::anyhow!(
+                        "The cluster serves no kind {} in {}: {e}",
+                        got.kind,
+                        got.api_version
+                    ))));
+                }
+            };
+            let namespaced = caps.scope == kube::discovery::Scope::Namespaced;
+            let mut namespace = got.namespace;
+            if namespaced && namespace.is_empty() {
+                namespace = default_ns;
+                if let Some(meta) = body.get_mut("metadata").and_then(Value::as_object_mut) {
+                    meta.insert("namespace".into(), namespace.clone().into());
+                }
+            }
+            Ok(apply::create(client, &ar, namespaced, &namespace, &body, opts.dry_run).await)
+        });
+        async move { fut.await.map_err(ApplyError::from)? }.boxed()
     }
 
     /// Run `then` now if the edit has no unapplied changes, otherwise once
@@ -278,7 +487,7 @@ impl YamlEditor {
         }
         let this = cx.entity().downgrade();
         confirm_discard(
-            &self.target.label(),
+            &self.label(),
             window,
             cx,
             Rc::new(move |window, cx| {
@@ -312,9 +521,7 @@ impl YamlEditor {
             dry_run: true,
             force,
         };
-        let fut = self
-            .target
-            .apply(self.context.clone(), body.clone(), opts, cx);
+        let fut = self.send(body.clone(), opts, cx);
         self.task = cx.spawn_in(window, async move |this, cx| {
             let res = fut.await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -341,7 +548,10 @@ impl YamlEditor {
         let text = self.editor.read(cx).value().to_string();
         self.errors.clear();
         self.stale = false;
-        let res = apply_body(&text, &self.live);
+        let res = match &self.mode {
+            Mode::Edit { live, .. } => apply_body(&text, live),
+            Mode::Create { .. } => create_body(&text),
+        };
         let diags = match &res {
             Err(YamlError::Parse { line, col, msg }) => {
                 let at = Position::new(*line, *col);
@@ -364,7 +574,7 @@ impl YamlEditor {
     /// Apply the editor's text right away, taking over fields other
     /// managers own, once the user confirms: no dry run, no diff.
     fn force_apply(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let label = self.target.label();
+        let label = self.label();
         let this = cx.entity().downgrade();
         window.open_alert_dialog(cx, move |alert, _, _| {
             let this = this.clone();
@@ -406,7 +616,7 @@ impl YamlEditor {
             }
         };
         let after = details::yaml(result, false);
-        let name = format!("{}.yaml", self.target.name);
+        let name = format!("{}.yaml", ObjectRef::from_value(&body).name);
         let patch = apply::unified_diff(&self.original, &after, &name);
         let files: Vec<DiffFile> = DiffFile::parse(&patch)
             .unwrap_or_default()
@@ -459,7 +669,7 @@ impl YamlEditor {
             dry_run: false,
             force,
         };
-        let fut = self.target.apply(self.context.clone(), body, opts, cx);
+        let fut = self.send(body, opts, cx);
         self.busy = true;
         self.task = cx.spawn_in(window, async move |this, cx| {
             let res = fut.await;
@@ -478,13 +688,31 @@ impl YamlEditor {
         cx: &mut Context<Self>,
     ) {
         self.busy = false;
-        if let Err(e) = res {
-            self.on_apply_error(e, text, window, cx);
-            return;
+        let obj = match res {
+            Ok(obj) => obj,
+            Err(e) => {
+                self.on_apply_error(e, text, window, cx);
+                return;
+            }
+        };
+        match &self.mode {
+            Mode::Edit { uid, target, .. } => {
+                let label = target.label();
+                window.push_notification(Notification::success(format!("Applied {label}")), cx);
+                cx.emit(YamlEditorEvent::Applied(uid.clone()));
+            }
+            Mode::Create { .. } => {
+                let o = ObjectRef::from_value(&obj);
+                let path = if o.namespace.is_empty() {
+                    o.name
+                } else {
+                    format!("{}/{}", o.namespace, o.name)
+                };
+                let msg = format!("Created {} {path}", o.kind);
+                window.push_notification(Notification::success(msg), cx);
+                cx.emit(YamlEditorEvent::Close);
+            }
         }
-        let label = self.target.label();
-        window.push_notification(Notification::success(format!("Applied {label}")), cx);
-        cx.emit(YamlEditorEvent::Applied(self.uid.clone()));
     }
 
     /// Show why a dry run or apply failed, back in the editor.
@@ -559,7 +787,10 @@ impl YamlEditor {
     /// Restart the edit from the object's current state on the server.
     fn reload(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.confirm_discard(window, cx, |this, window, cx| {
-            let fut = this.target.fetch(this.context.clone(), cx);
+            let Some(target) = this.target() else {
+                return;
+            };
+            let fut = target.fetch(this.context.clone(), cx);
             this.busy = true;
             this.task = cx.spawn_in(window, async move |this, cx| {
                 let res = fut.await;
@@ -582,7 +813,9 @@ impl YamlEditor {
                 self.stale = false;
                 self.stage = Stage::Editing;
                 self.diff_sub = None;
-                self.live = ObjectRef::from_value(&extra.object);
+                if let Mode::Edit { live, .. } = &mut self.mode {
+                    *live = ObjectRef::from_value(&extra.object);
+                }
                 self.original = details::yaml(extra.object, false);
                 let text = self.original.clone();
                 self.editor
@@ -610,8 +843,14 @@ impl YamlEditor {
     /// reviewing (Back, Apply).
     /// The toolbar's title, and why nothing can be applied if so.
     fn title_row(&self, t: &Tokens, blocked: Option<&'static str>) -> Div {
+        let loading = matches!(self.mode, Mode::Create { loading: true, .. });
         let title = match &self.stage {
-            Stage::Editing => format!("Editing {}", self.target.label()),
+            Stage::Editing if loading => format!(
+                "New {}: loading its schema…",
+                self.label().trim_start_matches("new ")
+            ),
+            Stage::Editing if self.is_create() => format!("Creating {}", self.label()),
+            Stage::Editing => format!("Editing {}", self.label()),
             Stage::Reviewing {
                 additions,
                 deletions,
@@ -619,7 +858,7 @@ impl YamlEditor {
                 ..
             } => format!(
                 "Review {}: +{additions} −{deletions}{}",
-                self.target.label(),
+                self.label(),
                 if *force { " (force)" } else { "" }
             ),
         };
@@ -668,26 +907,37 @@ impl YamlEditor {
                         .label("Cancel")
                         .on_click(cx.listener(|this, _, window, cx| this.cancel(window, cx))),
                 )
-                .child(
-                    Button::new("force-apply-yaml")
-                        .small()
-                        .ghost()
-                        .label("Force apply")
-                        .disabled(self.busy || blocked.is_some())
-                        .tooltip(
-                            "Apply the editor's YAML now, without a review, taking over \
+                .when(!self.is_create(), |r| {
+                    r.child(
+                        Button::new("force-apply-yaml")
+                            .small()
+                            .ghost()
+                            .label("Force apply")
+                            .disabled(self.busy || blocked.is_some())
+                            .tooltip(
+                                "Apply the editor's YAML now, without a review, taking over \
                              conflicting fields",
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| this.force_apply(window, cx))),
-                )
+                            )
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.force_apply(window, cx)),
+                            ),
+                    )
+                })
                 .child(
                     Button::new("review-yaml")
                         .small()
                         .primary()
                         .label("Review")
                         .loading(self.busy)
-                        .disabled(blocked.is_some())
-                        .tooltip("Dry-run the change on the server and show the diff")
+                        .disabled(
+                            blocked.is_some()
+                                || matches!(self.mode, Mode::Create { loading: true, .. }),
+                        )
+                        .tooltip(if self.is_create() {
+                            "Dry-run the create on the server and show the object"
+                        } else {
+                            "Dry-run the change on the server and show the diff"
+                        })
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.review(false, window, cx);
                         })),
@@ -705,13 +955,15 @@ impl YamlEditor {
                     Button::new("apply-yaml")
                         .small()
                         .when_else(*force, ButtonVariants::danger, ButtonVariants::primary)
-                        .label("Apply")
+                        .label(if self.is_create() { "Create" } else { "Apply" })
                         .loading(self.busy)
                         .disabled(blocked.is_some())
-                        .tooltip(
+                        .tooltip(if self.is_create() {
+                            "Create the object, as field manager \"orlens\""
+                        } else {
                             "Server-side apply as field manager \"orlens\". Removing a field \
-                             another manager owns does not delete it.",
-                        )
+                             another manager owns does not delete it."
+                        })
                         .on_click(cx.listener(|this, _, window, cx| this.apply(window, cx))),
                 ),
         }
@@ -727,7 +979,7 @@ impl Render for YamlEditor {
                 .child(Diff::new(diff).line_number(true).syntax_highlight(true))
                 .into_any_element(),
             Stage::Editing => Editor::new(&self.editor)
-                .readonly(self.busy)
+                .readonly(self.busy || matches!(self.mode, Mode::Create { loading: true, .. }))
                 .bordered(false)
                 .h_full()
                 .aria_label("Resource YAML")
@@ -781,13 +1033,78 @@ mod tests {
     use super::Stage;
     use crate::backend::testutil as cluster;
     use crate::ui::testutil::{settle, shell_on_pod};
-    use k8s_openapi::api::core::v1::Pod;
+    use k8s_openapi::api::core::v1::{ConfigMap, Pod};
 
     // The scenario lives in a plain fn: `#[gpui::test]` overflows rustc's
     // stack expanding long bodies.
     #[gpui::test]
     async fn edits_reviews_and_applies_a_pod_label(cx: &mut gpui::TestAppContext) {
         edit_a_pod_label(cx).await;
+    }
+
+    #[gpui::test]
+    async fn creates_a_config_map_from_yaml(cx: &mut gpui::TestAppContext) {
+        create_a_config_map(cx).await;
+    }
+
+    async fn create_a_config_map(cx: &mut gpui::TestAppContext) {
+        let Some((mut vcx, app, _uid)) =
+            shell_on_pod(cx, "yaml-new", "yaml-new-pod", "sleep 3600").await
+        else {
+            return;
+        };
+        let yaml = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: created-cm\n  \
+                    labels:\n    empty:\ndata:\n  key: value\n  unset:\n";
+        let open_and_review = |vcx: &mut gpui::VisualTestContext| {
+            app.update_in(vcx, |shell, window, cx| shell.yaml_new(None, window, cx));
+            let editor = app.read_with(vcx, |shell, _| {
+                shell.yaml_edits.last().unwrap().view.clone()
+            });
+            editor.update_in(vcx, |e, window, cx| {
+                e.editor.update(cx, |s, cx| s.set_value(yaml, window, cx));
+                e.review(false, window, cx);
+            });
+            editor
+        };
+
+        // Dry run, review, create; the empty values are left out.
+        let editor = open_and_review(&mut vcx);
+        settle(&mut vcx, 3000).await;
+        editor.read_with(&vcx, |e, _| {
+            assert!(
+                matches!(&e.stage, Stage::Reviewing { additions, .. } if *additions > 0),
+                "errors: {:?}",
+                e.errors
+            );
+        });
+        editor.update_in(&mut vcx, |e, window, cx| e.apply(window, cx));
+        settle(&mut vcx, 3000).await;
+        let client = cluster::block_on(cluster::client()).unwrap();
+        let cm = cluster::block_on(
+            kube::Api::<ConfigMap>::namespaced(client, "default").get("created-cm"),
+        )
+        .unwrap();
+        let data = cm.data.unwrap();
+        assert_eq!(data.get("key").map(String::as_str), Some("value"));
+        assert!(!data.contains_key("unset"));
+        app.read_with(&vcx, |shell, _| {
+            assert!(
+                shell.yaml_edits.is_empty(),
+                "created objects close their tab"
+            )
+        });
+
+        // Creating it again fails and keeps the tab open.
+        let editor = open_and_review(&mut vcx);
+        settle(&mut vcx, 3000).await;
+        editor.read_with(&vcx, |e, _| {
+            assert!(matches!(e.stage, Stage::Editing));
+            assert!(
+                e.errors.iter().any(|m| m.contains("already exists")),
+                "{:?}",
+                e.errors
+            );
+        });
     }
 
     async fn edit_a_pod_label(cx: &mut gpui::TestAppContext) {

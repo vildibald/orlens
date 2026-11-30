@@ -24,6 +24,7 @@ pub mod runtime;
 pub mod sections;
 pub mod stats;
 pub mod store;
+pub mod template;
 #[cfg(test)]
 pub mod testutil;
 

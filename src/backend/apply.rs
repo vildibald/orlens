@@ -54,7 +54,62 @@ impl fmt::Display for YamlError {
 /// subresource, ignored here). `metadata.resourceVersion` is kept, so an
 /// edit of an object changed meanwhile fails instead of overwriting it.
 pub fn apply_body(text: &str, expect: &ObjectRef) -> Result<Value, YamlError> {
-    let mut obj: Value = serde_yaml_ng::from_str(text).map_err(|e| {
+    let mut obj = parse_object(text)?;
+    let got = ObjectRef::from_value(&obj);
+    for (what, want, have) in [
+        ("apiVersion", &expect.api_version, &got.api_version),
+        ("kind", &expect.kind, &got.kind),
+        ("metadata.namespace", &expect.namespace, &got.namespace),
+        ("metadata.name", &expect.name, &got.name),
+    ] {
+        if want != have {
+            return Err(YamlError::Mismatch(format!(
+                "{what} must stay `{want}` (found `{have}`)"
+            )));
+        }
+    }
+    strip_server_fields(&mut obj);
+    Ok(obj)
+}
+
+/// The create body for `text`: its JSON form with empty values (as a
+/// template leaves them), `status` and `metadata.managedFields` dropped.
+pub fn create_body(text: &str) -> Result<Value, YamlError> {
+    let mut obj = parse_object(text)?;
+    strip_server_fields(&mut obj);
+    crate::backend::template::prune_empty(&mut obj);
+    let got = ObjectRef::from_value(&obj);
+    for (what, have) in [("apiVersion", &got.api_version), ("kind", &got.kind)] {
+        if have.is_empty() {
+            return Err(YamlError::Mismatch(format!("{what} is missing")));
+        }
+    }
+    let meta = obj.get("metadata");
+    let named = |k| {
+        meta.and_then(|m| m.get(k))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+    };
+    if !named("name") && !named("generateName") {
+        return Err(YamlError::Mismatch("metadata.name is missing".into()));
+    }
+    Ok(obj)
+}
+
+/// Drop what apply and create reject or ignore: `status` (a subresource)
+/// and `metadata.managedFields`.
+fn strip_server_fields(obj: &mut Value) {
+    if let Some(m) = obj.as_object_mut() {
+        m.shift_remove("status");
+        if let Some(meta) = m.get_mut("metadata").and_then(Value::as_object_mut) {
+            meta.shift_remove("managedFields");
+        }
+    }
+}
+
+/// `text` parsed as a single YAML object.
+fn parse_object(text: &str) -> Result<Value, YamlError> {
+    let obj: Value = serde_yaml_ng::from_str(text).map_err(|e| {
         let (line, col) = e.location().map_or((0, 0), |l| {
             let z = |n: usize| u32::try_from(n.saturating_sub(1)).unwrap_or(u32::MAX);
             (z(l.line()), z(l.column()))
@@ -70,26 +125,48 @@ pub fn apply_body(text: &str, expect: &ObjectRef) -> Result<Value, YamlError> {
             "The YAML must be a single object".into(),
         ));
     }
-    let got = ObjectRef::from_value(&obj);
-    for (what, want, have) in [
-        ("apiVersion", &expect.api_version, &got.api_version),
-        ("kind", &expect.kind, &got.kind),
-        ("metadata.namespace", &expect.namespace, &got.namespace),
-        ("metadata.name", &expect.name, &got.name),
-    ] {
-        if want != have {
-            return Err(YamlError::Mismatch(format!(
-                "{what} must stay `{want}` (found `{have}`)"
-            )));
-        }
-    }
-    if let Some(m) = obj.as_object_mut() {
-        m.shift_remove("status");
-        if let Some(meta) = m.get_mut("metadata").and_then(Value::as_object_mut) {
-            meta.shift_remove("managedFields");
-        }
-    }
     Ok(obj)
+}
+
+/// Create `body` (an object of resource `ar`) in `namespace` (ignored
+/// unless `namespaced`) as [`FIELD_MANAGER`], with strict field
+/// validation; `dry_run` only validates it and returns the result.
+///
+/// # Errors
+/// What the API server refuses, sorted by [`classify`]; an object that
+/// exists already is [`ApplyError::Other`] saying so.
+pub async fn create(
+    client: kube::Client,
+    ar: &kube::api::ApiResource,
+    namespaced: bool,
+    namespace: &str,
+    body: &Value,
+    dry_run: bool,
+) -> Result<Value, ApplyError> {
+    use kube::Resource as _;
+    use kube::api::{DynamicObject, PostParams};
+    let path = DynamicObject::url_path(ar, namespaced.then_some(namespace));
+    let pp = PostParams {
+        dry_run,
+        field_manager: Some(FIELD_MANAGER.to_owned()),
+    };
+    let data = k8s_openapi::serde_json::to_vec(body).map_err(|e| ApplyError::Other(e.into()))?;
+    let mut req = kube::core::Request::new(path)
+        .create(&pp, data)
+        .map_err(|e| ApplyError::Other(e.into()))?;
+    // `PostParams` cannot ask for strict validation; append it.
+    let uri = req.uri().to_string();
+    let sep = if uri.contains('?') { '&' } else { '?' };
+    *req.uri_mut() = format!("{uri}{sep}fieldValidation=Strict")
+        .parse()
+        .map_err(|e: http::uri::InvalidUri| ApplyError::Other(e.into()))?;
+    match client.request::<Value>(req).await {
+        Ok(v) => Ok(v),
+        Err(kube::Error::Api(s)) if s.reason == "AlreadyExists" => {
+            Err(ApplyError::Other(anyhow::anyhow!("{}", s.message)))
+        }
+        Err(e) => Err(classify(e)),
+    }
 }
 
 /// How to send an apply.

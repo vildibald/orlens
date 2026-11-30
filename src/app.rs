@@ -949,6 +949,21 @@ impl AppShell {
             .flatten()
     }
 
+    /// The resource the selected page lists (a built-in view or a
+    /// discovered one), if the active cluster serves it.
+    pub fn current_kind_info(&self) -> Option<&ApiResourceInfo> {
+        if self.nav_selected.starts_with(API_NAV_PREFIX) {
+            return self.selected_api_resource();
+        }
+        let ApiResources::Loaded(list) = &self.api_resources else {
+            return None;
+        };
+        list.iter().find(|r| {
+            crate::ui::resource_table::builtin_nav(&r.group, &r.plural)
+                == Some(self.nav_selected.as_ref())
+        })
+    }
+
     /// Whether the selected view is namespaced (unknown views count as
     /// namespaced).
     pub fn view_namespaced(&self) -> bool {

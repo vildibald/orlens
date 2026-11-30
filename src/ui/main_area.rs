@@ -1,9 +1,11 @@
+use gpui_kit::assets::IconName;
+use gpui_kit::component::Icon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::select::Select;
 use gpui_kit::component::table::{DataTable, TableDelegate, TableState};
 #[allow(unused_imports)]
-use gpui_kit::component::{Sizable as _, StyledExt as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -22,6 +24,7 @@ use super::{
 use crate::app::{ApiResources, AppShell, ConnState, Contexts};
 use crate::backend::discovery::API_NAV_PREFIX;
 use crate::backend::store::demo;
+use crate::ui::guard;
 
 pub const ALL_NAMESPACES: &str = "All namespaces";
 
@@ -63,6 +66,7 @@ pub fn render(shell: &AppShell, cx: &Context<AppShell>) -> Div {
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(shell.nav_title.clone()),
         )
+        .when_some(new_kind_button(shell, page, cx), Div::child)
         .when_some(counts, |d, c| {
             d.child(div().text_color(t.text_muted).child(c))
         })
@@ -179,6 +183,34 @@ fn on_actions(el: Div, cx: &Context<AppShell>) -> Div {
         cx.listener(|this: &mut AppShell, _: &PortForward, window, cx| {
             this.open_port_forward(window, cx);
         }),
+    )
+}
+
+/// The + button beside the page title: a new object of the page's kind,
+/// from a template of its spec. `None` on pages that list no kind.
+fn new_kind_button(shell: &AppShell, page: bool, cx: &Context<AppShell>) -> Option<Button> {
+    if page {
+        return None;
+    }
+    let info = shell.current_kind_info()?.clone();
+    let blocked = shell
+        .active_context
+        .as_deref()
+        .and_then(|ctx| guard::mutation_blocked(ctx, cx));
+    let tooltip: SharedString = match blocked {
+        Some(why) => format!("New {}: {why}", info.kind).into(),
+        None => format!("New {} from a YAML template", info.kind).into(),
+    };
+    Some(
+        Button::new("new-of-kind")
+            .small()
+            .ghost()
+            .icon(Icon::new(IconName::Plus))
+            .tooltip(tooltip)
+            .disabled(blocked.is_some())
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.yaml_new(Some(info.clone()), window, cx);
+            })),
     )
 }
 

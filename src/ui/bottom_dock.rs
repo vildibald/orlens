@@ -16,9 +16,10 @@ use super::{island::island, theme::tokens};
 use crate::app::{AppShell, DockTab, FullObject};
 use crate::backend::store::demo;
 use crate::settings::AppSettings;
+use crate::ui::guard;
 
 /// Room the YAML tab and the dock's buttons take from a tab bar.
-const FIXED_WIDTH: Pixels = px(150.);
+const FIXED_WIDTH: Pixels = px(180.);
 /// Widest and narrowest an object tab gets while sharing the bar.
 const OBJECT_TAB_MAX: Pixels = px(320.);
 const OBJECT_TAB_MIN: Pixels = px(130.);
@@ -115,6 +116,7 @@ fn pane(shell: &AppShell, pane: Pane, all: &[DockTab], cx: &Context<AppShell>) -
         .when(active == DockTab::Yaml && yaml_loaded, |d| {
             d.child(yaml_actions(shell, cx))
         })
+        .when(with_toggle, |d| d.child(new_resource_button(shell, cx)))
         .when(with_toggle, |d| d.child(terminal_button(shell, cx)))
         .when(with_toggle, |d| {
             d.child(
@@ -192,19 +194,23 @@ fn dock_tab(
                 return Tab::new();
             };
             let v = e.view.read(cx);
-            object_tab(
-                tab,
-                &TabLabel {
+            let label = v.target().map_or_else(
+                || TabLabel {
+                    long: "New",
+                    short: "N",
+                    kind: None,
+                    ns: "",
+                    name: v.create_kind().unwrap_or("resource"),
+                },
+                |t| TabLabel {
                     long: "YAML",
                     short: "Y",
-                    kind: Some(&v.target.kind),
-                    ns: &v.target.namespace,
-                    name: &v.target.name,
+                    kind: Some(&t.kind),
+                    ns: &t.namespace,
+                    name: &t.name,
                 },
-                max_width,
-                close("Close the editor"),
-                menu,
-            )
+            );
+            object_tab(tab, &label, max_width, close("Close the editor"), menu)
         }
         DockTab::Logs(id) => {
             let (ns, pod) = shell
@@ -430,6 +436,26 @@ fn terminal_button(shell: &AppShell, cx: &Context<AppShell>) -> Button {
         .tooltip(tooltip)
         .disabled(shell.active_context.is_none())
         .on_click(cx.listener(|this, _, window, cx| this.open_terminal(window, cx)))
+}
+
+/// Opens an editor tab that creates an object of any kind from YAML.
+fn new_resource_button(shell: &AppShell, cx: &Context<AppShell>) -> Button {
+    let blocked = shell
+        .active_context
+        .as_deref()
+        .and_then(|ctx| guard::mutation_blocked(ctx, cx));
+    let tooltip: SharedString = match (&shell.active_context, blocked) {
+        (None, _) => "Create a resource from YAML (no context selected)".into(),
+        (Some(_), Some(why)) => format!("Create a resource from YAML: {why}").into(),
+        (Some(ctx), None) => format!("Create a resource from YAML on {ctx}").into(),
+    };
+    Button::new("new-resource")
+        .small()
+        .ghost()
+        .icon(Icon::new(IconName::FilePlus))
+        .tooltip(tooltip)
+        .disabled(shell.active_context.is_none() || blocked.is_some())
+        .on_click(cx.listener(|this, _, window, cx| this.yaml_new(None, window, cx)))
 }
 
 /// The YAML tab's own control: the managedFields switch, once the object
