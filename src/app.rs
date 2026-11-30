@@ -91,6 +91,7 @@ pub struct PendingReveal {
 /// when it is shown again. Its dock tabs stay open meanwhile, hidden.
 struct SavedView {
     dock: DockLayout,
+    dock_open: bool,
     namespace: Option<String>,
     nav_selected: SharedString,
     nav_title: SharedString,
@@ -716,6 +717,7 @@ impl AppShell {
     fn save_view(&mut self) -> SavedView {
         SavedView {
             dock: std::mem::take(&mut self.dock),
+            dock_open: self.dock_open,
             namespace: self.namespace.take(),
             nav_selected: self.nav_selected.clone(),
             nav_title: self.nav_title.clone(),
@@ -724,7 +726,8 @@ impl AppShell {
     }
 
     /// Show the just-activated context's `saved` view; a context not shown
-    /// before starts on all namespaces and the current nav item.
+    /// before starts on all namespaces, the current nav item and the dock
+    /// open or closed as it is.
     fn restore_view(
         &mut self,
         saved: Option<SavedView>,
@@ -733,6 +736,7 @@ impl AppShell {
     ) {
         if let Some(saved) = saved {
             self.dock = saved.dock;
+            self.dock_open = saved.dock_open;
             self.namespace = saved.namespace;
             self.nav_expanded = saved.nav_expanded;
             if self.nav_selected != saved.nav_selected {
@@ -1849,10 +1853,16 @@ mod tests {
             );
             assert_eq!(shell.logs.len(), 1, "still open");
             assert_eq!(shell.namespace, None);
+            assert!(shell.dock_open, "a new context keeps the dock as it is");
+            shell.dock_open = false;
             shell.pick_context(cluster::CONTEXT.into(), window, cx);
+            assert!(shell.dock_open, "the dock is open again where it was");
             assert!(shell.dock_tabs(cx).contains(&DockTab::Logs(id)));
             assert_eq!(shell.dock.current(), DockTab::Logs(id));
             assert_eq!(shell.namespace.as_deref(), Some("default"));
+            shell.pick_context("broken".into(), window, cx);
+            assert!(!shell.dock_open, "and stays closed where it was closed");
+            shell.pick_context(cluster::CONTEXT.into(), window, cx);
         });
         settle(&mut vcx, 1000).await;
         app.update_in(&mut vcx, |shell, _, cx| shell.close_logs(|_| false, cx));
