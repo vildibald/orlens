@@ -64,6 +64,15 @@ On Wayland the compositor resolves the window icon from the desktop file matchin
 make install-desktop            # installs into ~/.local, override with PREFIX=...
 ```
 
+### macOS app bundle
+
+```sh
+make package-mac                # target/dist/orlens-<version>-<arch>.dmg, icon rendered from assets/icons/orlens.svg
+make install-mac                # also copies orlens.app into /Applications (override with APPS_DIR=...) for Finder/Spotlight
+```
+
+The bundle is ad-hoc signed only, so a copy downloaded from elsewhere needs right-click > Open on first launch.
+
 ### Development
 
 ```sh

@@ -3,7 +3,7 @@ CARGO ?= cargo
 # Strict lint levels (clippy all + pedantic + nursery) are configured in Cargo.toml [lints].
 CLIPPY_FLAGS := -D warnings
 
-.PHONY: all lint fmt test coverage build release run run-release clean install-desktop
+.PHONY: all lint fmt test coverage build release run run-release clean install-desktop package-mac install-mac install
 
 all: lint test build
 
@@ -44,3 +44,47 @@ PREFIX ?= $(HOME)/.local
 install-desktop:
 	install -Dm644 assets/icons/orlens.svg $(PREFIX)/share/icons/hicolor/scalable/apps/orlens.svg
 	install -Dm644 packaging/orlens.desktop $(PREFIX)/share/applications/orlens.desktop
+
+# macOS: build a .app bundle (icon rendered from assets/icons/orlens.svg) and wrap it in a .dmg.
+APP_NAME := orlens
+VERSION := $(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+DIST := target/dist
+APP := $(DIST)/$(APP_NAME).app
+DMG := $(DIST)/$(APP_NAME)-$(VERSION)-$(shell uname -m).dmg
+APPS_DIR ?= /Applications
+
+package-mac: release
+	@[ "$$(uname)" = Darwin ] || { echo "package-mac only runs on macOS"; exit 1; }
+	rm -rf $(DIST)
+	mkdir -p $(APP)/Contents/MacOS $(APP)/Contents/Resources $(DIST)/icon $(DIST)/dmg
+	qlmanage -t -s 1024 -o $(DIST)/icon assets/icons/orlens.svg >/dev/null 2>&1
+	mkdir $(DIST)/icon/$(APP_NAME).iconset
+	for s in 16 32 128 256 512; do \
+		sips -z $$s $$s $(DIST)/icon/orlens.svg.png --out $(DIST)/icon/$(APP_NAME).iconset/icon_$${s}x$${s}.png >/dev/null; \
+		sips -z $$((s * 2)) $$((s * 2)) $(DIST)/icon/orlens.svg.png --out $(DIST)/icon/$(APP_NAME).iconset/icon_$${s}x$${s}@2x.png >/dev/null; \
+	done
+	iconutil -c icns $(DIST)/icon/$(APP_NAME).iconset -o $(APP)/Contents/Resources/$(APP_NAME).icns
+	cp target/release/$(APP_NAME) $(APP)/Contents/MacOS/$(APP_NAME)
+	sed 's/@VERSION@/$(VERSION)/g' packaging/macos/Info.plist.in > $(APP)/Contents/Info.plist
+	codesign --force --deep -s - $(APP)
+	cp -R $(APP) $(DIST)/dmg/
+	ln -s /Applications $(DIST)/dmg/Applications
+	hdiutil create -volname $(APP_NAME) -srcfolder $(DIST)/dmg -ov -format UDZO $(DMG)
+	rm -rf $(DIST)/icon $(DIST)/dmg
+	@echo "Built $(DMG)"
+
+# Copy the bundle into /Applications (override with APPS_DIR=$HOME/Applications) so Finder and Spotlight find it.
+install-mac: package-mac
+	rm -rf $(APPS_DIR)/$(APP_NAME).app
+	ditto $(APP) $(APPS_DIR)/$(APP_NAME).app
+	touch $(APPS_DIR)/$(APP_NAME).app
+	mdimport $(APPS_DIR)/$(APP_NAME).app
+	@echo "Installed $(APPS_DIR)/$(APP_NAME).app"
+
+# Platform-aware install: the app bundle on macOS, the desktop entry elsewhere.
+install:
+ifeq ($(shell uname),Darwin)
+	$(MAKE) install-mac
+else
+	$(MAKE) install-desktop
+endif
