@@ -14,7 +14,7 @@ use super::{
     island::island,
     theme::{Tokens, avatar_color, tokens, zpx},
 };
-use crate::app::{AppShell, ConnState, Contexts};
+use crate::app::{AppShell, ConnState, Contexts, KubeconfigUse};
 use crate::backend::kubeconfig::ContextInfo;
 use crate::settings::AppSettings;
 use crate::ui::guard;
@@ -181,8 +181,28 @@ pub fn context_menu_items(
         }
         None => menu,
     };
+    let (weak, name) = (shell.clone(), context.to_owned());
+    let menu = menu
+        .separator()
+        .item(
+            PopupMenuItem::new("Edit kubeconfig file").on_click(move |_, window, cx| {
+                weak.update(cx, |_, cx| {
+                    AppShell::with_kubeconfig(&name, KubeconfigUse::Edit, window, cx);
+                })
+                .ok();
+            }),
+        );
+    let (weak, name) = (shell.clone(), context.to_owned());
+    let menu = menu.item(
+        PopupMenuItem::new("Copy kubeconfig").on_click(move |_, window, cx| {
+            weak.update(cx, |_, cx| {
+                AppShell::with_kubeconfig(&name, KubeconfigUse::Copy, window, cx);
+            })
+            .ok();
+        }),
+    );
     let (weak, name) = (shell.clone(), SharedString::from(context.to_owned()));
-    menu.item(
+    menu.separator().item(
         PopupMenuItem::new("Delete context…").on_click(move |_, window, cx| {
             weak.update(cx, |_, cx| {
                 AppShell::confirm_delete_context(name.clone(), window, cx);

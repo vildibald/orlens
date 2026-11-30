@@ -71,6 +71,16 @@ pub struct ContextDeletion {
     pub deletes_file: bool,
 }
 
+/// The kubeconfig that defines a context.
+#[derive(Clone, Debug)]
+pub struct ContextFile {
+    /// Its file; `None` for pasted YAML kept in memory.
+    pub path: Option<PathBuf>,
+    /// The file (or "the pasted kubeconfig"), for messages.
+    pub location: String,
+    pub text: String,
+}
+
 /// Cheap to clone; all clones share the cache.
 #[derive(Clone, Default)]
 pub struct ClientPool {
@@ -244,6 +254,22 @@ impl ClientPool {
     /// # Errors
     /// If no kubeconfig defines `name`.
     pub async fn context_origin(&self, name: String) -> Result<ContextDeletion> {
+        let file = self.context_file(name.clone()).await?;
+        let others = kubeconfig_edit::context_names(&file.text)
+            .into_iter()
+            .filter(|n| *n != name)
+            .count();
+        Ok(ContextDeletion {
+            location: file.location,
+            deletes_file: others == 0,
+        })
+    }
+
+    /// The kubeconfig that defines context `name`, and its text.
+    ///
+    /// # Errors
+    /// If no kubeconfig defines `name` or its file cannot be read.
+    pub async fn context_file(&self, name: String) -> Result<ContextFile> {
         let sources = self.sources.lock().await.clone();
         let pasted = self.store.as_ref().map(|s| s.pasted_dir());
         let defaults = self.default_paths();
@@ -251,24 +277,21 @@ impl ClientPool {
             let origin =
                 kubeconfig_edit::locate_context(&defaults, &sources, pasted.as_deref(), &name)
                     .with_context(|| format!("no kubeconfig defines context {name}"))?;
-            let (location, text) = match &origin {
-                kubeconfig_edit::ContextOrigin::File(p) => (
-                    p.display().to_string(),
-                    std::fs::read_to_string(p)
+            Ok(match origin {
+                kubeconfig_edit::ContextOrigin::File(p) => ContextFile {
+                    location: p.display().to_string(),
+                    text: std::fs::read_to_string(&p)
                         .with_context(|| format!("reading {}", p.display()))?,
-                ),
-                kubeconfig_edit::ContextOrigin::Raw(i) => match &sources[*i] {
-                    Source::Raw(t) => ("the pasted kubeconfig".to_owned(), t.clone()),
+                    path: Some(p),
+                },
+                kubeconfig_edit::ContextOrigin::Raw(i) => match &sources[i] {
+                    Source::Raw(t) => ContextFile {
+                        path: None,
+                        location: "the pasted kubeconfig".to_owned(),
+                        text: t.clone(),
+                    },
                     _ => unreachable!("Raw origin points at a Raw source"),
                 },
-            };
-            let others = kubeconfig_edit::context_names(&text)
-                .into_iter()
-                .filter(|n| *n != name)
-                .count();
-            Ok(ContextDeletion {
-                location,
-                deletes_file: others == 0,
             })
         })
         .await
@@ -818,6 +841,13 @@ contexts:
         };
         rt().block_on(pool.add_sources(vec![Source::File(two.clone())]))
             .unwrap();
+
+        let file = rt().block_on(pool.context_file("one".into())).unwrap();
+        assert_eq!(file.path.as_deref(), Some(two.as_path()));
+        assert_eq!(file.text, std::fs::read_to_string(&two).unwrap());
+        let file = rt().block_on(pool.context_file("ctx".into())).unwrap();
+        assert_eq!(file.path.as_deref(), Some(pasted.as_path()));
+        assert!(rt().block_on(pool.context_file("nope".into())).is_err());
 
         let origin = rt().block_on(pool.context_origin("one".into())).unwrap();
         assert!(!origin.deletes_file);

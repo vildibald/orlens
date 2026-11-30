@@ -244,6 +244,15 @@ fn status_refresh(cx: &Context<AppShell>) -> Task<()> {
     })
 }
 
+/// What to do with the kubeconfig file that defines a context.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KubeconfigUse {
+    /// Open it in the system editor.
+    Edit,
+    /// Copy its content to the clipboard.
+    Copy,
+}
+
 pub enum ApiResources {
     /// No context is active.
     Idle,
@@ -862,6 +871,47 @@ impl AppShell {
                             true
                         })
                 });
+            });
+        })
+        .detach();
+    }
+
+    /// Open the kubeconfig file that defines context `name` in the system
+    /// editor, or copy its content to the clipboard.
+    pub fn with_kubeconfig(name: &str, what: KubeconfigUse, window: &Window, cx: &Context<Self>) {
+        let ctx = name.to_owned();
+        let file = Backend::global(cx).request(async move |pool| pool.context_file(ctx).await);
+        cx.spawn_in(window, async move |_, cx| {
+            let res = file.await;
+            let _ = cx.update(|window, cx| {
+                let file = match res {
+                    Ok(f) => f,
+                    Err(e) => {
+                        window.push_notification(
+                            Notification::error(format!("{e:#}")).title("No kubeconfig found"),
+                            cx,
+                        );
+                        return;
+                    }
+                };
+                match (what, &file.path) {
+                    (KubeconfigUse::Edit, Some(path)) => cx.open_with_system(path),
+                    (KubeconfigUse::Edit, None) => window.push_notification(
+                        Notification::warning(
+                            "The context comes from a kubeconfig pasted for this session \
+                             only, which has no file to edit.",
+                        )
+                        .title("No kubeconfig file"),
+                        cx,
+                    ),
+                    (KubeconfigUse::Copy, _) => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(file.text));
+                        window.push_notification(
+                            Notification::info(format!("Copied {}", file.location)),
+                            cx,
+                        );
+                    }
+                }
             });
         })
         .detach();
