@@ -26,6 +26,7 @@ fn main() {
             ui::theme::init(cx);
             backend::Backend::init(cx);
             ui::resource_table::delegate::init(cx);
+            ui::terminal::init(cx);
 
             cx.on_action(|_: &Quit, cx| cx.quit());
             cx.on_action(|_: &About, _cx| {});

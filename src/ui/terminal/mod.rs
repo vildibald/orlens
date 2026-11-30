@@ -43,6 +43,24 @@ const FONT_SIZE: Pixels = px(13.);
 const SCROLLBACK: usize = 10_000;
 /// Size before the first layout.
 const INITIAL_SIZE: (u16, u16) = (80, 24);
+/// Key context of a terminal's grid.
+const CONTEXT: &str = "Terminal";
+
+// The `actions!` macro derives `PartialEq` only.
+#[allow(clippy::derive_partial_eq_without_eq)]
+mod actions {
+    gpui_kit::actions!(terminal, [SendTab, SendBackTab]);
+}
+use actions::{SendBackTab, SendTab};
+
+/// Bind Tab and Shift-Tab inside terminals, so the shell gets them (for
+/// completion) instead of the root moving focus to the next element.
+pub fn init(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("tab", SendTab, Some(CONTEXT)),
+        KeyBinding::new("shift-tab", SendBackTab, Some(CONTEXT)),
+    ]);
+}
 
 /// Where the shell runs.
 pub enum ShellKind {
@@ -694,7 +712,13 @@ impl Render for TerminalView {
             div()
                 .id("terminal")
                 .track_focus(&self.focus)
-                .key_context("Terminal")
+                .key_context(CONTEXT)
+                .on_action(cx.listener(|this, _: &SendTab, _, cx| {
+                    this.type_bytes(b"\t".to_vec(), cx);
+                }))
+                .on_action(cx.listener(|this, _: &SendBackTab, _, cx| {
+                    this.type_bytes(b"\x1b[Z".to_vec(), cx);
+                }))
                 .flex_1()
                 .min_h_0()
                 .px_2()
@@ -910,6 +934,19 @@ mod tests {
         vcx.simulate_input("echo orlens-$((6*7))");
         vcx.simulate_keystrokes("enter");
         settle(&mut vcx, 2500).await;
+        // Tab and Shift-Tab go to the shell (completion), not to the root's
+        // focus cycling.
+        vcx.simulate_input("ech");
+        vcx.simulate_keystrokes("tab shift-tab");
+        settle(&mut vcx, 500).await;
+        view.update_in(&mut vcx, |v, window, _| {
+            assert!(
+                v.focus_handle().is_focused(window),
+                "Tab moved focus off the terminal"
+            );
+        });
+        vcx.simulate_keystrokes("ctrl-c");
+        settle(&mut vcx, 500).await;
         view.update_in(&mut vcx, |v, _, cx| {
             v.type_bytes(b"echo second\n".to_vec(), cx);
             v.resize_to((100, 30), cx);

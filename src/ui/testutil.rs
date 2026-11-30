@@ -38,6 +38,7 @@ pub fn init(cx: &mut App, pool: ClientPool, dir: PathBuf) {
     ui::theme::init(cx);
     Backend::init_with(pool, cx);
     ui::resource_table::delegate::init(cx);
+    ui::terminal::init(cx);
     let _ = backend::Backend::global(cx);
 }
 
