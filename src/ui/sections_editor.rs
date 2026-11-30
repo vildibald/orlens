@@ -13,6 +13,8 @@ use gpui_kit::component::{Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::ui::theme::ICON_BUTTON;
+
 use super::theme::tokens;
 use crate::app::{ApiResources, AppShell};
 use crate::backend::discovery::group_label;
@@ -229,7 +231,7 @@ impl SectionsEditor {
                     .child(field(&row.kind))
                     .child(
                         Button::new(("remove-matcher", si * 1000 + mi))
-                            .small()
+                            .with_size(ICON_BUTTON)
                             .ghost()
                             .icon(IconName::Close)
                             .tooltip("Remove resource")
@@ -270,7 +272,7 @@ impl SectionsEditor {
         let last = self.sections.len() - 1;
         let icon_button = |id: &'static str, icon: IconName, tip: &'static str| {
             Button::new((id, si))
-                .small()
+                .with_size(ICON_BUTTON)
                 .ghost()
                 .icon(Icon::new(icon))
                 .tooltip(tip)

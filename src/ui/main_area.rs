@@ -9,6 +9,8 @@ use gpui_kit::component::{Disableable as _, Sizable as _, StyledExt as _, h_flex
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::ui::theme::ICON_BUTTON;
+
 use super::overview::OverviewPage;
 use super::resource_table::delegate::{
     CopyName, CopyQualifiedName, Cordon, DeleteSelected, Drain, OpenShell, PortForward, Restart,
@@ -203,7 +205,7 @@ fn new_kind_button(shell: &AppShell, page: bool, cx: &Context<AppShell>) -> Opti
     };
     Some(
         Button::new("new-of-kind")
-            .small()
+            .with_size(ICON_BUTTON)
             .ghost()
             .icon(Icon::new(IconName::Plus))
             .tooltip(tooltip)

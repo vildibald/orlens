@@ -8,6 +8,8 @@ use gpui_kit::component::{Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::ui::theme::ICON_BUTTON;
+
 use super::{island::island, theme::tokens};
 use crate::app::{ApiResources, AppShell, Contexts};
 use crate::backend::discovery::{ApiResourceInfo, group_label};
@@ -633,7 +635,7 @@ fn context_header(shell: &AppShell, cx: &Context<AppShell>) -> Div {
             let on = guard::is_read_only(Some(&context), cx);
             r.child(
                 Button::new("toggle-read-only")
-                    .small()
+                    .with_size(ICON_BUTTON)
                     .ghost()
                     .icon(Icon::new(IconName::Lock).text_color(if on {
                         t.warning

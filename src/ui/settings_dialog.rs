@@ -11,6 +11,8 @@ use gpui_kit::component::{Icon, Selectable as _, WindowExt as _};
 use gpui_kit::component::{Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::*;
 
+use crate::ui::theme::ICON_BUTTON;
+
 use super::commands::{open_settings_file, set_zoom, step_zoom};
 use super::sections_editor::Start;
 use super::theme::{self, tokens, zpx};
@@ -167,7 +169,7 @@ fn zoom_controls(cx: &App) -> Div {
         .child(
             Button::new("zoom-out")
                 .outline()
-                .small()
+                .with_size(ICON_BUTTON)
                 .icon(Icon::new(IconName::Minus))
                 .tooltip("Zoom Out")
                 .on_click(move |_, _, cx| step_zoom(-1., cx)),
@@ -181,7 +183,7 @@ fn zoom_controls(cx: &App) -> Div {
         .child(
             Button::new("zoom-in")
                 .outline()
-                .small()
+                .with_size(ICON_BUTTON)
                 .icon(Icon::new(IconName::Plus))
                 .tooltip("Zoom In")
                 .on_click(move |_, _, cx| step_zoom(1., cx)),

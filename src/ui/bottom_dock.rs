@@ -11,6 +11,8 @@ use gpui_kit::component::{Disableable as _, Sizable as _, StyledExt as _, h_flex
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::ui::theme::ICON_BUTTON;
+
 use super::dock_layout::Pane;
 use super::{island::island, theme::tokens};
 use crate::app::{AppShell, DockTab, FullObject};
@@ -430,7 +432,7 @@ fn terminal_button(shell: &AppShell, cx: &Context<AppShell>) -> Button {
         |ctx| format!("Open a terminal with kubectl on {ctx}").into(),
     );
     Button::new("open-terminal")
-        .small()
+        .with_size(ICON_BUTTON)
         .ghost()
         .icon(Icon::new(IconName::SquareTerminal))
         .tooltip(tooltip)
@@ -450,7 +452,7 @@ fn new_resource_button(shell: &AppShell, cx: &Context<AppShell>) -> Button {
         (Some(ctx), None) => format!("Create a resource from YAML on {ctx}").into(),
     };
     Button::new("new-resource")
-        .small()
+        .with_size(ICON_BUTTON)
         .ghost()
         .icon(Icon::new(IconName::FilePlus))
         .tooltip(tooltip)

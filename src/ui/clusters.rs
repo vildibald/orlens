@@ -11,6 +11,8 @@ use gpui_kit::component::{Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::ui::theme::ICON_BUTTON;
+
 use super::hotbar::{conn_color, context_menu_items, initials, load_menu_items, tooltip_text};
 use super::{
     island::island,
@@ -244,7 +246,7 @@ fn pin_button(i: usize, context: &str, pinned: bool, cx: &Context<AppShell>) -> 
     };
     Button::new(("context-pin", i))
         .ghost()
-        .small()
+        .with_size(ICON_BUTTON)
         .flex_shrink_0()
         .icon(
             Icon::new(icon)

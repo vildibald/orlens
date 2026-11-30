@@ -143,6 +143,10 @@ pub fn tokens(cx: &App) -> Tokens {
     *cx.global::<Tokens>()
 }
 
+/// Size of icon-only buttons (dock, page bar, sidebar, dialogs): a step
+/// above the small text buttons beside them, so the icons read clearly.
+pub const ICON_BUTTON: gpui_kit::component::Size = gpui_kit::component::Size::Medium;
+
 /// Base UI and monospace font sizes at 100% zoom; one rem at 100%.
 pub const BASE_FONT: Pixels = px(13.);
 
