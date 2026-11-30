@@ -7,6 +7,7 @@ pub mod bridge;
 pub mod clients;
 pub mod discovery;
 pub mod exec;
+pub mod freelens;
 pub mod gateway;
 pub mod kubeconfig;
 pub mod kubeconfig_store;

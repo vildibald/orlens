@@ -128,12 +128,33 @@ impl ClientPool {
         let mut sources = self.sources.lock().await;
         let current = sources.clone();
         let store = self.store.clone();
-        let next = tokio::task::spawn_blocking(move || remember(current, extra, store.as_deref()))
-            .await
-            .context("kubeconfig loader panicked")??;
+        let (next, _) =
+            tokio::task::spawn_blocking(move || remember(current, extra, store.as_deref(), false))
+                .await
+                .context("kubeconfig loader panicked")??;
         sources.clone_from(&next);
         drop(sources);
         self.load_with(next).await
+    }
+
+    /// [`Self::add_sources`], but sources that cannot be read are skipped
+    /// and reported in the summary's `warnings` instead of failing the rest.
+    ///
+    /// # Errors
+    /// If the list or a pasted copy cannot be saved.
+    pub async fn import_sources(&self, extra: Vec<Source>) -> Result<KubeconfigSummary> {
+        let mut sources = self.sources.lock().await;
+        let current = sources.clone();
+        let store = self.store.clone();
+        let (next, skipped) =
+            tokio::task::spawn_blocking(move || remember(current, extra, store.as_deref(), true))
+                .await
+                .context("kubeconfig loader panicked")??;
+        sources.clone_from(&next);
+        drop(sources);
+        let mut summary = self.load_with(next).await?;
+        summary.warnings.extend(skipped);
+        Ok(summary)
     }
 
     /// Every kubeconfig loaded in the app (not the default one), with the
@@ -567,14 +588,25 @@ where
 
 /// `current` plus the valid `extra` sources, persisted to `store`. Pasted
 /// YAML goes to the store's folder (loaded on its own) instead of the list.
+/// With `lenient`, sources that cannot be read are skipped and returned as
+/// warnings; otherwise the first one fails the whole call.
 fn remember(
     current: Vec<Source>,
     extra: Vec<Source>,
     store: Option<&Store>,
-) -> Result<Vec<Source>> {
+    lenient: bool,
+) -> Result<(Vec<Source>, Vec<String>)> {
     let mut next = current;
+    let mut skipped = Vec::new();
     for src in extra {
-        let kc = kubeconfig::read_source(&src)?;
+        let kc = match kubeconfig::read_source(&src) {
+            Ok(kc) => kc,
+            Err(e) if lenient => {
+                skipped.push(format!("{e:#}"));
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         match (src, store) {
             (Source::Raw(yaml), Some(store)) => {
                 let name = kc.contexts.first().map_or("pasted", |c| c.name.as_str());
@@ -587,7 +619,7 @@ fn remember(
     if let Some(store) = store {
         store.write_sources(&next)?;
     }
-    Ok(next)
+    Ok((next, skipped))
 }
 
 #[cfg(test)]
@@ -611,6 +643,30 @@ contexts:
 - name: ctx
   context: { cluster: c, user: u }
 ";
+
+    #[test]
+    fn import_skips_broken_sources_and_copies_pasted() {
+        let dir = std::env::temp_dir().join(format!("orlens-import-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::new(dir.clone());
+        let pasted = store.pasted_dir();
+        let pool = ClientPool {
+            isolated: true,
+            ..ClientPool::with_store(store)
+        };
+        let summary = rt()
+            .block_on(pool.import_sources(vec![
+                Source::Raw(MISSING_PLUGIN.into()),
+                Source::File(dir.join("missing.yaml")),
+            ]))
+            .unwrap();
+        let names: Vec<_> = summary.contexts.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["ctx"]);
+        assert_eq!(summary.warnings.len(), 1, "{:?}", summary.warnings);
+        assert!(summary.warnings[0].contains("missing.yaml"));
+        assert_eq!(kubeconfig::folder_files(&pasted).unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn rt() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_multi_thread()

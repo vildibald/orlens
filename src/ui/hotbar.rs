@@ -240,6 +240,14 @@ pub fn load_menu_items(shell: &Entity<AppShell>, window: &Window, menu: PopupMen
             },
         )),
     )
+    .item(
+        PopupMenuItem::new("Import from Freelens…").on_click(window.listener_for(
+            shell,
+            |this, _, window, cx| {
+                this.import_freelens(window, cx);
+            },
+        )),
+    )
     .separator()
     .item(
         PopupMenuItem::new("Manage kubeconfigs…").on_click(window.listener_for(

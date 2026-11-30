@@ -3,7 +3,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::dialog::{DialogAction, DialogClose, DialogFooter};
 use gpui_kit::component::input::{InputEvent, InputState, Textarea, TextareaState};
@@ -20,6 +20,7 @@ use gpui_kit::*;
 
 use crate::backend::clients::{KubeconfigSummary, Logins};
 use crate::backend::discovery::{self, API_NAV_PREFIX, ApiResourceInfo};
+use crate::backend::freelens;
 use crate::backend::kubeconfig::{ContextInfo, Source};
 use crate::backend::namespaces::{self, NsEvent};
 use crate::backend::overview::WarningTarget;
@@ -520,13 +521,43 @@ impl AppShell {
         });
     }
 
+    /// Load the kubeconfigs registered in Freelens (pasted ones are copied
+    /// into orlens, the rest loaded by path). Unreadable ones are skipped.
+    pub fn import_freelens(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dir) = freelens::default_dir() else {
+            let msg = "Cannot find Freelens data: the home folder is unknown".to_owned();
+            notify_error(msg, window, cx);
+            return;
+        };
+        let load = Backend::global(cx).request(async move |pool| {
+            let found = tokio::task::spawn_blocking(move || freelens::sources(&dir))
+                .await
+                .context("Freelens reader panicked")??;
+            let mut summary = pool.import_sources(found.sources).await?;
+            summary.warnings.extend(found.warnings);
+            Ok(summary)
+        });
+        self.load_sources(load, window, cx);
+    }
+
     /// Load `sources` on top of the kubeconfig. Errors leave the contexts as they were.
     fn add_sources(&mut self, sources: Vec<Source>, window: &Window, cx: &Context<Self>) {
+        let load = Backend::global(cx).request(async move |pool| pool.add_sources(sources).await);
+        self.load_sources(load, window, cx);
+    }
+
+    /// Apply the result of loading more kubeconfigs and tell how many
+    /// contexts it added.
+    fn load_sources(
+        &mut self,
+        load: impl Future<Output = Result<KubeconfigSummary>> + 'static,
+        window: &Window,
+        cx: &Context<Self>,
+    ) {
         let before = match &self.contexts {
             Contexts::Loaded(list) => list.len(),
             _ => 0,
         };
-        let load = Backend::global(cx).request(async move |pool| pool.add_sources(sources).await);
         self.kubeconfig_task = cx.spawn_in(window, async move |this, cx| {
             let res = load.await;
             let _ = this.update_in(cx, |this, window, cx| {
