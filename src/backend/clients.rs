@@ -601,6 +601,14 @@ fn remember(
     for src in extra {
         let kc = match kubeconfig::read_source(&src) {
             Ok(kc) => kc,
+            // Imported folders may fill later (a synced ~/.kube before
+            // Docker Desktop writes its config): remember them quietly.
+            Err(e) if lenient && kubeconfig::is_empty_folder(&e) => {
+                if !next.contains(&src) {
+                    next.push(src);
+                }
+                continue;
+            }
             Err(e) if lenient => {
                 skipped.push(format!("{e:#}"));
                 continue;
@@ -658,12 +666,16 @@ contexts:
             .block_on(pool.import_sources(vec![
                 Source::Raw(MISSING_PLUGIN.into()),
                 Source::File(dir.join("missing.yaml")),
+                Source::Folder(dir.join("empty-kube")),
             ]))
             .unwrap();
         let names: Vec<_> = summary.contexts.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["ctx"]);
+        // The empty folder is no warning, but is remembered for later.
         assert_eq!(summary.warnings.len(), 1, "{:?}", summary.warnings);
         assert!(summary.warnings[0].contains("missing.yaml"));
+        let remembered = rt().block_on(pool.sources.lock()).clone();
+        assert!(remembered.contains(&Source::Folder(dir.join("empty-kube"))));
         assert_eq!(kubeconfig::folder_files(&pasted).unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }

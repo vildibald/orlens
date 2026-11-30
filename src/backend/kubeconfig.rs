@@ -77,6 +77,8 @@ fn assemble(
     let default = match default {
         Ok(kc) => Some(kc),
         Err(KubeconfigError::FindPath) => None,
+        // No ~/.kube/config (e.g. no Docker Desktop) is not worth a warning.
+        Err(e) if is_not_found(&e) => None,
         Err(e) => {
             warnings.push(format!(
                 "{:#}",
@@ -95,6 +97,9 @@ fn assemble(
     for src in extra {
         match read_source(src).and_then(|kc| merge(&raw, kc, src)) {
             Ok(merged) => raw = merged,
+            // A folder that is gone or empty (e.g. a synced ~/.kube without
+            // a config yet) just adds nothing.
+            Err(e) if is_empty_folder(&e) => {}
             Err(e) => warnings.push(format!("{e:#}")),
         }
     }
@@ -162,10 +167,39 @@ pub fn folder_files(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
     Ok(files)
 }
 
+/// A folder source with nothing to load: it is missing or holds no
+/// kubeconfig with contexts.
+#[derive(Debug)]
+pub struct EmptyFolder;
+
+impl std::fmt::Display for EmptyFolder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("no kubeconfig files with contexts found")
+    }
+}
+
+impl std::error::Error for EmptyFolder {}
+
+/// Whether `e` comes from a folder source with nothing to load.
+pub fn is_empty_folder(e: &anyhow::Error) -> bool {
+    e.chain().any(<dyn std::error::Error>::is::<EmptyFolder>)
+}
+
+/// Whether `e` is, or is caused by, a file that does not exist.
+fn is_not_found(e: &(dyn std::error::Error + 'static)) -> bool {
+    std::iter::successors(Some(e), |e| e.source()).any(|e| {
+        e.downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+    })
+}
+
 /// Merge every parseable kubeconfig directly in `dir`, in file-name order.
 /// Hidden files and files that are not kubeconfigs are skipped.
 fn read_folder(dir: &Path) -> Result<Kubeconfig> {
-    let files = folder_files(dir)?;
+    let files = match folder_files(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(EmptyFolder.into()),
+        res => res?,
+    };
     let mut merged: Option<Kubeconfig> = None;
     for kc in files
         .iter()
@@ -178,7 +212,7 @@ fn read_folder(dir: &Path) -> Result<Kubeconfig> {
             Some(m) => m.clone().merge(kc).unwrap_or(m),
         });
     }
-    merged.context("no kubeconfig files with contexts found")
+    merged.ok_or_else(|| EmptyFolder.into())
 }
 fn context_infos(kc: &Kubeconfig) -> Vec<ContextInfo> {
     kc.contexts
@@ -731,6 +765,30 @@ contexts:
             loaded.warnings[0].contains(&missing.display().to_string()),
             "{:?}",
             loaded.warnings
+        );
+    }
+
+    #[test]
+    fn missing_default_kubeconfig_and_empty_folders_are_silent() {
+        let dir = tmp_dir("silent");
+        let empty = dir.join("kube");
+        std::fs::create_dir_all(empty.join("cache")).unwrap();
+        let loaded = assemble(
+            Kubeconfig::read_from(dir.join("no-such-config")),
+            &[
+                Source::Folder(empty.clone()),
+                Source::Folder(dir.join("gone")),
+            ],
+            None,
+        );
+        assert_eq!(loaded.contexts.len(), 0);
+        assert_eq!(loaded.warnings, Vec::<String>::new());
+        // Picked by hand, an empty folder still says why nothing loaded.
+        let err = read_source(&Source::Folder(empty)).unwrap_err();
+        assert!(is_empty_folder(&err));
+        assert!(
+            format!("{err:#}").contains("no kubeconfig files"),
+            "{err:#}"
         );
     }
 

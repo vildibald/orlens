@@ -95,10 +95,21 @@ pub fn sources(dir: &Path) -> Result<Found> {
         };
         match src {
             Ok(src) => found.sources.push(src),
+            // The default kubeconfig location may simply not exist yet
+            // (e.g. no Docker Desktop); that is not worth a warning.
+            Err(_) if is_default_location(&path, home.as_deref()) => {}
             Err(e) => found.warnings.push(format!("{}: {e}", path.display())),
         }
     }
     Ok(found)
+}
+
+/// Whether `path` is `~/.kube` or `~/.kube/config`.
+fn is_default_location(path: &Path, home: Option<&Path>) -> bool {
+    home.is_some_and(|h| {
+        let kube = h.join(".kube");
+        path == kube || path == kube.join("config")
+    })
 }
 
 /// Parsed JSON at `path`; `None` if the file does not exist.
@@ -124,6 +135,21 @@ fn expand(path: &str, home: Option<&Path>) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_location_is_kube_folder_and_config() {
+        let home = Path::new("/home/u");
+        assert!(is_default_location(Path::new("/home/u/.kube"), Some(home)));
+        assert!(is_default_location(
+            Path::new("/home/u/.kube/config"),
+            Some(home)
+        ));
+        assert!(!is_default_location(
+            Path::new("/home/u/.kube/other"),
+            Some(home)
+        ));
+        assert!(!is_default_location(Path::new("/home/u/.kube"), None));
+    }
 
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("orlens-freelens-{name}-{}", std::process::id()));
