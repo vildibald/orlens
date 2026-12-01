@@ -172,6 +172,9 @@ pub struct AppShell {
     /// Frame-time HUD, enabled with `ORLENS_FPS=1`.
     show_fps: bool,
     pub full_object: FullObject,
+    /// (namespace, name) of the drawer's object, to find it again when it is
+    /// deleted and recreated under a new uid.
+    drawer_ident: Option<(String, String)>,
     full_object_task: Task<()>,
     /// Whether the drawer shows Secret values; reset whenever it changes row.
     pub reveal_secret: bool,
@@ -353,6 +356,7 @@ impl AppShell {
             pending_reveal: None,
             show_fps: std::env::var_os("ORLENS_FPS").is_some_and(|v| v != "0"),
             full_object: FullObject::Loading,
+            drawer_ident: None,
             full_object_task: Task::ready(()),
             reveal_secret: false,
             dock_open: layout.dock_open,
@@ -1337,11 +1341,28 @@ impl AppShell {
             // Row and selection counts in the top bar; a pending reveal
             // once the rows have arrived.
             cx.observe_in(t, window, |this, _, window, cx| {
+                this.follow_recreated(window, cx);
                 this.try_pending_reveal(window, cx);
                 cx.notify();
             }),
         ], Vec::new());
         self.try_pending_reveal(window, cx);
+    }
+
+    /// If the drawer's object was deleted and recreated under the same name,
+    /// show the new object instead of the stale manifest of the old one.
+    fn follow_recreated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(uid), Some((namespace, name))) = (&self.selected_row, &self.drawer_ident) else {
+            return;
+        };
+        if self.view.ident(uid, cx).is_some() {
+            return;
+        }
+        let Some(new) = self.view.find_uid(namespace, name, cx) else {
+            return;
+        };
+        self.view.select_uid(&new, cx);
+        self.open_drawer(new, window, cx);
     }
 
     /// Select the object an overview page asked for, once the view lists it.
@@ -1485,6 +1506,7 @@ impl AppShell {
             .active_context
             .as_ref()
             .and_then(|ctx| self.view.fetch_extra(&uid, ctx, cx));
+        self.drawer_ident = self.view.ident(&uid, cx);
         self.selected_row = Some(uid);
         self.full_object = FullObject::Loading;
         self.reveal_secret = false;
@@ -1558,6 +1580,7 @@ impl AppShell {
     /// Close the drawer and drop the fetched full object and its YAML.
     fn close_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.selected_row = None;
+        self.drawer_ident = None;
         self.full_object = FullObject::Loading;
         self.full_object_task = Task::ready(());
         self.reveal_secret = false;
