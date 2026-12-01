@@ -11,7 +11,8 @@ use std::collections::{HashMap, VecDeque};
 use indexmap::IndexMap;
 
 use crate::backend::metrics::{MetricsEvent, MetricsTarget, Usage};
-use crate::backend::store::{RowKey, Uid};
+use crate::backend::store::table::RowEvent;
+use crate::backend::store::{NodeRow, PodLimitsRow, RowKey, RowStore, Uid};
 
 /// Samples kept per row: about 10 minutes at the 15 s poll.
 pub const HISTORY: usize = 40;
@@ -150,6 +151,44 @@ pub fn fmt_mem(kib: u32) -> String {
     }
 }
 
+/// What pod usage is measured against: the pods' summed container limits,
+/// or, where a container has none, the allocatable of the pod's node.
+#[derive(Default)]
+pub struct Capacity {
+    limits: RowStore<PodLimitsRow>,
+    nodes: RowStore<NodeRow>,
+    /// Allocatable of `nodes` by node name.
+    by_node: HashMap<Box<str>, Usage>,
+}
+
+impl Capacity {
+    pub fn apply_limits(&mut self, events: Vec<RowEvent<PodLimitsRow>>) {
+        self.limits.apply(events);
+    }
+
+    pub fn apply_nodes(&mut self, events: Vec<RowEvent<NodeRow>>) {
+        self.nodes.apply(events);
+        self.by_node = self
+            .nodes
+            .rows()
+            .values()
+            .map(|n| (n.name.clone(), n.allocatable))
+            .collect();
+    }
+
+    /// The maximum for pod `uid` on `node`; `None` until its limits are
+    /// known. A resource with no limit gets the node's allocatable, or 0
+    /// (no percentage) if that is unknown too.
+    pub fn pod_max(&self, uid: &Uid, node: Option<&str>) -> Option<Usage> {
+        let l = self.limits.get(uid)?;
+        let alloc = node.and_then(|n| self.by_node.get(n)).copied();
+        Some(Usage {
+            cpu_m: l.cpu_m.or_else(|| alloc.map(|a| a.cpu_m)).unwrap_or(0),
+            mem_kib: l.mem_kib.or_else(|| alloc.map(|a| a.mem_kib)).unwrap_or(0),
+        })
+    }
+}
+
 /// `used` as a whole percentage of `total`; `None` if `total` is 0.
 pub fn percent(used: u32, total: u32) -> Option<u32> {
     (total > 0).then(|| {
@@ -282,5 +321,41 @@ mod tests {
         );
         assert_eq!(cell(Some(u(1000)), UsageCol::Mem, Some(alloc)), "1000Mi");
         assert_eq!(cell(Some(u(300)), UsageCol::Cpu, None), "300m");
+    }
+
+    fn limits_row(n: u128, cpu_m: Option<u32>, mem_kib: Option<u32>) -> PodLimitsRow {
+        PodLimitsRow {
+            uid: Uid::Uuid(n),
+            name: "p".into(),
+            namespace: "default".into(),
+            cpu_m,
+            mem_kib,
+        }
+    }
+
+    #[test]
+    fn pod_max_is_its_limits_or_else_the_nodes_allocatable() {
+        let mut caps = Capacity::default();
+        assert_eq!(caps.pod_max(&Uid::Uuid(1), Some("n1")), None);
+        caps.apply_limits(vec![RowEvent::Upsert(limits_row(1, Some(500), None))]);
+        // No node known: the unlimited memory gets no maximum.
+        let m = caps.pod_max(&Uid::Uuid(1), Some("n1")).unwrap();
+        assert_eq!((m.cpu_m, m.mem_kib), (500, 0));
+        let node = NodeRow {
+            uid: Uid::Uuid(9),
+            name: "n1".into(),
+            status: "Ready".into(),
+            roles: "".into(),
+            version: "".into(),
+            internal_ip: None,
+            created: 0,
+            allocatable: Usage {
+                cpu_m: 4000,
+                mem_kib: 8192,
+            },
+        };
+        caps.apply_nodes(vec![RowEvent::Upsert(node)]);
+        let m = caps.pod_max(&Uid::Uuid(1), Some("n1")).unwrap();
+        assert_eq!((m.cpu_m, m.mem_kib), (500, 8192));
     }
 }

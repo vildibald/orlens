@@ -17,9 +17,9 @@ pub mod watch;
 
 pub use rows::{
     ConfigMapRow, CrdRow, CronJobRow, DaemonSetRow, DeploymentRow, DynamicRow, EndpointSliceRow,
-    EventRow, HpaRow, IngressRow, JobRow, NamespaceRow, NetworkPolicyRow, NodeRow, PodRow, PvRow,
-    PvcRow, ReplicaSetRow, ResourceQuotaRow, Row, RowKey, SecretRow, ServiceRow, StatefulSetRow,
-    StorageClassRow, Uid,
+    EventRow, HpaRow, IngressRow, JobRow, NamespaceRow, NetworkPolicyRow, NodeRow, PodLimitsRow,
+    PodRow, PvRow, PvcRow, ReplicaSetRow, ResourceQuotaRow, Row, RowKey, SecretRow, ServiceRow,
+    StatefulSetRow, StorageClassRow, Uid,
 };
 pub use table::RowStore;
 pub use watch::{watch_dynamic, watch_rows, watch_rows_with};

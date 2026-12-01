@@ -51,6 +51,7 @@ mod config;
 mod dynamic;
 mod network;
 pub mod overview;
+mod pod_limits;
 mod storage;
 mod workloads;
 
@@ -60,6 +61,7 @@ pub use dynamic::{
     Cell, ColType, DynamicRow, PrinterColumn, printer_columns, table_columns, table_row_ids,
 };
 pub use network::{EndpointSliceRow, IngressRow, NetworkPolicyRow, ServiceRow};
+pub use pod_limits::PodLimitsRow;
 pub use storage::{PvRow, PvcRow, StorageClassRow};
 pub use workloads::{
     CronJobRow, DaemonSetRow, DeploymentRow, JobRow, ReplicaSetRow, StatefulSetRow,

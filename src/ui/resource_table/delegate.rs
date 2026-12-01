@@ -17,6 +17,7 @@ use super::model::{ClickMods, TableModel};
 use super::{TableRow, ViewSpec, now};
 use crate::backend::metrics::MetricsEvent;
 use crate::backend::store::table::RowEvent;
+use crate::backend::store::{NodeRow, PodLimitsRow};
 use crate::backend::{StreamGuard, bridge};
 use crate::ui::guard;
 use crate::ui::theme::tokens;
@@ -89,16 +90,32 @@ pub struct ResourceTableDelegate<R> {
     _guard: StreamGuard,
     /// The metrics poller, for kinds with usage columns.
     _metrics: Option<(Task<()>, StreamGuard)>,
+    /// The pod limits and node watches, for pods.
+    _caps: Vec<(Task<()>, StreamGuard)>,
     _events: Subscription,
 }
 
+/// The watches that tell a pods table what usage is a percentage of.
+pub struct CapacityStreams {
+    pub limits: (mpsc::Receiver<RowEvent<PodLimitsRow>>, StreamGuard),
+    pub nodes: (mpsc::Receiver<RowEvent<NodeRow>>, StreamGuard),
+}
+
+/// What feeds a table's usage columns: the metrics poller and the
+/// capacities their percentages are of.
+#[derive(Default)]
+pub struct UsageStreams {
+    pub metrics: Option<(mpsc::Receiver<MetricsEvent>, StreamGuard)>,
+    pub caps: Option<CapacityStreams>,
+}
+
 /// Build a table of `context`'s objects that applies `rx` (a watch
-/// stream) in frame-sized batches, and `metrics` (a metrics poller) to its
-/// usage columns. Dropping the entity stops both streams.
+/// stream) in frame-sized batches, and `usage` to its usage columns.
+/// Dropping the entity stops all streams.
 pub fn create<R: TableRow>(
     rx: mpsc::Receiver<RowEvent<R>>,
     guard: StreamGuard,
-    metrics: Option<(mpsc::Receiver<MetricsEvent>, StreamGuard)>,
+    usage: UsageStreams,
     spec: ViewSpec,
     context: &str,
     window: &mut Window,
@@ -111,6 +128,7 @@ pub fn create<R: TableRow>(
             m.prune();
             sync(table, cx);
         });
+        let UsageStreams { metrics, caps } = usage;
         let metrics = metrics.filter(|_| spec.usage.is_some()).map(|(rx, guard)| {
             let task = bridge::spawn_batched(cx, rx, |table: &mut TableState<_>, batch, cx| {
                 let m = &mut table.delegate_mut().model;
@@ -123,6 +141,23 @@ pub fn create<R: TableRow>(
             });
             (task, guard)
         });
+        let mut capacity = Vec::new();
+        if let Some(CapacityStreams {
+            limits: (limits, limits_guard),
+            nodes: (nodes, nodes_guard),
+        }) = caps
+        {
+            let task = bridge::spawn_batched(cx, limits, |table: &mut TableState<_>, batch, cx| {
+                table.delegate_mut().model.caps.apply_limits(batch);
+                cx.notify();
+            });
+            capacity.push((task, limits_guard));
+            let task = bridge::spawn_batched(cx, nodes, |table: &mut TableState<_>, batch, cx| {
+                table.delegate_mut().model.caps.apply_nodes(batch);
+                cx.notify();
+            });
+            capacity.push((task, nodes_guard));
+        }
         let events = cx.subscribe_self(on_table_event::<R>);
         let delegate = ResourceTableDelegate {
             model: TableModel::with_usage(spec.usage),
@@ -132,6 +167,7 @@ pub fn create<R: TableRow>(
             _task: task,
             _guard: guard,
             _metrics: metrics,
+            _caps: capacity,
             _events: events,
         };
         let mut state = TableState::new(delegate, window, cx)

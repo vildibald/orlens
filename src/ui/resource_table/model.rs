@@ -10,7 +10,7 @@ use gpui_kit::component::table::ColumnSort;
 use indexmap::IndexSet;
 
 use super::TableRow;
-use super::metrics::{self, MetricsState, UsageCol, UsageSpec};
+use super::metrics::{self, Capacity, MetricsState, UsageCol, UsageSpec};
 use crate::backend::store::{RowStore, Uid};
 
 /// Modifiers of a row click.
@@ -26,6 +26,8 @@ pub struct TableModel<R> {
     pub store: RowStore<R>,
     /// Usage history, for tables with usage columns.
     pub metrics: Option<MetricsState>,
+    /// What usage is a percentage of, for pods.
+    pub caps: Capacity,
     /// The usage columns, if the table has them.
     usage: Option<UsageSpec>,
     /// Store indices of the visible rows, in display order.
@@ -48,6 +50,7 @@ impl<R> Default for TableModel<R> {
         Self {
             store: RowStore::default(),
             metrics: None,
+            caps: Capacity::default(),
             usage: None,
             order: Vec::new(),
             query: String::new(),
@@ -88,7 +91,11 @@ impl<R: TableRow> TableModel<R> {
     /// Text of usage column `col` of `r`; `None` if `col` is not one.
     pub fn usage_text(&self, r: &R, col: usize) -> Option<String> {
         let which = self.usage?.col(col)?;
-        Some(metrics::cell(self.latest(r), which, r.allocatable()))
+        Some(metrics::cell(
+            self.latest(r),
+            which,
+            r.allocatable(&self.caps),
+        ))
     }
 
     /// Order of `a` and `b` by column `col`, ascending; rows without usage

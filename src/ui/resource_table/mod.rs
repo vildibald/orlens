@@ -38,7 +38,7 @@ use kube::{Api, Client, Resource};
 use super::theme::Tokens;
 use crate::backend::apply::{ApplyError, ApplyOpts, FIELD_MANAGER};
 use crate::backend::discovery::ApiResourceInfo;
-use crate::backend::metrics::{Usage, poll_metrics};
+use crate::backend::metrics::{MetricsTarget, Usage, poll_metrics};
 use crate::backend::store::details::{self, EventInfo, ObjectDetails};
 use crate::backend::store::rows::{self, PrinterColumn, qualified};
 use crate::backend::store::watch::dynamic_api;
@@ -50,7 +50,7 @@ use crate::backend::store::{
 };
 use crate::backend::{Backend, actions, store};
 pub use delegate::ResourceTable;
-use metrics::{MetricsStatus, UsageSpec};
+use metrics::{Capacity, MetricsStatus, UsageSpec};
 use model::contains_ci;
 
 /// Key/value data of a fetched config map or secret.
@@ -123,8 +123,9 @@ pub trait TableRow: RowKey {
     fn matches(&self, q: &str) -> bool {
         contains_ci(self.name(), q) || contains_ci(self.namespace(), q)
     }
-    /// Capacity that usage is shown as a percentage of (nodes).
-    fn allocatable(&self) -> Option<Usage> {
+    /// Capacity that usage is shown as a percentage of: a node's allocatable,
+    /// a pod's limits.
+    fn allocatable(&self, _caps: &Capacity) -> Option<Usage> {
         None
     }
 }
@@ -538,11 +539,25 @@ fn start_table<R: TypedRow>(
         let (ctx, ns) = (ctx.clone(), ns.clone());
         Backend::global(cx).stream(move |pool| poll_metrics(pool, ctx, u.target, ns))
     });
+    let caps = R::USAGE
+        .filter(|u| u.target == MetricsTarget::Pods)
+        .map(|_| {
+            let (limits_ctx, limits_ns) = (ctx.clone(), ns.clone());
+            let nodes_ctx = ctx.clone();
+            let backend = Backend::global(cx);
+            delegate::CapacityStreams {
+                limits: backend.stream(move |pool| {
+                    store::watch_rows::<store::PodLimitsRow>(pool, limits_ctx, limits_ns)
+                }),
+                nodes: backend
+                    .stream(move |pool| store::watch_rows::<NodeRow>(pool, nodes_ctx, None)),
+            }
+        });
     let (rx, guard) = Backend::global(cx).stream(move |pool| store::watch_rows::<R>(pool, ctx, ns));
     delegate::create(
         rx,
         guard,
-        metrics,
+        delegate::UsageStreams { metrics, caps },
         ViewSpec::typed::<R>(),
         context,
         window,
@@ -658,7 +673,16 @@ impl ResourceView {
                 Some(Backend::global(cx).stream(move |_| demo::demo_metrics(n, metrics_ns)));
             let spec = ViewSpec::typed::<PodRow>();
             return Self::Pods(delegate::create(
-                rx, guard, metrics, spec, context, window, cx,
+                rx,
+                guard,
+                delegate::UsageStreams {
+                    metrics,
+                    caps: None,
+                },
+                spec,
+                context,
+                window,
+                cx,
             ));
         }
         start_view(nav_id, context, namespace, window, cx)
@@ -679,7 +703,15 @@ impl ResourceView {
         let (ar, namespaced, cols) = (info.api_resource(), info.namespaced, cols.into());
         let (rx, guard) = Backend::global(cx)
             .stream(move |pool| store::watch_dynamic(pool, ctx, ns, ar, namespaced, cols));
-        Self::Dynamic(delegate::create(rx, guard, None, spec, context, window, cx))
+        Self::Dynamic(delegate::create(
+            rx,
+            guard,
+            delegate::UsageStreams::default(),
+            spec,
+            context,
+            window,
+            cx,
+        ))
     }
 
     pub fn set_query(&self, query: &str, cx: &mut App) {
@@ -861,7 +893,7 @@ impl ResourceView {
                 status: metrics.status.clone(),
                 error: metrics.error.clone(),
                 samples: metrics.series(uid),
-                allocatable: r.allocatable(),
+                allocatable: r.allocatable(&m.caps),
             })
         }, None)
     }

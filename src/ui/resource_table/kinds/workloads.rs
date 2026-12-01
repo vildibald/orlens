@@ -2,13 +2,13 @@ use std::cmp::Ordering;
 
 use gpui_kit::SharedString;
 
-use super::super::metrics::UsageSpec;
+use super::super::metrics::{Capacity, UsageSpec};
 use super::super::model::contains_ci;
 use super::super::{
     CellStyle, TableRow, TypedRow, ViewSpec, age, age_col, by_age, col, duration, name_col, ns_col,
     or_dash,
 };
-use crate::backend::metrics::MetricsTarget;
+use crate::backend::metrics::{MetricsTarget, Usage};
 use crate::backend::store::{
     CronJobRow, DaemonSetRow, DeploymentRow, JobRow, PodRow, ReplicaSetRow, StatefulSetRow,
 };
@@ -99,6 +99,10 @@ impl TableRow for PodRow {
             || contains_ci(&self.namespace, q)
             || contains_ci(&self.status, q)
             || self.node.as_deref().is_some_and(|n| contains_ci(n, q))
+    }
+
+    fn allocatable(&self, caps: &Capacity) -> Option<Usage> {
+        caps.pod_max(&self.uid, self.node.as_deref())
     }
 
     fn details(&self, _: &ViewSpec, now: i64) -> Vec<(SharedString, SharedString)> {

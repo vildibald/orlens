@@ -4,7 +4,7 @@ use gpui_kit::SharedString;
 use gpui_kit::component::table::Column;
 use gpui_kit::px;
 
-use super::super::metrics::UsageSpec;
+use super::super::metrics::{Capacity, UsageSpec};
 use super::super::model::contains_ci;
 use super::super::{
     CellStyle, TableRow, TypedRow, ViewSpec, age, age_col, by_age, col, name_col, ns_col, or_dash,
@@ -78,7 +78,7 @@ impl TableRow for NodeRow {
                 .is_some_and(|ip| contains_ci(ip, q))
     }
 
-    fn allocatable(&self) -> Option<Usage> {
+    fn allocatable(&self, _: &Capacity) -> Option<Usage> {
         Some(self.allocatable)
     }
 }
