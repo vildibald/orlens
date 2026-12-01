@@ -713,6 +713,7 @@ impl LogsView {
                     .size_full(),
                 )
                 .vertical_scrollbar(&self.scroll)
+                .horizontal_scrollbar(&self.scroll)
                 .into_any_element()
         };
         div()

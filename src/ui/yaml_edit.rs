@@ -60,6 +60,7 @@ fn yaml_editor(window: &mut Window, cx: &mut App) -> Entity<EditorState> {
         EditorState::new(window, cx)
             .language("yaml")
             .folding(true)
+            .soft_wrap(false)
             .line_number(true)
     })
 }
