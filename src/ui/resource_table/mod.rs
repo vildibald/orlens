@@ -923,6 +923,13 @@ pub fn status_color(t: &Tokens, status: &str) -> Hsla {
         "Pending" | "ContainerCreating" | "PodInitializing" | "Terminating" | "Unknown"
         | "Warning" => t.warning,
         s if s.starts_with("Ready,") => t.warning,
+        // An init container still running, as `Init:0/2`; `Init:Error` and the like are failures.
+        s if s
+            .strip_prefix("Init:")
+            .is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit())) =>
+        {
+            t.warning
+        }
         _ => t.danger,
     }
 }

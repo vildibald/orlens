@@ -18,7 +18,8 @@ k8s-openapi = { version = "0.29", features = ["latest"] }
 # Default features: client + rustls-tls with the ring provider (ring is already in the tree via gpui).
 # ws: `exec` into containers for the dock's shell tabs.
 # oidc: refresh expired id-tokens of legacy `auth-provider: oidc` kubeconfig users.
-kube = { version = "5.1", features = ["runtime", "ws", "oidc"] }
+# gzip: compressed list responses, which are large for Pods.
+kube = { version = "5.1", features = ["runtime", "ws", "oidc", "gzip"] }
 # Already in the tree; patterns of the custom sidebar sections in settings.toml.
 regex = "1"
 # Already in the tree; settings.toml (layout, island sizes, keymap).

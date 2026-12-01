@@ -543,9 +543,15 @@ impl ClientPool {
     }
 
     async fn version(&self, context: &str) -> Result<String> {
+        let started = std::time::Instant::now();
         let (generation, client) = self.client_entry(Some(context)).await?;
+        crate::backend::timing::log(format_args!("{context}: client built"), started);
+        let started = std::time::Instant::now();
         match client.apiserver_version().await {
-            Ok(v) => Ok(v.git_version),
+            Ok(v) => {
+                crate::backend::timing::log(format_args!("{context}: GET /version"), started);
+                Ok(v.git_version)
+            }
             Err(e) => {
                 let e = anyhow::Error::new(e);
                 if is_auth_failure(&e) {

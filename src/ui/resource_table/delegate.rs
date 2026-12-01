@@ -358,8 +358,10 @@ impl<R: TableRow> TableDelegate for ResourceTableDelegate<R> {
     }
 
     fn loading(&self, _: &App) -> bool {
-        // Before the first sync an error shows through `render_empty` instead.
-        !self.model.store.synced() && self.model.store.error().is_none()
+        // Before the first sync an error shows through `render_empty` instead; early pages show as rows.
+        !self.model.store.synced()
+            && self.model.store.error().is_none()
+            && self.model.store.rows().is_empty()
     }
 
     fn cell_label(&self, row_ix: usize, col_ix: usize, cx: &App) -> Option<SharedString> {

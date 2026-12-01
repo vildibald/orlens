@@ -161,6 +161,11 @@ pub struct AppShell {
     /// it stops its watches.
     pub overview: Option<OverviewPage>,
     overview_sub: Option<Subscription>,
+    /// What `overview` shows, so it can be kept in `warm_overviews` when left.
+    overview_key: Option<ViewKey>,
+    /// Recently shown overview pages, kept watching like `warm`, so returning to one
+    /// doesn't list everything again.
+    warm_overviews: WarmViews<(OverviewPage, Subscription)>,
     /// An object an overview page asked to show, selected once its view
     /// has loaded.
     pending_reveal: Option<PendingReveal>,
@@ -343,6 +348,8 @@ impl AppShell {
             dynamic_columns: HashMap::new(),
             overview: None,
             overview_sub: None,
+            overview_key: None,
+            warm_overviews: WarmViews::default(),
             pending_reveal: None,
             show_fps: std::env::var_os("ORLENS_FPS").is_some_and(|v| v != "0"),
             full_object: FullObject::Loading,
@@ -1198,8 +1205,13 @@ impl AppShell {
         }
         self.view_subs.clear();
         self.view_task = Task::ready(());
-        self.overview = None;
-        self.overview_sub = None;
+        if let (Some(key), Some(page), Some(sub)) = (
+            self.overview_key.take(),
+            self.overview.take(),
+            self.overview_sub.take(),
+        ) {
+            self.warm_overviews.put(key, (page, sub));
+        }
         let connected = matches!(self.active_conn(), Some(ConnState::Connected(_)));
         // Demo mode needs no cluster.
         let ctx = (connected || demo::demo_pods().is_some())
@@ -1223,11 +1235,14 @@ impl AppShell {
                 // Overview pages need a cluster, even in demo mode.
                 if self.active_context.is_some() {
                     let nav = self.nav_selected.clone();
-                    if let Some((page, sub)) =
-                        OverviewPage::start(&nav, &ctx, ns.as_deref(), window, cx)
-                    {
+                    let page = self
+                        .warm_overviews
+                        .take(&key)
+                        .or_else(|| OverviewPage::start(&nav, &ctx, ns.as_deref(), window, cx));
+                    if let Some((page, sub)) = page {
                         self.overview = Some(page);
                         self.overview_sub = Some(sub);
+                        self.overview_key = Some(key);
                     }
                 }
             } else {
@@ -1280,11 +1295,21 @@ impl AppShell {
     /// which `keep` is false, e.g. once their clients are replaced.
     fn forget_views(&mut self, keep: impl Fn(&str) -> bool) {
         self.warm.retain_contexts(&keep);
+        self.warm_overviews.retain_contexts(&keep);
         self.dynamic_columns.retain(|k, _| keep(&k.context));
         if self.view_key.as_ref().is_some_and(|k| !keep(&k.context)) {
             self.view = ResourceView::None;
             self.view_key = None;
             self.view_subs.clear();
+        }
+        if self
+            .overview_key
+            .as_ref()
+            .is_some_and(|k| !keep(&k.context))
+        {
+            self.overview = None;
+            self.overview_sub = None;
+            self.overview_key = None;
         }
     }
 

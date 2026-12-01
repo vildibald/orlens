@@ -21,6 +21,7 @@ use super::rows::{DynamicRow, PrinterColumn, table_columns, table_row_ids};
 use super::table::RowEvent;
 use crate::backend::ClientPool;
 use crate::backend::clients::is_auth_error;
+use crate::backend::timing;
 
 /// Ask for a Table; servers that can't render one send the plain list.
 const TABLE_ACCEPT: &str = "application/json;as=Table;v=v1;g=meta.k8s.io,application/json";
@@ -68,6 +69,35 @@ pub async fn fetch_columns(
     Ok(table_columns(&table).unwrap_or_default())
 }
 
+/// Turns the rows of a Table into rows of type `R`.
+pub trait TableConv<R>: Send {
+    /// Called with each Table before its rows. Watch events leave out the
+    /// column definitions, so keep the last ones seen.
+    fn table(&mut self, _table: &Value) {}
+
+    /// The row for one Table row, `None` if it has no uid.
+    fn row(&mut self, row: &Value, strings: &mut Interner) -> Option<R>;
+}
+
+impl<R, C: TableConv<R> + ?Sized> TableConv<R> for Box<C> {
+    fn table(&mut self, table: &Value) {
+        (**self).table(table);
+    }
+
+    fn row(&mut self, row: &Value, strings: &mut Interner) -> Option<R> {
+        (**self).row(row, strings)
+    }
+}
+
+/// The printer columns of a dynamic resource.
+struct Dynamic(Arc<[PrinterColumn]>);
+
+impl TableConv<DynamicRow> for Dynamic {
+    fn row(&mut self, row: &Value, strings: &mut Interner) -> Option<DynamicRow> {
+        DynamicRow::from_table_row(row, &self.0, strings)
+    }
+}
+
 /// Watch `ar` in `context` as Tables, keeping `cols` (from
 /// [`fetch_columns`]) of each row. Must be polled on the tokio runtime.
 /// Retries with backoff forever; drop the stream to stop.
@@ -79,11 +109,30 @@ pub fn watch_table(
     namespaced: bool,
     cols: Arc<[PrinterColumn]>,
 ) -> impl Stream<Item = RowEvent<DynamicRow>> + Send {
+    watch_conv(pool, context, namespace, ar, namespaced, move || {
+        Dynamic(cols.clone())
+    })
+}
+
+/// Like [`watch_table`], converting rows with the converter `make` builds
+/// for each client.
+pub fn watch_conv<R, C>(
+    pool: ClientPool,
+    context: String,
+    namespace: Option<String>,
+    ar: ApiResource,
+    namespaced: bool,
+    make: impl Fn() -> C + Clone + Send + 'static,
+) -> impl Stream<Item = RowEvent<R>> + Send
+where
+    R: Send + 'static,
+    C: TableConv<R> + 'static,
+{
     crate::backend::stats::counted_watch(pool.resilient(
         context,
         move |client| {
             let url = url(&ar, namespaced, namespace.as_deref());
-            with_client(client, url, cols.clone())
+            with_client(client, url, make())
         },
         RowEvent::Error,
     ))
@@ -91,15 +140,15 @@ pub fn watch_table(
 
 /// The list + watch loop on `client`; ends when `client` is no longer
 /// accepted.
-fn with_client(
+fn with_client<R: Send + 'static, C: TableConv<R> + 'static>(
     client: Client,
     url: String,
-    cols: Arc<[PrinterColumn]>,
-) -> impl Stream<Item = RowEvent<DynamicRow>> + Send {
+    conv: C,
+) -> impl Stream<Item = RowEvent<R>> + Send {
     let (tx, rx) = mpsc::channel(CHANNEL);
     let driver = async move {
-        let mut tx = tx;
-        run(&client, &url, &cols, &mut tx).await;
+        let (mut tx, mut conv) = (tx, conv);
+        run(&client, &url, &mut conv, &mut tx).await;
     };
     // The driver runs as part of the stream, so dropping it stops the loop.
     stream::select(
@@ -128,23 +177,37 @@ fn failed(e: &kube::Error) -> End {
     }
 }
 
-type Tx = mpsc::Sender<RowEvent<DynamicRow>>;
+type Tx<R> = mpsc::Sender<RowEvent<R>>;
 
 /// List then watch, forever, until the receiver is dropped or the
 /// credentials stop working.
-async fn run(client: &Client, url: &str, cols: &[PrinterColumn], tx: &mut Tx) {
+async fn run<R, C: TableConv<R>>(client: &Client, url: &str, conv: &mut C, tx: &mut Tx<R>) {
     let mut strings = Interner::default();
     let mut backoff = MIN_BACKOFF;
+    // Only the first list goes out page by page; a re-list replaces the rows at once.
+    let mut initial = true;
     loop {
-        let end = match list(client, url, cols, &mut strings).await {
-            Ok((rows, rv)) => {
-                if tx.send(RowEvent::Reset(rows)).await.is_err() {
+        let started = std::time::Instant::now();
+        let end = match list(client, url, conv, &mut strings, tx, initial).await {
+            Ok((rows, rv, paged)) => {
+                timing::log(format_args!("{url}: table list done"), started);
+                let ev = if paged {
+                    RowEvent::Page {
+                        rows,
+                        first: false,
+                        last: true,
+                    }
+                } else {
+                    RowEvent::Reset(rows)
+                };
+                if tx.send(ev).await.is_err() {
                     return;
                 }
+                initial = false;
                 backoff = MIN_BACKOFF;
-                watch(client, url, cols, rv, &mut strings, tx).await
+                watch(client, url, conv, rv, &mut strings, tx).await
             }
-            Err(e) => failed(&e),
+            Err(end) => end,
         };
         match end {
             End::Relist => {}
@@ -164,27 +227,36 @@ async fn run(client: &Client, url: &str, cols: &[PrinterColumn], tx: &mut Tx) {
     }
 }
 
-/// Every row, paginated, and the list's resource version.
-async fn list(
+/// The rows not yet sent, paginated, the list's resource version, and whether
+/// earlier pages went out as [`RowEvent::Page`]s (when `page_out`), so the
+/// table can paint before the list is complete.
+async fn list<R, C: TableConv<R>>(
     client: &Client,
     url: &str,
-    cols: &[PrinterColumn],
+    conv: &mut C,
     strings: &mut Interner,
-) -> kube::Result<(Vec<DynamicRow>, String)> {
+    tx: &mut Tx<R>,
+    page_out: bool,
+) -> Result<(Vec<R>, String, bool), End> {
+    let started = std::time::Instant::now();
     let mut rows = Vec::new();
     let mut token: Option<String> = None;
+    let mut paged = false;
     loop {
         let mut lp = ListParams::default().limit(PAGE_SIZE);
         if let Some(t) = &token {
             lp = lp.continue_token(t);
         }
-        let table: Value = client
-            .request(as_table(Request::new(url).list(&lp))?)
-            .await?;
+        let req = as_table(Request::new(url).list(&lp)).map_err(|e| failed(&e))?;
+        let table: Value = client.request(req).await.map_err(|e| failed(&e))?;
+        if token.is_none() {
+            timing::log(format_args!("{url}: first table page"), started);
+        }
+        conv.table(&table);
         rows.extend(
             table_rows(&table)
                 .iter()
-                .filter_map(|r| DynamicRow::from_table_row(r, cols, strings)),
+                .filter_map(|r| conv.row(r, strings)),
         );
         let meta = table.get("metadata");
         let field = |k: &str| {
@@ -195,20 +267,31 @@ async fn list(
         };
         token = field("continue");
         if token.is_none() {
-            return Ok((rows, field("resourceVersion").unwrap_or_default()));
+            return Ok((rows, field("resourceVersion").unwrap_or_default(), paged));
+        }
+        if page_out {
+            let ev = RowEvent::Page {
+                rows: std::mem::take(&mut rows),
+                first: !paged,
+                last: false,
+            };
+            if tx.send(ev).await.is_err() {
+                return Err(End::Closed);
+            }
+            paged = true;
         }
     }
 }
 
 /// Watch from `rv`, sending row changes, until the version expires, the
 /// receiver goes away or the watch fails. Resumes after server timeouts.
-async fn watch(
+async fn watch<R, C: TableConv<R>>(
     client: &Client,
     url: &str,
-    cols: &[PrinterColumn],
+    conv: &mut C,
     mut rv: String,
     strings: &mut Interner,
-    tx: &mut Tx,
+    tx: &mut Tx<R>,
 ) -> End {
     loop {
         let mut wp = WatchParams::default().timeout(WATCH_TIMEOUT_SECS);
@@ -232,12 +315,15 @@ async fn watch(
                 Ok(None) => break,
                 Err(e) => return failed(&e),
             };
-            let out: Vec<RowEvent<DynamicRow>> = match &ev {
-                WatchEvent::Added(t) | WatchEvent::Modified(t) => table_rows(t)
-                    .iter()
-                    .filter_map(|r| DynamicRow::from_table_row(r, cols, strings))
-                    .map(RowEvent::Upsert)
-                    .collect(),
+            let out: Vec<RowEvent<R>> = match &ev {
+                WatchEvent::Added(t) | WatchEvent::Modified(t) => {
+                    conv.table(t);
+                    table_rows(t)
+                        .iter()
+                        .filter_map(|r| conv.row(r, strings))
+                        .map(RowEvent::Upsert)
+                        .collect()
+                }
                 WatchEvent::Deleted(t) => table_rows(t)
                     .iter()
                     .filter_map(|r| table_row_ids(r).0)
@@ -344,7 +430,7 @@ mod tests {
         assert_eq!(cols.len(), all.len());
 
         let path = url(&ar, true, Some("default"));
-        let mut events = Box::pin(with_client(client.clone(), path, cols.into()));
+        let mut events = Box::pin(with_client(client.clone(), path, Dynamic(cols.into())));
         match timeout(WAIT, events.next()).await.unwrap().unwrap() {
             RowEvent::Reset(_) => {}
             _ => panic!("first event is the initial list"),

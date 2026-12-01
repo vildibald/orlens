@@ -8,10 +8,12 @@ use k8s_openapi::api::core::v1::Pod;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use k8s_openapi::serde::Serialize;
 use k8s_openapi::serde::de::DeserializeOwned;
+use k8s_openapi::serde_json::Value;
 use k8s_openapi::{ClusterResourceScope, NamespaceResourceScope};
 use kube::{Api, Client, Resource};
 
 use super::intern::Interner;
+use super::table_watch::TableConv;
 
 /// [`RowKey`] for a row type whose fields are named `uid`, `name` and
 /// `namespace`. `cluster` rows have no namespace field.
@@ -182,12 +184,20 @@ pub trait RowKey: Send + Sized + 'static {
     fn namespace(&self) -> &str;
 }
 
+/// Builds the converter of a [`Row`] from server-side Tables.
+pub type TableConvFactory<R> = fn() -> Box<dyn TableConv<R>>;
+
 /// A compact projection of a typed Kubernetes object.
 pub trait Row: RowKey {
     type Object: Object;
 
     /// Consume `obj`, keeping only displayed fields. `None` if it has no uid.
     fn from_object(obj: Self::Object, strings: &mut Interner) -> Option<Self>;
+
+    /// Builds a converter from server-side Tables, for kinds whose displayed fields they
+    /// carry. The API server then sends a few cells and the metadata of each object, not
+    /// the whole object, which is much smaller for pods.
+    const TABLE: Option<TableConvFactory<Self>> = None;
 }
 
 /// Unix seconds of the object's creation, 0 if unknown.
@@ -251,6 +261,8 @@ pub struct PodRow {
 impl Row for PodRow {
     type Object = Pod;
 
+    const TABLE: Option<TableConvFactory<Self>> = Some(|| Box::<PodTable>::default());
+
     fn from_object(pod: Pod, strings: &mut Interner) -> Option<Self> {
         let meta = &pod.metadata;
         let uid = Uid::from_meta(meta)?;
@@ -296,6 +308,97 @@ impl Row for PodRow {
 }
 
 row_ids!(PodRow);
+
+/// Positions of the cells of a pod Table that [`PodRow`] shows.
+#[derive(Clone, Copy)]
+struct PodCols {
+    ready: usize,
+    status: usize,
+    restarts: usize,
+    ip: usize,
+    node: usize,
+}
+
+impl PodCols {
+    /// kubectl's order, for a Table whose column definitions were not seen.
+    const STANDARD: Self = Self {
+        ready: 1,
+        status: 2,
+        restarts: 3,
+        ip: 5,
+        node: 6,
+    };
+
+    fn parse(defs: &[Value]) -> Self {
+        let find = |name: &str, default: usize| {
+            defs.iter()
+                .position(|d| d.get("name").and_then(Value::as_str) == Some(name))
+                .unwrap_or(default)
+        };
+        let d = Self::STANDARD;
+        Self {
+            ready: find("Ready", d.ready),
+            status: find("Status", d.status),
+            restarts: find("Restarts", d.restarts),
+            ip: find("IP", d.ip),
+            node: find("Node", d.node),
+        }
+    }
+}
+
+/// [`PodRow`]s from the rows of a pod Table: its cells and the metadata of the pod.
+pub struct PodTable(PodCols);
+
+impl Default for PodTable {
+    fn default() -> Self {
+        Self(PodCols::STANDARD)
+    }
+}
+
+impl TableConv<PodRow> for PodTable {
+    fn table(&mut self, table: &Value) {
+        if let Some(defs) = table.get("columnDefinitions").and_then(Value::as_array) {
+            self.0 = PodCols::parse(defs);
+        }
+    }
+
+    fn row(&mut self, row: &Value, strings: &mut Interner) -> Option<PodRow> {
+        use k8s_openapi::serde::Deserialize as _;
+        let meta = ObjectMeta::deserialize(row.get("object")?.get("metadata")?).ok()?;
+        let cells = row.get("cells").and_then(Value::as_array)?;
+        let text = |i: usize| cells.get(i).and_then(Value::as_str);
+        let (ready, containers) = text(self.0.ready)
+            .and_then(|r| r.split_once('/'))
+            .map_or((0, 0), |(r, c)| {
+                (r.parse().unwrap_or(0), c.parse().unwrap_or(0))
+            });
+        // `3` or, with the time of the last one, `3 (5m ago)`.
+        let restarts = cells.get(self.0.restarts).map_or(0, |v| {
+            v.as_u64()
+                .or_else(|| {
+                    v.as_str()
+                        .and_then(|s| s.split(' ').next())
+                        .and_then(|n| n.parse().ok())
+                })
+                .unwrap_or(0)
+        });
+        Some(PodRow {
+            uid: Uid::from_meta(&meta)?,
+            name: name(&meta),
+            namespace: namespace(&meta, strings),
+            node: text(self.0.node)
+                .filter(|n| *n != "<none>")
+                .map(|n| strings.intern(n)),
+            status: strings.intern(text(self.0.status).unwrap_or("Unknown")),
+            ready,
+            containers,
+            restarts: u32::try_from(restarts).unwrap_or(u32::MAX),
+            created: created(&meta),
+            ip: text(self.0.ip).and_then(|ip| ip.parse().ok()),
+            owner_kind: owner_kind(&meta, strings),
+        })
+    }
+}
 
 #[cfg(test)]
 pub mod test_support {
@@ -409,6 +512,50 @@ mod tests {
         assert!(matches!(u, Uid::Uuid(_)));
         assert_eq!(format!("{u:?}"), "0f8b3c2a1d4e4f5a9b6c7d8e9fa0b1c2");
         assert_eq!(Uid::parse("abc"), Uid::Other("abc".into()));
+    }
+
+    #[test]
+    fn pod_table_rows_become_pod_rows() {
+        use k8s_openapi::serde_json::json;
+        let table = json!({
+            "kind": "Table",
+            "columnDefinitions": [
+                {"name": "Name"}, {"name": "Ready"}, {"name": "Status"}, {"name": "Restarts"},
+                {"name": "Age"}, {"name": "IP"}, {"name": "Node"}
+            ],
+        });
+        let row = |restarts: Value, node: &str| {
+            json!({
+                "cells": ["web-1", "1/2", "CrashLoopBackOff", restarts, "5d", "10.0.0.7", node],
+                "object": {"metadata": {
+                    "name": "web-1", "namespace": "shop",
+                    "uid": "0f8b3c2a-1d4e-4f5a-9b6c-7d8e9fa0b1c2",
+                    "creationTimestamp": "2024-01-01T00:00:00Z",
+                    "ownerReferences": [{
+                        "apiVersion": "apps/v1", "kind": "ReplicaSet", "name": "web",
+                        "uid": "x", "controller": true
+                    }],
+                }},
+            })
+        };
+        let mut conv = PodTable::default();
+        let mut s = Interner::default();
+        conv.table(&table);
+        let r = conv
+            .row(&row(json!("3 (5m ago)"), "node-a"), &mut s)
+            .unwrap();
+        assert_eq!(
+            (&*r.name, &*r.namespace, &*r.status),
+            ("web-1", "shop", "CrashLoopBackOff")
+        );
+        assert_eq!((r.ready, r.containers, r.restarts), (1, 2, 3));
+        assert_eq!(r.node.as_deref(), Some("node-a"));
+        assert_eq!(r.ip, Some("10.0.0.7".parse().unwrap()));
+        assert_eq!(r.created, 1_704_067_200);
+        assert_eq!(r.owner_kind.as_deref(), Some("ReplicaSet"));
+
+        let r = conv.row(&row(json!(0), "<none>"), &mut s).unwrap();
+        assert_eq!((r.restarts, r.node), (0, None));
     }
 
     #[test]

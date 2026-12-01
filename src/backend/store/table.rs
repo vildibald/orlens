@@ -9,6 +9,13 @@ use super::rows::{RowKey, Uid};
 pub enum RowEvent<R> {
     /// The full set after an initial list or a re-list; replaces everything.
     Reset(Vec<R>),
+    /// A slice of the very first list, sent while it is still loading so the table can paint early.
+    /// `first` drops what the store held; `last` completes the sync.
+    Page {
+        rows: Vec<R>,
+        first: bool,
+        last: bool,
+    },
     Upsert(R),
     Remove(Uid),
     /// A watch error; the watcher retries with backoff.
@@ -45,6 +52,18 @@ impl<R: RowKey> RowStore<R> {
                     self.rows = rows.into_iter().map(|r| (r.uid().clone(), r)).collect();
                     self.rows.shrink_to_fit();
                     self.synced = true;
+                    self.error = None;
+                }
+                RowEvent::Page { rows, first, last } => {
+                    if first {
+                        self.rows.clear();
+                    }
+                    self.rows
+                        .extend(rows.into_iter().map(|r| (r.uid().clone(), r)));
+                    if last {
+                        self.rows.shrink_to_fit();
+                        self.synced = true;
+                    }
                     self.error = None;
                 }
                 RowEvent::Upsert(r) => {
@@ -104,6 +123,26 @@ mod tests {
         assert_eq!(s.rows().len(), 2);
         assert_eq!(&*s.get(&Uid::Uuid(2)).unwrap().name, "a2");
         assert!(s.get(&Uid::Uuid(3)).is_none());
+    }
+
+    #[test]
+    fn pages_fill_the_store_before_it_is_synced() {
+        let mut s = RowStore::default();
+        s.apply([RowEvent::Upsert(pod_row(9, "stale"))]);
+        s.apply([RowEvent::Page {
+            rows: vec![pod_row(1, "a")],
+            first: true,
+            last: false,
+        }]);
+        assert!(!s.synced());
+        assert_eq!(s.rows().len(), 1);
+        s.apply([RowEvent::Page {
+            rows: vec![pod_row(2, "b")],
+            first: false,
+            last: true,
+        }]);
+        assert!(s.synced());
+        assert_eq!(s.rows().len(), 2);
     }
 
     #[test]

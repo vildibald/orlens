@@ -14,6 +14,7 @@ use super::rows::{DynamicRow, PrinterColumn, Row, Uid};
 use super::table::RowEvent;
 use crate::backend::ClientPool;
 use crate::backend::clients::until_auth_failure;
+use crate::backend::timing;
 
 /// Page size for the initial list; keeps peak memory of a re-list bounded.
 const PAGE_SIZE: u32 = 500;
@@ -38,6 +39,12 @@ pub fn watch_rows_with<R: Row>(
     namespace: Option<String>,
     fields: Option<&'static str>,
 ) -> impl Stream<Item = RowEvent<R>> + Send {
+    if let (Some(make), None) = (R::TABLE, fields) {
+        let ar = ApiResource::erase::<R::Object>(&());
+        let namespaced = super::rows::namespaced::<R::Object>();
+        return super::table_watch::watch_conv(pool, context, namespace, ar, namespaced, make)
+            .left_stream();
+    }
     watch_with(
         pool,
         context,
@@ -45,6 +52,7 @@ pub fn watch_rows_with<R: Row>(
         fields,
         R::from_object,
     )
+    .right_stream()
 }
 
 /// Like [`watch_rows`], for any resource `ar`, projected onto `cols`: as
@@ -100,7 +108,10 @@ where
     crate::backend::stats::counted_watch(pool.resilient(
         context,
         move |client| {
-            let mut cfg = watcher::Config::default().page_size(PAGE_SIZE);
+            // `Any` lists from the API server's watch cache instead of a quorum read from etcd.
+            let mut cfg = watcher::Config::default()
+                .page_size(PAGE_SIZE)
+                .list_semantic(watcher::ListSemantic::Any);
             if let Some(fields) = fields {
                 cfg = cfg.fields(fields);
             }
@@ -111,7 +122,8 @@ where
     ))
 }
 
-/// Convert raw watcher events, buffering the initial list into one `Reset`.
+/// Convert raw watcher events. The first list goes out in `PAGE_SIZE` slices so the table paints
+/// after one round trip; a re-list is buffered into one `Reset` so the table doesn't shrink first.
 fn rows<K: Resource, R>(
     events: impl Stream<Item = Result<watcher::Event<K>, watcher::Error>> + Send,
     mut convert: impl FnMut(K, &mut Interner) -> Option<R> + Send,
@@ -121,17 +133,53 @@ where
 {
     let mut strings = Interner::default();
     let mut init: Vec<R> = Vec::new();
+    let mut initial = true;
+    let mut paged = false;
+    let kind = std::any::type_name::<R>();
+    let mut started = std::time::Instant::now();
+    let mut seen = 0_usize;
     events.filter_map(move |ev| {
         let out = match ev {
             Ok(watcher::Event::Init) => {
                 init.clear();
+                started = std::time::Instant::now();
+                seen = 0;
                 None
             }
             Ok(watcher::Event::InitApply(o)) => {
+                if seen == 0 {
+                    timing::log(format_args!("{kind}: first object"), started);
+                }
+                seen += 1;
                 init.extend(convert(o, &mut strings));
-                None
+                if initial && init.len() >= PAGE_SIZE as usize {
+                    let first = !paged;
+                    paged = true;
+                    Some(RowEvent::Page {
+                        rows: std::mem::take(&mut init),
+                        first,
+                        last: false,
+                    })
+                } else {
+                    None
+                }
             }
-            Ok(watcher::Event::InitDone) => Some(RowEvent::Reset(std::mem::take(&mut init))),
+            Ok(watcher::Event::InitDone) => {
+                timing::log(format_args!("{kind}: list done, {seen} objects"), started);
+                let rows = std::mem::take(&mut init);
+                let out = if paged {
+                    RowEvent::Page {
+                        rows,
+                        first: false,
+                        last: true,
+                    }
+                } else {
+                    RowEvent::Reset(rows)
+                };
+                initial = false;
+                paged = false;
+                Some(out)
+            }
             Ok(watcher::Event::Apply(o)) => convert(o, &mut strings).map(RowEvent::Upsert),
             Ok(watcher::Event::Delete(o)) => o
                 .meta()
@@ -165,6 +213,27 @@ mod tests {
     use k8s_openapi::serde_json::json;
     use kube::api::GroupVersionKind;
     use watcher::Event;
+
+    #[test]
+    fn a_long_first_list_is_paged_and_a_relist_is_not() {
+        let n = PAGE_SIZE as usize;
+        let mut evs = vec![Ok(Event::Init)];
+        evs.extend((0..=n).map(|i| Ok(Event::InitApply(fat_pod(i, 1, 1)))));
+        evs.push(Ok(Event::InitDone));
+        evs.push(Ok(Event::Init));
+        evs.extend((0..=n).map(|i| Ok(Event::InitApply(fat_pod(i, 1, 1)))));
+        evs.push(Ok(Event::InitDone));
+        let out: Vec<RowEvent<PodRow>> =
+            block_on(rows(stream::iter(evs), PodRow::from_object).collect());
+        assert_eq!(out.len(), 3);
+        assert!(
+            matches!(&out[0], RowEvent::Page { rows, first: true, last: false } if rows.len() == n)
+        );
+        assert!(
+            matches!(&out[1], RowEvent::Page { rows, first: false, last: true } if rows.len() == 1)
+        );
+        assert!(matches!(&out[2], RowEvent::Reset(v) if v.len() == n + 1));
+    }
 
     #[test]
     fn initial_list_becomes_one_reset() {
