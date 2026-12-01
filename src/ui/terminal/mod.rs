@@ -22,6 +22,7 @@ use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::{Config, TermMode};
 use alacritty_terminal::vte::ansi::Processor;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -477,6 +478,28 @@ impl TerminalView {
         }
     }
 
+    /// Copy the selection, then drop it. The output isn't editable, so
+    /// there is nothing to remove.
+    fn cut(&mut self, cx: &mut Context<Self>) {
+        self.copy(cx);
+        self.term.selection = None;
+        cx.notify();
+    }
+
+    /// Select the whole history and screen.
+    fn select_all(&mut self, cx: &mut Context<Self>) {
+        let grid = self.term.grid();
+        let start = GridPoint::new(grid.topmost_line(), Column(0));
+        let end = GridPoint::new(
+            grid.bottommost_line(),
+            Column(grid.columns().saturating_sub(1)),
+        );
+        let mut sel = Selection::new(SelectionType::Simple, start, Side::Left);
+        sel.update(end, Side::Right);
+        self.term.selection = Some(sel);
+        cx.notify();
+    }
+
     fn paste(&mut self, cx: &mut Context<Self>) {
         let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) else {
             return;
@@ -488,14 +511,24 @@ impl TerminalView {
     fn on_key(&mut self, ev: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let ks = &ev.keystroke;
         let m = &ks.modifiers;
-        let (copy, paste) = if cfg!(target_os = "macos") {
-            (m.platform && ks.key == "c", m.platform && ks.key == "v")
+        let (copy, paste, select_all) = if cfg!(target_os = "macos") {
+            (
+                m.platform && ks.key == "c",
+                m.platform && ks.key == "v",
+                m.platform && ks.key == "a",
+            )
         } else {
             (
                 m.control && m.shift && ks.key == "c",
                 (m.control && m.shift && ks.key == "v") || (m.shift && ks.key == "insert"),
+                m.control && m.shift && ks.key == "a",
             )
         };
+        if select_all {
+            cx.stop_propagation();
+            self.select_all(cx);
+            return;
+        }
         if copy || paste {
             cx.stop_propagation();
             if copy {
@@ -695,6 +728,11 @@ impl Render for TerminalView {
         let bounds = self.bounds.clone();
         let size = self.size;
         let entity = cx.entity().downgrade();
+        let menu_view = entity.clone();
+        let has_selection = self
+            .term
+            .selection_to_string()
+            .is_some_and(|s| !s.is_empty());
         let grid = canvas(
             move |b, _, cx| {
                 bounds.set(b);
@@ -730,7 +768,29 @@ impl Render for TerminalView {
                 .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
                 .on_mouse_move(cx.listener(Self::on_mouse_move))
                 .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _, window, cx| this.focus.focus(window, cx)),
+                )
                 .on_scroll(cx.listener(Self::on_scroll))
+                .context_menu(move |menu, _, _| {
+                    let item =
+                        |label: &'static str,
+                         enabled: bool,
+                         op: fn(&mut Self, &mut Context<Self>)| {
+                            let view = menu_view.clone();
+                            PopupMenuItem::new(label).disabled(!enabled).on_click(
+                                move |_, _, cx| {
+                                    view.update(cx, op).ok();
+                                },
+                            )
+                        };
+                    menu.item(item("Select All", true, Self::select_all))
+                        .separator()
+                        .item(item("Cut", has_selection, Self::cut))
+                        .item(item("Copy", has_selection, |this, cx| this.copy(cx)))
+                        .item(item("Paste", true, Self::paste))
+                })
                 .child(grid),
         )
     }
