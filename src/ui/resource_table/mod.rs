@@ -3,7 +3,8 @@
 //!
 //! Each [`ResourceView`] variant owns a table entity, which owns its watch
 //! (task + stream guard); dropping it, e.g. on a view, namespace or context
-//! switch, stops the watch on the backend.
+//! switch, stops the watch on the backend. The last few are kept alive in
+//! [`warm::WarmViews`].
 //!
 //! [`RowStore`]: crate::backend::store::RowStore
 
@@ -11,6 +12,7 @@ pub mod delegate;
 mod kinds;
 pub mod metrics;
 pub mod model;
+pub mod warm;
 
 use std::cmp::Ordering;
 use std::fmt;

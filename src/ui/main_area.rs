@@ -31,9 +31,8 @@ use crate::ui::guard;
 pub const ALL_NAMESPACES: &str = "All namespaces";
 
 pub fn render(shell: &AppShell, cx: &Context<AppShell>) -> Div {
-    if shell.contexts_list.open
+    if shell.contexts_view_shown()
         && let Contexts::Loaded(list) = &shell.contexts
-        && !list.is_empty()
     {
         return clusters::view(shell, list, cx);
     }

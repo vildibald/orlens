@@ -36,6 +36,8 @@ use crate::ui::kubeconfig_manager::KubeconfigManager;
 use crate::ui::logs::LogTab;
 use crate::ui::overview::{OverviewEvent, OverviewPage};
 use crate::ui::port_forwards::{self, PortForward};
+use crate::backend::store::rows::PrinterColumn;
+use crate::ui::resource_table::warm::{ViewKey, WarmViews};
 use crate::ui::resource_table::{Extra, ResourceView, builtin_nav, each_table, nav_namespaced};
 use crate::ui::terminal::ShellTab;
 use crate::ui::yaml_edit::{YamlEditTab, YamlTab};
@@ -148,6 +150,13 @@ pub struct AppShell {
     pub view: ResourceView,
     /// Subscriptions to `view`'s table, replaced with it.
     view_subs: Vec<Subscription>,
+    /// What `view` shows, so it can be kept in `warm` when left.
+    view_key: Option<ViewKey>,
+    /// Recently shown views, still watching, so going back is instant.
+    warm: WarmViews,
+    /// Columns of discovered resources' views, so a view that left `warm`
+    /// starts without looking them up again.
+    dynamic_columns: HashMap<ViewKey, Vec<PrinterColumn>>,
     /// The Workloads Overview or Cluster page, when one is open; dropping
     /// it stops its watches.
     pub overview: Option<OverviewPage>,
@@ -262,6 +271,7 @@ pub enum ApiResources {
 }
 
 impl AppShell {
+    #[allow(clippy::too_many_lines)]
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search =
             cx.new(|cx| InputState::new(window, cx).placeholder(filter_placeholder("Pods")));
@@ -328,6 +338,9 @@ impl AppShell {
             selected_row: None,
             view: ResourceView::None,
             view_subs: Vec::new(),
+            view_key: None,
+            warm: WarmViews::default(),
+            dynamic_columns: HashMap::new(),
             overview: None,
             overview_sub: None,
             pending_reveal: None,
@@ -438,8 +451,9 @@ impl AppShell {
         // the list open; the first load closes it on the current context.
         let list_open = self.contexts_list.open && keep.is_some();
         let target = keep.or_else(|| summary.current.map(Into::into));
-        // Clients were rebuilt, so every old status is stale.
+        // Clients were rebuilt, so every old status and watch is stale.
         self.conn.clear();
+        self.forget_views(|_| false);
         self.context_select.update(cx, |s, cx| {
             s.set_items(SearchableVec::new(names), window, cx);
         });
@@ -458,6 +472,7 @@ impl AppShell {
         self.close_logs(|_| false, cx);
         self.close_shells(|_| false, cx);
         self.saved_views.clear();
+        self.forget_views(|_| false);
         self.deactivate(window, cx);
     }
 
@@ -788,6 +803,7 @@ impl AppShell {
             let _ = invalidate.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 if this.active_context.as_ref() == Some(&name) {
+                    this.forget_views(|c| c != name.as_ref());
                     this.switch_context(name, window, cx);
                 }
             });
@@ -815,6 +831,7 @@ impl AppShell {
         self.close_shells(keep, cx);
         self.port_forwards.retain(|p| keep(&p.spec.context));
         self.saved_views.remove(name);
+        self.forget_views(keep);
         if self.active_context.as_ref() == Some(name) {
             self.deactivate(window, cx);
             self.contexts_list.open = true;
@@ -1169,10 +1186,16 @@ impl AppShell {
     }
 
     /// (Re)start the watch for the current nav item, context and namespace.
-    /// The previous watch is dropped first, so only the open view is watched.
+    /// The previous view is kept in `warm`, and a view kept there is shown
+    /// again instead of starting a new watch.
     pub fn restart_watch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.clear_selection(window, cx);
-        self.view = ResourceView::None;
+        let view = std::mem::take(&mut self.view);
+        if let Some(key) = self.view_key.take()
+            && !matches!(view, ResourceView::None)
+        {
+            self.warm.put(key, view);
+        }
         self.view_subs.clear();
         self.view_task = Task::ready(());
         self.overview = None;
@@ -1183,11 +1206,18 @@ impl AppShell {
             .then(|| self.active_context.clone().unwrap_or_default());
         if let Some(ctx) = ctx {
             let ns = self.namespace.clone().filter(|_| self.view_namespaced());
-            if self.nav_selected.starts_with(API_NAV_PREFIX) {
+            let key = ViewKey {
+                context: ctx.to_string(),
+                nav: self.nav_selected.to_string(),
+                namespace: ns.clone(),
+            };
+            if let Some(view) = self.warm.take(&key) {
+                self.set_view(key, view, window, cx);
+            } else if self.nav_selected.starts_with(API_NAV_PREFIX) {
                 // Until discovery has loaded (or if the cluster doesn't serve
                 // the resource) there is nothing to show.
                 if let Some(info) = self.selected_api_resource().cloned() {
-                    self.start_dynamic_view(info, ctx.to_string(), ns, window, cx);
+                    self.start_dynamic_view(key, info, window, cx);
                 }
             } else if OverviewPage::is_page(&self.nav_selected) {
                 // Overview pages need a cluster, even in demo mode.
@@ -1202,25 +1232,30 @@ impl AppShell {
                 }
             } else {
                 let view = ResourceView::start(&self.nav_selected, &ctx, ns.as_deref(), window, cx);
-                self.set_view(view, window, cx);
+                self.set_view(key, view, window, cx);
             }
         }
         cx.notify();
     }
 
     /// Read the extra columns of `info` (CRD printer columns, or the server's
-    /// Table columns), then start its table.
+    /// Table columns), unless known from before, then start its table.
     /// Superseded by the next [`Self::restart_watch`], which drops the task.
     fn start_dynamic_view(
         &mut self,
+        key: ViewKey,
         info: ApiResourceInfo,
-        ctx: String,
-        ns: Option<String>,
-        window: &Window,
-        cx: &Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) {
+        if let Some(cols) = self.dynamic_columns.get(&key).cloned() {
+            let (ctx, ns) = (&key.context, key.namespace.as_deref());
+            let view = ResourceView::start_dynamic(&info, cols, ctx, ns, window, cx);
+            self.set_view(key, view, window, cx);
+            return;
+        }
         let lookup = {
-            let (ctx, info, ns) = (ctx.clone(), info.clone(), ns.clone());
+            let (ctx, info, ns) = (key.context.clone(), info.clone(), key.namespace.clone());
             Backend::global(cx).request(async move |pool| {
                 let client = pool.client(Some(&ctx)).await?;
                 Ok(discovery::printer_columns(client, &info, ns.as_deref()).await)
@@ -1229,17 +1264,41 @@ impl AppShell {
         self.view_task = cx.spawn_in(window, async move |this, cx| {
             let cols = lookup.await.unwrap_or_default();
             let _ = this.update_in(cx, |this, window, cx| {
-                let view =
-                    ResourceView::start_dynamic(&info, cols, &ctx, ns.as_deref(), window, cx);
-                this.set_view(view, window, cx);
+                // Empty columns may be a failed lookup: try again next time.
+                if !cols.is_empty() {
+                    this.dynamic_columns.insert(key.clone(), cols.clone());
+                }
+                let (ctx, ns) = (&key.context, key.namespace.as_deref());
+                let view = ResourceView::start_dynamic(&info, cols, ctx, ns, window, cx);
+                this.set_view(key, view, window, cx);
                 cx.notify();
             });
         });
     }
 
-    /// Show `view`, applying the current filter and following its cursor.
-    fn set_view(&mut self, view: ResourceView, window: &mut Window, cx: &mut Context<Self>) {
+    /// Drop the views, warm or shown, and the known columns of contexts for
+    /// which `keep` is false, e.g. once their clients are replaced.
+    fn forget_views(&mut self, keep: impl Fn(&str) -> bool) {
+        self.warm.retain_contexts(&keep);
+        self.dynamic_columns.retain(|k, _| keep(&k.context));
+        if self.view_key.as_ref().is_some_and(|k| !keep(&k.context)) {
+            self.view = ResourceView::None;
+            self.view_key = None;
+            self.view_subs.clear();
+        }
+    }
+
+    /// Show `view` of `key`, applying the current filter and following its
+    /// cursor.
+    fn set_view(
+        &mut self,
+        key: ViewKey,
+        view: ResourceView,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.view = view;
+        self.view_key = Some(key);
         let query = self.search.read(cx).value().to_string();
         self.view.set_query(&query, cx);
         self.view_subs = each_table!(&self.view, t => vec![
@@ -1721,6 +1780,12 @@ impl AppShell {
         });
     }
 
+    /// Whether the main pane shows the contexts list, which has no
+    /// resources nor dock to go with it.
+    pub fn contexts_view_shown(&self) -> bool {
+        self.contexts_list.open && matches!(&self.contexts, Contexts::Loaded(l) if !l.is_empty())
+    }
+
     /// The main area, the details drawer to its right, and the dock below.
     fn right_column(&self, cx: &Context<Self>) -> AnyElement {
         let t = tokens(cx);
@@ -1742,7 +1807,9 @@ impl AppShell {
                 this.child(drawer.w(drawer_width).flex_shrink_0().h_full())
             });
 
-        if self.dock_open {
+        if self.contexts_view_shown() {
+            work_area.into_any_element()
+        } else if self.dock_open {
             v_resizable("main-dock")
                 .with_state(&self.dock_split)
                 .on_resize(|state, _, cx| {
@@ -1797,7 +1864,9 @@ impl Render for AppShell {
                     .child(hotbar::render(self, cx).w(px(48.)).h_full().flex_shrink_0())
                     // `min_w_0`: otherwise the split is at least as wide as its
                     // content (e.g. all table columns) and runs off the window.
-                    .child(
+                    .child(if self.contexts_view_shown() {
+                        div().flex_1().min_w_0().h_full().child(right_column)
+                    } else {
                         div().flex_1().min_w_0().h_full().child(
                             h_resizable("sidebar-main")
                                 .with_state(&self.sidebar_split)
@@ -1828,8 +1897,8 @@ impl Render for AppShell {
                                             .child(right_column),
                                     ),
                                 ),
-                        ),
-                    ),
+                        )
+                    }),
             )
             .child(status_bar::render(self, cx));
 
