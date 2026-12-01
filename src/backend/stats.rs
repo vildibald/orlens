@@ -48,17 +48,37 @@ pub fn counted_watch<S: Stream + Send>(stream: S) -> impl Stream<Item = S::Item>
 }
 
 /// Bytes per page in `/proc/self/statm`; 4 KiB on the platforms orlens runs on.
+#[cfg(any(not(target_os = "macos"), test))]
 const PAGE_SIZE: u64 = 4096;
 
-/// Resident memory of this process in bytes; `None` where `/proc` is unavailable.
+/// Resident memory of this process in bytes; `None` where it can't be read.
 pub fn resident_bytes() -> Option<u64> {
-    std::fs::read_to_string("/proc/self/statm")
-        .ok()
-        .and_then(|s| parse_statm(&s))
+    #[cfg(target_os = "macos")]
+    {
+        // No `/proc` on macOS and `unsafe` is forbidden, so ask `ps`.
+        let out = std::process::Command::new("ps")
+            .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+            .output()
+            .ok()?;
+        parse_ps_rss(&String::from_utf8_lossy(&out.stdout))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::fs::read_to_string("/proc/self/statm")
+            .ok()
+            .and_then(|s| parse_statm(&s))
+    }
+}
+
+/// Resident bytes from `ps -o rss=` output (KiB).
+#[cfg(any(target_os = "macos", test))]
+fn parse_ps_rss(s: &str) -> Option<u64> {
+    s.trim().parse::<u64>().ok()?.checked_mul(1024)
 }
 
 /// Resident bytes from the contents of `/proc/self/statm`
 /// (`size resident shared text lib data dt`, in pages).
+#[cfg(any(not(target_os = "macos"), test))]
 fn parse_statm(s: &str) -> Option<u64> {
     let pages: u64 = s.split_whitespace().nth(1)?.parse().ok()?;
     pages.checked_mul(PAGE_SIZE)
@@ -80,6 +100,12 @@ mod tests {
         assert_eq!(COUNTER.load(Ordering::Relaxed), 1);
         drop(b);
         assert_eq!(COUNTER.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn parses_ps_rss() {
+        assert_eq!(parse_ps_rss("  2048\n"), Some(2048 * 1024));
+        assert_eq!(parse_ps_rss(""), None);
     }
 
     #[test]
