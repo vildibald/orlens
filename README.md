@@ -19,13 +19,23 @@ Unlike Electron-based tools, orlens never keeps full API objects in memory. Watc
 
 ## Building
 
-Only Linux is supported today; macOS and Windows support is a TODO.
+Linux and macOS are supported; Windows support is a TODO.
 
 ### Prerequisites
 
-- Rust 1.85 or newer (the crate uses edition 2024).
 - A C toolchain and `pkg-config` — `freetype` is compiled from source.
-- Development libraries for the GPUI windowing backends:
+- [rustup](https://rustup.rs) and the Rust toolchain it installs (1.85 or newer; the crate uses edition 2024):
+
+```sh
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+rustup default stable
+```
+
+- `kubectl` should already be on your `PATH`; exec-auth plugins such as `kubelogin` are only needed by kubeconfigs that use them.
+
+#### Linux
+
+Install the C toolchain and the development libraries for the GPUI windowing backends:
 
 ```sh
 # Debian / Ubuntu
@@ -41,7 +51,16 @@ sudo dnf install gcc pkgconf-pkg-config \
     freetype-devel fontconfig-devel wayland-devel
 ```
 
-Rendering picks EGL or Vulkan from your GPU drivers at runtime, and Wayland sessions additionally need `libwayland-client` (pulled in by any desktop session). `kubectl` should already be on your `PATH`; exec-auth plugins such as `kubelogin` are only needed by kubeconfigs that use them.
+Rendering picks EGL or Vulkan from your GPU drivers at runtime, and Wayland sessions additionally need `libwayland-client` (pulled in by any desktop session).
+
+#### macOS
+
+Assuming [Homebrew](https://brew.sh) is installed:
+
+```sh
+xcode-select --install          # C toolchain (clang, make) and the macOS SDK
+brew install pkg-config
+```
 
 ### Compile and run
 
@@ -56,12 +75,10 @@ make release      # cargo build --release, LTO + stripped
 
 The app reads your existing kubeconfig (`~/.kube/config` and `$KUBECONFIG`); nothing else has to be configured.
 
-### Install the launcher icon
-
-On Wayland the compositor resolves the window icon from the desktop file matching the app id, so install the entry next to the binary:
+### Install to OS
 
 ```sh
-make install-desktop            # installs into ~/.local, override with PREFIX=...
+make install
 ```
 
 ### Linux package
