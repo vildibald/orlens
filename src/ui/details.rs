@@ -48,7 +48,8 @@ pub fn render(shell: &AppShell, uid: &Uid, cx: &Context<AppShell>) -> Option<Div
     };
     let usage = shell.view.usage(uid, cx).map(|u| usage_section(&t, &u));
     let writable = !guard::is_read_only(shell.active_context.as_deref(), cx);
-    let toolbar = actions(shell, uid, writable, cx);
+    let namespace = shell.view.namespace(uid, cx).unwrap_or_default();
+    let toolbar = actions(shell, uid, &name, &namespace, writable, cx);
     let lazy = match &shell.full_object {
         FullObject::Loading if demo::demo_pods().is_some() => {
             muted(&t, "Full object not available in demo mode.").pt_3()
@@ -86,7 +87,7 @@ pub fn render(shell: &AppShell, uid: &Uid, cx: &Context<AppShell>) -> Option<Div
                             })),
                     ),
             )
-            .children(toolbar)
+            .child(toolbar)
             .child(
                 v_flex()
                     .id("details-body")
@@ -102,9 +103,17 @@ pub fn render(shell: &AppShell, uid: &Uid, cx: &Context<AppShell>) -> Option<Div
 }
 
 /// Actions on the drawer's object: Logs for a pod, Shell for a pod or node,
-/// then Edit and Copy YAML once the full object is loaded. Shell and Edit
-/// only when `writable`. `None` when none apply.
-fn actions(shell: &AppShell, uid: &Uid, writable: bool, cx: &Context<AppShell>) -> Option<Div> {
+/// then Edit and Copy YAML once the full object is loaded, and always Copy
+/// name (and Copy namespace/name for namespaced kinds). Shell and Edit only
+/// when `writable`.
+fn actions(
+    shell: &AppShell,
+    uid: &Uid,
+    name: &SharedString,
+    namespace: &str,
+    writable: bool,
+    cx: &Context<AppShell>,
+) -> Div {
     let t = tokens(cx);
     let pod = matches!(shell.view, ResourceView::Pods(_));
     let node = matches!(shell.view, ResourceView::Nodes(_));
@@ -112,78 +121,97 @@ fn actions(shell: &AppShell, uid: &Uid, writable: bool, cx: &Context<AppShell>) 
     let logs = pod;
     let open_shell = (pod || node) && writable;
     let edit = loaded && writable;
-    if !(logs || open_shell || loaded) {
-        return None;
-    }
     let (logs_uid, shell_uid) = (uid.clone(), uid.clone());
-    Some(
-        h_flex()
-            .flex_shrink_0()
-            .flex_wrap()
-            .gap_1()
-            .px_2()
-            .py_1()
-            .border_b_1()
-            .border_color(t.separator)
-            .when(logs, |r| {
-                r.child(
-                    Button::new("pod-logs")
-                        .small()
-                        .ghost()
-                        .icon(Icon::new(IconName::ScrollText))
-                        .label("Logs")
-                        .tooltip("Stream the pod's logs in a new tab")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.open_logs(&logs_uid, None, false, window, cx);
-                        })),
-                )
-            })
-            .when(open_shell, |r| {
-                r.child(
-                    Button::new("open-shell")
-                        .small()
-                        .ghost()
-                        .icon(Icon::new(IconName::SquareTerminal))
-                        .label("Shell")
-                        .tooltip(if pod {
-                            "Open a shell in the pod in a new tab"
+    let copy_name = name.to_string();
+    let copy_qualified = (!namespace.is_empty()).then(|| format!("{namespace}/{name}"));
+    h_flex()
+        .flex_shrink_0()
+        .flex_wrap()
+        .gap_1()
+        .px_2()
+        .py_1()
+        .border_b_1()
+        .border_color(t.separator)
+        .when(logs, |r| {
+            r.child(
+                Button::new("pod-logs")
+                    .small()
+                    .ghost()
+                    .icon(Icon::new(IconName::ScrollText))
+                    .label("Logs")
+                    .tooltip("Stream the pod's logs in a new tab")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_logs(&logs_uid, None, false, window, cx);
+                    })),
+            )
+        })
+        .when(open_shell, |r| {
+            r.child(
+                Button::new("open-shell")
+                    .small()
+                    .ghost()
+                    .icon(Icon::new(IconName::SquareTerminal))
+                    .label("Shell")
+                    .tooltip(if pod {
+                        "Open a shell in the pod in a new tab"
+                    } else {
+                        "Open a shell on the node in a new tab (starts a privileged pod)"
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if pod {
+                            this.open_shell(&shell_uid, None, window, cx);
                         } else {
-                            "Open a shell on the node in a new tab (starts a privileged pod)"
-                        })
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            if pod {
-                                this.open_shell(&shell_uid, None, window, cx);
-                            } else {
-                                this.open_node_shell(&shell_uid, window, cx);
-                            }
-                        })),
-                )
-            })
-            .when(edit, |r| {
-                r.child(
-                    Button::new("edit-yaml")
-                        .small()
-                        .ghost()
-                        .icon(Icon::new(IconName::SquarePen))
-                        .label("Edit")
-                        .tooltip("Edit the YAML in a new tab")
-                        .on_click(cx.listener(|this, _, window, cx| this.yaml_edit(window, cx))),
-                )
-            })
-            .when(loaded, |r| {
-                r.child(
-                    Button::new("copy-yaml")
-                        .small()
-                        .ghost()
-                        .icon(Icon::new(IconName::Copy))
-                        .label("Copy YAML")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let yaml = this.yaml.editor.read(cx).value();
-                            cx.write_to_clipboard(ClipboardItem::new_string(yaml.to_string()));
-                        })),
-                )
-            }),
-    )
+                            this.open_node_shell(&shell_uid, window, cx);
+                        }
+                    })),
+            )
+        })
+        .when(edit, |r| {
+            r.child(
+                Button::new("edit-yaml")
+                    .small()
+                    .ghost()
+                    .icon(Icon::new(IconName::SquarePen))
+                    .label("Edit")
+                    .tooltip("Edit the YAML in a new tab")
+                    .on_click(cx.listener(|this, _, window, cx| this.yaml_edit(window, cx))),
+            )
+        })
+        .when(loaded, |r| {
+            r.child(
+                Button::new("copy-yaml")
+                    .small()
+                    .ghost()
+                    .icon(Icon::new(IconName::Copy))
+                    .label("Copy YAML")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let yaml = this.yaml.editor.read(cx).value();
+                        cx.write_to_clipboard(ClipboardItem::new_string(yaml.to_string()));
+                    })),
+            )
+        })
+        .child(
+            Button::new("copy-name")
+                .small()
+                .ghost()
+                .icon(Icon::new(IconName::Copy))
+                .label("Copy name")
+                .on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(copy_name.clone()));
+                }),
+        )
+        .when_some(copy_qualified, |r, qualified| {
+            r.child(
+                Button::new("copy-namespaced-name")
+                    .small()
+                    .ghost()
+                    .icon(Icon::new(IconName::Copy))
+                    .label("Copy namespace/name")
+                    .on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(qualified.clone()));
+                    }),
+            )
+        })
 }
 
 /// Sections read from the fetched object.

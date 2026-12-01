@@ -898,6 +898,14 @@ impl ResourceView {
         }, None)
     }
 
+    /// Namespace of the row behind `uid`; empty for cluster-scoped kinds.
+    pub fn namespace(&self, uid: &Uid, cx: &App) -> Option<String> {
+        each_table!(self, t => {
+            let r = t.read(cx).delegate().model.store.get(uid)?;
+            Some(r.namespace().to_owned())
+        }, None)
+    }
+
     pub fn details(
         &self,
         uid: &Uid,
