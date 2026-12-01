@@ -444,7 +444,7 @@ impl ClusterOverview {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn switchers(&self, has_cpu: bool, has_mem: bool, cx: &Context<Self>) -> Div {
+    fn switchers(&self, cx: &Context<Self>) -> Div {
         let t = tokens(cx);
         let settings = AppSettings::get(cx).overview;
         let role = self.role(cx);
@@ -545,7 +545,7 @@ impl ClusterOverview {
                             "metric-cpu",
                             "CPU",
                             settings.metric == MetricKind::Cpu,
-                            has_cpu,
+                            true,
                         )
                         .on_click(cx.listener(|_, _, _, cx| Self::set_metric(MetricKind::Cpu, cx))),
                     )
@@ -554,7 +554,7 @@ impl ClusterOverview {
                             "metric-memory",
                             "Memory",
                             settings.metric == MetricKind::Memory,
-                            has_mem,
+                            true,
                         )
                         .on_click(
                             cx.listener(|_, _, _, cx| Self::set_metric(MetricKind::Memory, cx)),
@@ -567,13 +567,8 @@ impl ClusterOverview {
     fn metrics(&self, points: Option<&LastPoints>, cx: &Context<Self>) -> Div {
         let t = tokens(cx);
         let settings = AppSettings::get(cx).overview;
-        let cpu = self.usage_series(MetricKind::Cpu, cx);
-        let mem = self.usage_series(MetricKind::Memory, cx);
         let kind = settings.metric;
-        let data = match kind {
-            MetricKind::Cpu => cpu.clone(),
-            MetricKind::Memory => mem.clone(),
-        };
+        let data = self.usage_series(kind, cx);
         let capacity = points.and_then(|p| {
             p.get(match kind {
                 MetricKind::Cpu => Metric::CpuCapacity,
@@ -592,7 +587,7 @@ impl ClusterOverview {
         let source = self.source_note(&t);
         v_flex()
             .gap_3()
-            .child(self.switchers(!cpu.is_empty(), !mem.is_empty(), cx))
+            .child(self.switchers(cx))
             .child(div().h(px(240.)).flex().flex_col().child(body))
             .children(source)
     }
