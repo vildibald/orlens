@@ -10,9 +10,33 @@ use k8s_openapi::api::autoscaling::v2::{
 };
 use k8s_openapi::api::core::v1::{ConfigMap, ResourceQuota, Secret};
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+use k8s_openapi::serde_json::Value;
 
-use super::{Row, Uid, created, name, namespace, sat_u16, sat_u32};
+use super::{Row, TableConvFactory, Uid, created, name, namespace, sat_u16, sat_u32};
 use crate::backend::store::intern::Interner;
+use crate::backend::store::table_watch::TableConv;
+
+/// Position of the column called `col` in a Table's column definitions.
+fn column(defs: &[Value], col: &str) -> Option<usize> {
+    defs.iter()
+        .position(|d| d.get("name").and_then(Value::as_str) == Some(col))
+}
+
+/// The metadata and cells of a Table row.
+fn table_row(row: &Value) -> Option<(ObjectMeta, &[Value])> {
+    use k8s_openapi::serde::Deserialize as _;
+    let meta = ObjectMeta::deserialize(row.get("object")?.get("metadata")?).ok()?;
+    Some((meta, row.get("cells").and_then(Value::as_array)?))
+}
+
+/// The key count in a `Data` cell, which the server sends as a number.
+fn data_cell(cells: &[Value], at: usize) -> u16 {
+    cells
+        .get(at)
+        .and_then(Value::as_u64)
+        .map_or(0, |n| sat_u16(usize::try_from(n).unwrap_or(usize::MAX)))
+}
 
 #[derive(Clone, Debug)]
 pub struct ConfigMapRow {
@@ -26,6 +50,8 @@ pub struct ConfigMapRow {
 
 impl Row for ConfigMapRow {
     type Object = ConfigMap;
+
+    const TABLE: Option<TableConvFactory<Self>> = Some(|| Box::<ConfigMapTable>::default());
 
     fn from_object(c: ConfigMap, strings: &mut Interner) -> Option<Self> {
         let meta = &c.metadata;
@@ -43,6 +69,37 @@ impl Row for ConfigMapRow {
 
 row_ids!(ConfigMapRow);
 
+/// [`ConfigMapRow`]s from the rows of a config map Table: no values cross the wire.
+pub struct ConfigMapTable {
+    data: usize,
+}
+
+impl Default for ConfigMapTable {
+    /// kubectl's order, for a Table whose column definitions were not seen.
+    fn default() -> Self {
+        Self { data: 1 }
+    }
+}
+
+impl TableConv<ConfigMapRow> for ConfigMapTable {
+    fn table(&mut self, table: &Value) {
+        if let Some(defs) = table.get("columnDefinitions").and_then(Value::as_array) {
+            self.data = column(defs, "Data").unwrap_or(1);
+        }
+    }
+
+    fn row(&mut self, row: &Value, strings: &mut Interner) -> Option<ConfigMapRow> {
+        let (meta, cells) = table_row(row)?;
+        Some(ConfigMapRow {
+            uid: Uid::from_meta(&meta)?,
+            name: name(&meta),
+            namespace: namespace(&meta, strings),
+            keys: data_cell(cells, self.data),
+            created: created(&meta),
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SecretRow {
     pub uid: Uid,
@@ -56,6 +113,8 @@ pub struct SecretRow {
 
 impl Row for SecretRow {
     type Object = Secret;
+
+    const TABLE: Option<TableConvFactory<Self>> = Some(|| Box::<SecretTable>::default());
 
     fn from_object(s: Secret, strings: &mut Interner) -> Option<Self> {
         let meta = &s.metadata;
@@ -71,6 +130,42 @@ impl Row for SecretRow {
 }
 
 row_ids!(SecretRow);
+
+/// [`SecretRow`]s from the rows of a secret Table: no values cross the wire.
+pub struct SecretTable {
+    kind: usize,
+    data: usize,
+}
+
+impl Default for SecretTable {
+    /// kubectl's order, for a Table whose column definitions were not seen.
+    fn default() -> Self {
+        Self { kind: 1, data: 2 }
+    }
+}
+
+impl TableConv<SecretRow> for SecretTable {
+    fn table(&mut self, table: &Value) {
+        if let Some(defs) = table.get("columnDefinitions").and_then(Value::as_array) {
+            let d = Self::default();
+            self.kind = column(defs, "Type").unwrap_or(d.kind);
+            self.data = column(defs, "Data").unwrap_or(d.data);
+        }
+    }
+
+    fn row(&mut self, row: &Value, strings: &mut Interner) -> Option<SecretRow> {
+        let (meta, cells) = table_row(row)?;
+        let kind = cells.get(self.kind).and_then(Value::as_str);
+        Some(SecretRow {
+            uid: Uid::from_meta(&meta)?,
+            name: name(&meta),
+            namespace: namespace(&meta, strings),
+            kind: strings.intern(kind.unwrap_or("Opaque")),
+            keys: data_cell(cells, self.data),
+            created: created(&meta),
+        })
+    }
+}
 
 /// kubectl-style `cpu: 1/4, memory: 1Gi/8Gi` for the `hard` keys `keep`
 /// accepts; `None` if there are none.
@@ -368,5 +463,36 @@ mod tests {
         };
         let row = HpaRow::from_object(hpa, &mut Interner::default()).unwrap();
         assert_eq!(row.targets.as_deref(), Some("cpu: <unknown>/80%"));
+    }
+
+    #[test]
+    fn secret_and_config_map_tables_become_rows() {
+        use k8s_openapi::serde_json::json;
+        let meta = json!({
+            "name": "tls", "namespace": "shop",
+            "uid": "0f8b3c2a-1d4e-4f5a-9b6c-7d8e9fa0b1c2",
+            "creationTimestamp": "2024-01-01T00:00:00Z",
+        });
+        let mut s = Interner::default();
+
+        let mut conv = SecretTable::default();
+        conv.table(&json!({"columnDefinitions": [
+            {"name": "Name"}, {"name": "Type"}, {"name": "Data"}, {"name": "Age"}
+        ]}));
+        let row =
+            json!({"cells": ["tls", "kubernetes.io/tls", 2, "5d"], "object": {"metadata": meta}});
+        let r = conv.row(&row, &mut s).unwrap();
+        assert_eq!(
+            (&*r.name, &*r.namespace, &*r.kind),
+            ("tls", "shop", "kubernetes.io/tls")
+        );
+        assert_eq!((r.keys, r.created), (2, 1_704_067_200));
+
+        let mut conv = ConfigMapTable::default();
+        conv.table(&json!({"columnDefinitions": [
+            {"name": "Name"}, {"name": "Data"}, {"name": "Age"}
+        ]}));
+        let row = json!({"cells": ["tls", 3, "5d"], "object": {"metadata": meta}});
+        assert_eq!(conv.row(&row, &mut s).unwrap().keys, 3);
     }
 }
