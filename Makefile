@@ -3,7 +3,7 @@ CARGO ?= cargo
 # Strict lint levels (clippy all + pedantic + nursery) are configured in Cargo.toml [lints].
 CLIPPY_FLAGS := -D warnings
 
-.PHONY: all lint fmt test coverage build release run run-release clean install-desktop package-mac install-mac package-linux install-linux uninstall-linux uninstall-mac uninstall
+.PHONY: all lint fmt test coverage build release run run-release clean install-desktop package-mac install-mac package-linux package-appimage install-linux uninstall-linux uninstall-mac uninstall
 
 all: lint test build
 
@@ -97,6 +97,27 @@ package-linux: release
 	tar -czf $(TARBALL) -C $(DIST) $(LINUX_PKG)
 	rm -rf $(LINUX_STAGE)
 	@echo "Built $(TARBALL)"
+
+# Linux: an AppImage built with appimagetool (downloaded into target/dist on first use).
+# It bundles the binary, desktop entry and icon; X11/Wayland/GPU libraries come from the host.
+APPIMAGE := $(DIST)/$(APP_NAME)-$(VERSION)-$(shell uname -m).AppImage
+APPDIR := $(DIST)/AppDir
+APPIMAGETOOL := $(DIST)/appimagetool-$(shell uname -m).AppImage
+APPIMAGETOOL_URL ?= https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-$(shell uname -m).AppImage
+
+package-appimage: release
+	@[ "$$(uname)" = Linux ] || { echo "package-appimage only runs on Linux"; exit 1; }
+	rm -rf $(APPDIR) $(APPIMAGE)
+	install -Dm755 target/release/$(APP_NAME) $(APPDIR)/usr/bin/$(APP_NAME)
+	install -Dm644 assets/icons/orlens.svg $(APPDIR)/usr/share/icons/hicolor/scalable/apps/orlens.svg
+	install -Dm644 packaging/orlens.desktop $(APPDIR)/usr/share/applications/orlens.desktop
+	install -Dm644 assets/icons/orlens.svg $(APPDIR)/orlens.svg
+	install -Dm644 packaging/orlens.desktop $(APPDIR)/orlens.desktop
+	ln -s usr/bin/$(APP_NAME) $(APPDIR)/AppRun
+	[ -x $(APPIMAGETOOL) ] || { curl -fsSL -o $(APPIMAGETOOL) $(APPIMAGETOOL_URL) && chmod +x $(APPIMAGETOOL); }
+	ARCH=$$(uname -m) APPIMAGE_EXTRACT_AND_RUN=1 $(APPIMAGETOOL) $(APPDIR) $(APPIMAGE)
+	rm -rf $(APPDIR)
+	@echo "Built $(APPIMAGE)"
 
 # Install the release binary plus desktop entry and icon into PREFIX (default ~/.local;
 # PREFIX/bin must be on PATH for the desktop entry's Exec=orlens).
