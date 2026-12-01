@@ -1,5 +1,6 @@
-//! "Sidebar Sections" dialog: edit the `[[sections]]` of settings.toml
-//! (name, order and resource matchers of each section), with each matcher
+//! "Sidebar Sections" dialog: edit the `[[sections]]` of settings.toml and
+//! the active context's `context_sections` (name, scope, order and resource
+//! matchers of each section), with each matcher
 //! checked as it is typed and its matches in the current cluster shown.
 
 use gpui_kit::assets::IconName;
@@ -24,6 +25,15 @@ use crate::settings::{AppSettings, ResourceMatcher, SidebarSection};
 /// At most this many matched kinds are named under a matcher.
 const SHOWN_MATCHES: usize = 6;
 
+/// Which clusters a section is shown in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    /// Every cluster.
+    Global,
+    /// Only the cluster that was active when the section was edited.
+    Cluster,
+}
+
 /// What the editor opens on.
 #[derive(Clone, Debug)]
 pub enum Start {
@@ -41,12 +51,15 @@ struct MatcherRow {
 }
 
 struct SectionRow {
+    scope: Scope,
     name: Entity<InputState>,
     resources: Vec<MatcherRow>,
 }
 
 pub struct SectionsEditor {
     shell: WeakEntity<AppShell>,
+    /// The active context, whose own sections are edited too.
+    context: Option<SharedString>,
     sections: Vec<SectionRow>,
     /// Why the last save was refused.
     error: Option<String>,
@@ -74,19 +87,31 @@ impl MatcherRow {
 impl SectionsEditor {
     pub fn new(
         shell: WeakEntity<AppShell>,
+        context: Option<SharedString>,
         start: Start,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut this = Self {
             shell,
+            context,
             sections: Vec::new(),
             error: None,
             focus: None,
             subs: Vec::new(),
         };
-        for s in AppSettings::get(cx).sections.clone() {
-            this.push_section(&s, window, cx);
+        let settings = AppSettings::get(cx).clone();
+        for s in &settings.sections {
+            this.push_section(Scope::Global, s, window, cx);
+        }
+        if let Some(own) = this
+            .context
+            .as_ref()
+            .and_then(|c| settings.context_sections.get(c.as_ref()))
+        {
+            for s in own {
+                this.push_section(Scope::Cluster, s, window, cx);
+            }
         }
         this.focus = match start {
             Start::All => None,
@@ -97,6 +122,7 @@ impl SectionsEditor {
                 .map(|s| s.name.clone()),
             Start::New(m) => {
                 this.push_section(
+                    Scope::Global,
                     &SidebarSection {
                         name: String::new(),
                         resources: vec![m],
@@ -151,20 +177,32 @@ impl SectionsEditor {
         }
     }
 
-    fn push_section(&mut self, s: &SidebarSection, window: &mut Window, cx: &mut Context<Self>) {
+    fn push_section(
+        &mut self,
+        scope: Scope,
+        s: &SidebarSection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let name = self.input(Some(&s.name), "Section name", window, cx);
         let resources = s
             .resources
             .iter()
             .map(|m| self.matcher_row(m, window, cx))
             .collect();
-        self.sections.push(SectionRow { name, resources });
+        self.sections.push(SectionRow {
+            scope,
+            name,
+            resources,
+        });
     }
 
-    /// The sections as edited; matchers with every field blank are left out.
-    fn value(&self, cx: &App) -> Vec<SidebarSection> {
+    /// The sections of `scope` as edited; matchers with every field blank
+    /// are left out.
+    fn value(&self, scope: Scope, cx: &App) -> Vec<SidebarSection> {
         self.sections
             .iter()
+            .filter(|s| s.scope == scope)
             .map(|s| SidebarSection {
                 name: value(&s.name, cx).unwrap_or_default(),
                 resources: s
@@ -188,13 +226,16 @@ impl SectionsEditor {
 
     /// Save the sections; returns whether the dialog may close.
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let sections = self.value(cx);
-        if let Some(e) = Self::problem(&sections) {
+        let global = self.value(Scope::Global, cx);
+        let own = self.value(Scope::Cluster, cx);
+        if let Some(e) = Self::problem(&global).or_else(|| Self::problem(&own)) {
             self.error = Some(e);
             cx.notify();
             return false;
         }
-        let res = AppSettings::set_sections(cx, sections);
+        let context = self.context.clone();
+        let res =
+            AppSettings::set_all_sections(cx, global, context.as_ref().map(|c| (c.as_ref(), own)));
         let _ = self.shell.update(cx, |shell, cx| {
             shell.sections_changed(res, window, cx);
         });
@@ -287,6 +328,27 @@ impl SectionsEditor {
                 h_flex()
                     .gap_1()
                     .child(div().flex_1().min_w_0().child(Input::new(&s.name).small()))
+                    .when_some(self.context.clone(), |d, ctx| {
+                        let (label, tip) = match s.scope {
+                            Scope::Global => ("All clusters", "Shown in every cluster".to_owned()),
+                            Scope::Cluster => ("This cluster", format!("Shown only in {ctx}")),
+                        };
+                        d.child(
+                            Button::new(("section-scope", si))
+                                .small()
+                                .outline()
+                                .label(label)
+                                .tooltip(tip)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let row = &mut this.sections[si];
+                                    row.scope = match row.scope {
+                                        Scope::Global => Scope::Cluster,
+                                        Scope::Cluster => Scope::Global,
+                                    };
+                                    cx.notify();
+                                })),
+                        )
+                    })
                     .child(
                         icon_button("section-up", IconName::ArrowUp, "Move up")
                             .disabled(si == 0)
@@ -375,6 +437,7 @@ impl Render for SectionsEditor {
                         .label("Add section")
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.push_section(
+                                Scope::Global,
                                 &SidebarSection {
                                     name: String::new(),
                                     resources: vec![ResourceMatcher::default()],
@@ -396,7 +459,9 @@ impl Render for SectionsEditor {
 impl AppShell {
     /// Compile the sections in the settings, reporting skipped entries.
     pub fn compile_sections(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let (compiled, errors) = sections::compile(&AppSettings::get(cx).sections);
+        let active = self.active_context.clone();
+        let all = AppSettings::get(cx).sections_for(active.as_deref());
+        let (compiled, errors) = sections::compile(&all);
         self.custom_sections = compiled;
         if !errors.is_empty() {
             let msg = errors.join("\n");
@@ -427,37 +492,66 @@ impl AppShell {
         self.compile_sections(window, cx);
     }
 
-    /// Add `matcher` to the section at `index` in the settings.
+    /// Add `matcher` to the section at `index` in the list of `scope`.
     pub fn add_to_section(
         &mut self,
+        scope: Scope,
         index: usize,
         matcher: ResourceMatcher,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mut list = AppSettings::get(cx).sections.clone();
+        let (mut global, mut own) = self.section_lists(cx);
+        let list = match scope {
+            Scope::Global => &mut global,
+            Scope::Cluster => &mut own,
+        };
         let Some(section) = list.get_mut(index) else {
             return;
         };
         if !section.resources.contains(&matcher) {
             section.resources.push(matcher);
         }
-        let res = AppSettings::set_sections(cx, list);
+        let res = self.save_section_lists(global, own, cx);
         self.sections_changed(res, window, cx);
     }
 
-    /// Remove every section named `name`.
+    /// Remove every section named `name`, global or of the active context.
     pub fn remove_section(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let mut list = AppSettings::get(cx).sections.clone();
-        list.retain(|s| s.name.trim() != name);
-        let res = AppSettings::set_sections(cx, list);
+        let (mut global, mut own) = self.section_lists(cx);
+        global.retain(|s| s.name.trim() != name);
+        own.retain(|s| s.name.trim() != name);
+        let res = self.save_section_lists(global, own, cx);
         self.sections_changed(res, window, cx);
+    }
+
+    /// The global sections and those of the active context alone.
+    fn section_lists(&self, cx: &App) -> (Vec<SidebarSection>, Vec<SidebarSection>) {
+        let settings = AppSettings::get(cx);
+        let own = self
+            .active_context
+            .as_deref()
+            .and_then(|c| settings.context_sections.get(c))
+            .cloned()
+            .unwrap_or_default();
+        (settings.sections.clone(), own)
+    }
+
+    fn save_section_lists(
+        &self,
+        global: Vec<SidebarSection>,
+        own: Vec<SidebarSection>,
+        cx: &mut App,
+    ) -> anyhow::Result<()> {
+        let ctx = self.active_context.clone();
+        AppSettings::set_all_sections(cx, global, ctx.as_ref().map(|c| (c.as_ref(), own)))
     }
 
     /// Open the sections editor at `start`.
-    pub fn open_sections_editor(start: Start, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_sections_editor(&self, start: Start, window: &mut Window, cx: &mut Context<Self>) {
         let shell = cx.entity().downgrade();
-        let editor = cx.new(|cx| SectionsEditor::new(shell, start, window, cx));
+        let context = self.active_context.clone();
+        let editor = cx.new(|cx| SectionsEditor::new(shell, context, start, window, cx));
         window.open_dialog(cx, move |dialog, _, _| {
             let on_ok = editor.clone();
             dialog
@@ -492,8 +586,7 @@ mod tests {
         clippy::needless_pass_by_ref_mut,
         clippy::doc_markdown
     )]
-    use super::Start;
-    use crate::app::AppShell;
+    use super::{Scope, Start};
     use crate::settings::{AppSettings, ResourceMatcher, SidebarSection};
     use crate::ui::testutil::{settle, shell_on_pod};
 
@@ -523,12 +616,12 @@ mod tests {
             resources: vec![matcher("Deployment")],
         };
         app.update_in(&mut vcx, |shell, window, cx| {
-            let res = AppSettings::set_sections(cx, vec![section.clone()]);
+            let res = AppSettings::set_all_sections(cx, vec![section.clone()], None);
             shell.sections_changed(res, window, cx);
             assert_eq!(shell.custom_sections.len(), 1);
-            shell.add_to_section(0, matcher("StatefulSet"), window, cx);
-            shell.add_to_section(0, matcher("StatefulSet"), window, cx);
-            shell.add_to_section(9, matcher("Job"), window, cx);
+            shell.add_to_section(Scope::Global, 0, matcher("StatefulSet"), window, cx);
+            shell.add_to_section(Scope::Global, 0, matcher("StatefulSet"), window, cx);
+            shell.add_to_section(Scope::Global, 9, matcher("Job"), window, cx);
         });
         app.read_with(&vcx, |_, cx| {
             assert_eq!(AppSettings::get(cx).sections[0].resources.len(), 2);
@@ -538,8 +631,8 @@ mod tests {
             Start::Section("Mine".into()),
             Start::New(matcher("DaemonSet")),
         ] {
-            app.update_in(&mut vcx, |_, window, cx| {
-                AppShell::open_sections_editor(start, window, cx)
+            app.update_in(&mut vcx, |shell, window, cx| {
+                shell.open_sections_editor(start, window, cx)
             });
             settle(&mut vcx, 600).await;
             vcx.simulate_keystrokes("escape");
@@ -554,7 +647,7 @@ mod tests {
                     ..Default::default()
                 }],
             };
-            let res = AppSettings::set_sections(cx, vec![bad]);
+            let res = AppSettings::set_all_sections(cx, vec![bad], None);
             shell.sections_changed(res, window, cx);
             shell.remove_section("Mine", window, cx);
             shell.remove_section("Bad", window, cx);

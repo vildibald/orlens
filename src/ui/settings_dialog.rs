@@ -101,8 +101,8 @@ fn body(shell: &WeakEntity<AppShell>, cx: &App) -> impl IntoElement {
                         // One dialog at a time: this one makes way.
                         window.close_dialog(cx);
                         sections_shell
-                            .update(cx, |_, cx| {
-                                AppShell::open_sections_editor(Start::All, window, cx);
+                            .update(cx, |this, cx| {
+                                this.open_sections_editor(Start::All, window, cx);
                             })
                             .ok();
                     }),

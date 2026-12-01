@@ -1,7 +1,7 @@
 //! User settings kept across restarts in `~/.orlens/settings.toml`: window
 //! geometry, island sizes, dock state, collapsed nav groups, keymap
 //! overrides, read-only contexts, contexts pinned to the hotbar, custom
-//! sidebar sections, the overview pages' choices and Prometheus overrides.
+//! sidebar sections (global, or for one context), the overview pages' choices and Prometheus overrides.
 //! Every field has a default, so old or partial files load.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -49,6 +49,10 @@ pub struct Settings {
     /// Sidebar sections of discovered resources, in sidebar order; a
     /// resource goes to the first section that matches it.
     pub sections: Vec<SidebarSection>,
+    /// Sidebar sections of one context only, keyed by context name; they
+    /// come after the global `sections`.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub context_sections: BTreeMap<String, Vec<SidebarSection>>,
     /// Style of the overview pages and the Cluster page's chart choices.
     pub overview: OverviewSettings,
     /// Where each context's Prometheus is, when auto-detection should not
@@ -176,6 +180,7 @@ impl Default for Settings {
             read_only_contexts: BTreeSet::new(),
             pinned_contexts: Vec::new(),
             sections: Vec::new(),
+            context_sections: BTreeMap::new(),
             overview: OverviewSettings::default(),
             prometheus: BTreeMap::new(),
         }
@@ -270,6 +275,15 @@ impl Settings {
     /// Never in practice; every field serializes.
     pub fn to_toml(&self) -> Result<String> {
         Ok(toml::to_string_pretty(self)?)
+    }
+
+    /// The global sections, then those of `context` only.
+    pub fn sections_for(&self, context: Option<&str>) -> Vec<SidebarSection> {
+        let mut all = self.sections.clone();
+        if let Some(own) = context.and_then(|c| self.context_sections.get(c)) {
+            all.extend(own.iter().cloned());
+        }
+        all
     }
 
     /// Whether `context` is marked read-only.
@@ -428,12 +442,26 @@ impl AppSettings {
         Self::save_reporting(cx)
     }
 
-    /// Replace the sidebar sections and save at once.
+    /// Replace the global sections and the ones of `context` (when there
+    /// is one) and save at once.
     ///
     /// # Errors
     /// As for [`Self::set_read_only`].
-    pub fn set_sections(cx: &mut App, sections: Vec<SidebarSection>) -> Result<()> {
-        if !Self::set(cx, |s| s.sections = sections) {
+    pub fn set_all_sections(
+        cx: &mut App,
+        global: Vec<SidebarSection>,
+        context: Option<(&str, Vec<SidebarSection>)>,
+    ) -> Result<()> {
+        if !Self::set(cx, |s| {
+            s.sections = global;
+            if let Some((ctx, list)) = context {
+                if list.is_empty() {
+                    s.context_sections.remove(ctx);
+                } else {
+                    s.context_sections.insert(ctx.to_owned(), list);
+                }
+            }
+        }) {
             return Ok(());
         }
         Self::save_reporting(cx)
@@ -634,6 +662,26 @@ mod tests {
         assert!(s.set_pinned("prod", false));
         assert!(!s.set_pinned("prod", false));
         assert_eq!(s.pinned_contexts, ["dev", "stage"]);
+    }
+
+    #[test]
+    fn context_sections_are_per_context() {
+        let section = |name: &str| SidebarSection {
+            name: name.into(),
+            resources: Vec::new(),
+        };
+        let mut s = Settings::default();
+        s.sections = vec![section("All")];
+        s.context_sections
+            .insert("dev".into(), vec![section("Dev")]);
+        let back = Settings::parse(&s.to_toml().unwrap()).unwrap();
+        assert_eq!(back, s);
+        let names =
+            |ctx| -> Vec<String> { s.sections_for(ctx).into_iter().map(|x| x.name).collect() };
+        assert_eq!(names(Some("dev")), ["All", "Dev"]);
+        assert_eq!(names(Some("prod")), ["All"]);
+        assert_eq!(names(None), ["All"]);
+        assert!(Settings::default().context_sections.is_empty());
     }
 
     #[test]

@@ -17,7 +17,7 @@ use crate::backend::gateway;
 use crate::backend::sections::{self, CompiledSection};
 use crate::settings::{AppSettings, ResourceMatcher};
 use crate::ui::resource_table::builtin_nav;
-use crate::ui::sections_editor::Start;
+use crate::ui::sections_editor::{Scope, Start};
 use crate::ui::{guard, port_forwards};
 
 /// (group, children). Empty children = leaf item.
@@ -208,8 +208,8 @@ fn edit_sections_item(menu: PopupMenu, shell: &WeakEntity<AppShell>, start: Star
     menu.item(
         PopupMenuItem::new("Edit Sidebar Sections…").on_click(move |_, window, cx| {
             let start = start.clone();
-            weak.update(cx, |_, cx| {
-                AppShell::open_sections_editor(start, window, cx);
+            weak.update(cx, |this, cx| {
+                this.open_sections_editor(start, window, cx);
             })
             .ok();
         }),
@@ -228,25 +228,43 @@ fn add_to_section_menu(
     let (weak, matcher) = (shell.clone(), matcher.clone());
     menu.submenu("Add to Section", window, cx, move |menu, _, cx| {
         let mut menu = menu;
-        for (i, s) in AppSettings::get(cx).sections.iter().enumerate() {
+        let settings = AppSettings::get(cx).clone();
+        let active = weak
+            .upgrade()
+            .and_then(|s| s.read(cx).active_context.clone());
+        let own = active
+            .as_deref()
+            .and_then(|c| settings.context_sections.get(c))
+            .map_or(&[][..], Vec::as_slice);
+        let entries = settings
+            .sections
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (Scope::Global, i, s))
+            .chain(own.iter().enumerate().map(|(i, s)| (Scope::Cluster, i, s)));
+        for (scope, i, s) in entries {
             if s.name.trim().is_empty() {
                 continue;
             }
+            let label = match scope {
+                Scope::Global => s.name.clone(),
+                Scope::Cluster => format!("{} (this cluster)", s.name),
+            };
             let (weak, matcher) = (weak.clone(), matcher.clone());
-            menu = menu.item(
-                PopupMenuItem::new(s.name.clone()).on_click(move |_, window, cx| {
-                    let matcher = matcher.clone();
-                    weak.update(cx, |this, cx| this.add_to_section(i, matcher, window, cx))
-                        .ok();
-                }),
-            );
+            menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                let matcher = matcher.clone();
+                weak.update(cx, |this, cx| {
+                    this.add_to_section(scope, i, matcher, window, cx);
+                })
+                .ok();
+            }));
         }
         let (weak, matcher) = (weak.clone(), matcher.clone());
         menu.separator().item(
             PopupMenuItem::new("New Section…").on_click(move |_, window, cx| {
                 let start = Start::New(matcher.clone());
-                weak.update(cx, |_, cx| {
-                    AppShell::open_sections_editor(start, window, cx);
+                weak.update(cx, |this, cx| {
+                    this.open_sections_editor(start, window, cx);
                 })
                 .ok();
             }),

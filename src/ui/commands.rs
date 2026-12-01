@@ -91,8 +91,8 @@ pub fn bind(el: Div, cx: &Context<AppShell>) -> Div {
         .on_action(cx.listener(|_, _: &OpenSettings, window, cx| {
             AppShell::open_settings(window, cx);
         }))
-        .on_action(cx.listener(|_, _: &EditSidebarSections, window, cx| {
-            AppShell::open_sections_editor(Start::All, window, cx);
+        .on_action(cx.listener(|this, _: &EditSidebarSections, window, cx| {
+            this.open_sections_editor(Start::All, window, cx);
         }))
         .on_action(cx.listener(|this, _: &TogglePinned, window, cx| {
             if let Some(context) = this.active_context.clone() {

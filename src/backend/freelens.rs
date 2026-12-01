@@ -75,11 +75,14 @@ pub fn sources(dir: &Path) -> Result<Found> {
         .filter_map(|e| e.get("filePath")?.as_str());
 
     let pasted_dir = dir.join(PASTED);
+    let pasted_dir = fs::canonicalize(&pasted_dir).unwrap_or(pasted_dir);
     let home = home();
     let mut seen: Vec<PathBuf> = Vec::new();
     let mut found = Found::default();
     for raw in cluster_paths.chain(sync_paths) {
         let path = expand(raw, home.as_deref());
+        // The same file may be spelled differently (symlink, `..`).
+        let path = fs::canonicalize(&path).unwrap_or(path);
         if seen.contains(&path) {
             continue;
         }
@@ -101,7 +104,23 @@ pub fn sources(dir: &Path) -> Result<Found> {
             Err(e) => found.warnings.push(format!("{}: {e}", path.display())),
         }
     }
+    drop_covered(&mut found.sources);
     Ok(found)
+}
+
+/// Drop files that sit directly inside a folder source (it loads them anyway).
+fn drop_covered(sources: &mut Vec<Source>) {
+    let folders: Vec<PathBuf> = sources
+        .iter()
+        .filter_map(|s| match s {
+            Source::Folder(d) => Some(d.clone()),
+            _ => None,
+        })
+        .collect();
+    sources.retain(|s| match s {
+        Source::File(f) => !f.parent().is_some_and(|p| folders.iter().any(|d| d == p)),
+        _ => true,
+    });
 }
 
 /// Whether `path` is `~/.kube` or `~/.kube/config`.
@@ -205,12 +224,49 @@ mod tests {
             found.sources,
             [
                 Source::Raw("yaml-1".into()),
-                Source::File(ext),
-                Source::Folder(folder),
+                Source::File(fs::canonicalize(&ext).unwrap()),
+                Source::Folder(fs::canonicalize(&folder).unwrap()),
             ]
         );
         assert_eq!(found.warnings.len(), 1);
         assert!(found.warnings[0].contains("gone.yaml"));
+    }
+
+    #[test]
+    fn spellings_and_covered_files_are_deduped() {
+        let d = tmp("dedupe");
+        let folder = d.join("folder");
+        fs::create_dir_all(&folder).unwrap();
+        let inner = folder.join("a.yaml");
+        fs::write(&inner, "x").unwrap();
+        let other = d.join("b.yaml");
+        fs::write(&other, "x").unwrap();
+        let p = |p: &Path| p.display().to_string().replace('\\', "\\\\");
+        let dotted = d.join("folder").join("..").join("b.yaml");
+        fs::write(
+            d.join(CLUSTER_STORE),
+            format!(
+                r#"{{"clusters":[
+                    {{"kubeConfigPath":"{}"}},
+                    {{"kubeConfigPath":"{}"}},
+                    {{"kubeConfigPath":"{}"}},
+                    {{"kubeConfigPath":"{}"}}
+                ]}}"#,
+                p(&inner),
+                p(&other),
+                p(&dotted),
+                p(&folder),
+            ),
+        )
+        .unwrap();
+        let found = sources(&d).unwrap();
+        assert_eq!(
+            found.sources,
+            [
+                Source::File(fs::canonicalize(&other).unwrap()),
+                Source::Folder(fs::canonicalize(&folder).unwrap()),
+            ]
+        );
     }
 
     #[test]

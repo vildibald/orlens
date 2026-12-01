@@ -58,6 +58,13 @@ impl Store {
         let dir = self.pasted_dir();
         create_private_dir(&self.root)?;
         create_private_dir(&dir)?;
+        if let Some(same) = self
+            .pasted_files()
+            .into_iter()
+            .find(|p| fs::read_to_string(p).is_ok_and(|t| t == yaml))
+        {
+            return Ok(same);
+        }
         let stem = file_stem(name);
         for n in 1.. {
             let path = if n == 1 {
@@ -252,6 +259,7 @@ mod tests {
         let b = store.save_pasted("two", "prod/eu:1").unwrap();
         assert_eq!(b.file_name().unwrap(), "prod_eu_1-2.yaml");
         assert_eq!(store.save_pasted("one", "prod/eu:1").unwrap(), a);
+        assert_eq!(store.save_pasted("one", "other").unwrap(), a);
         assert_eq!(fs::read_to_string(&b).unwrap(), "two");
         #[cfg(unix)]
         {

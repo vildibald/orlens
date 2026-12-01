@@ -692,6 +692,7 @@ impl AppShell {
     ) {
         self.contexts_list.open = false;
         let prev = self.active_context.replace(name.clone());
+        self.compile_sections(window, cx);
         if prev.as_ref() != Some(&name) {
             if let Some(prev) = prev {
                 // A login nobody waits for any more would only time out.

@@ -728,6 +728,27 @@ where
     })
 }
 
+/// Add `src` unless it is already loaded, directly or by a folder holding it;
+/// a new folder replaces the files it covers.
+fn add_source(next: &mut Vec<Source>, src: Source) {
+    let canon = |p: &PathBuf| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+    let inside = |f: &PathBuf, d: &PathBuf| canon(f).parent().is_some_and(|p| p == canon(d));
+    let covered = next.iter().any(|s| match (s, &src) {
+        (Source::File(a), Source::File(b)) | (Source::Folder(a), Source::Folder(b)) => {
+            a == b || canon(a) == canon(b)
+        }
+        (Source::Folder(d), Source::File(f)) => inside(f, d),
+        (a, b) => a == b,
+    });
+    if covered {
+        return;
+    }
+    if let Source::Folder(d) = &src {
+        next.retain(|s| !matches!(s, Source::File(f) if inside(f, d)));
+    }
+    next.push(src);
+}
+
 /// `current` plus the valid `extra` sources, persisted to `store`. Pasted
 /// YAML goes to the store's folder (loaded on its own) instead of the list.
 /// With `lenient`, sources that cannot be read are skipped and returned as
@@ -746,9 +767,7 @@ fn remember(
             // Imported folders may fill later (a synced ~/.kube before
             // Docker Desktop writes its config): remember them quietly.
             Err(e) if lenient && kubeconfig::is_empty_folder(&e) => {
-                if !next.contains(&src) {
-                    next.push(src);
-                }
+                add_source(&mut next, src);
                 continue;
             }
             Err(e) if lenient => {
@@ -762,8 +781,7 @@ fn remember(
                 let name = kc.contexts.first().map_or("pasted", |c| c.name.as_str());
                 store.save_pasted(&yaml, name)?;
             }
-            (src, _) if !next.contains(&src) => next.push(src),
-            _ => {}
+            (src, _) => add_source(&mut next, src),
         }
     }
     if let Some(store) = store {
