@@ -966,7 +966,13 @@ contexts:
             let pool = pool_with_plugin(&plugin).await;
             let p = pool.clone();
             let connect = tokio::spawn(async move { p.client(Some("ctx")).await });
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            // Cancel only once the plugin is running; starting it can be slow.
+            for _ in 0..500 {
+                if runs(&counter) > 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
             pool.cancel_login("ctx");
             let Err(err) = connect.await.unwrap() else {
                 panic!("login was not cancelled")

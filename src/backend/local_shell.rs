@@ -69,8 +69,21 @@ pub fn session(
     resize: mpsc::UnboundedReceiver<(u16, u16)>,
     size: (u16, u16),
 ) -> impl Stream<Item = ExecEvent> + Send {
+    session_in(None, kubeconfig, input, resize, size)
+}
+
+/// [`session`] running `shell` instead of `$SHELL`, if given.
+#[cfg(unix)]
+fn session_in(
+    shell: Option<&str>,
+    kubeconfig: PathBuf,
+    input: mpsc::UnboundedReceiver<Vec<u8>>,
+    resize: mpsc::UnboundedReceiver<(u16, u16)>,
+    size: (u16, u16),
+) -> impl Stream<Item = ExecEvent> + Send {
+    let shell = shell.map(str::to_owned);
     stream::once(async move {
-        match spawn(&kubeconfig, size) {
+        match spawn(shell, &kubeconfig, size) {
             Ok((pty, fd)) => {
                 let s = Session {
                     pty: Some(pty),
@@ -115,7 +128,7 @@ mod pty {
     use std::time::Duration;
 
     use alacritty_terminal::event::{OnResize as _, WindowSize};
-    use alacritty_terminal::tty::{self, ChildEvent, EventedPty, Options, Pty};
+    use alacritty_terminal::tty::{self, ChildEvent, EventedPty, Options, Pty, Shell};
     use anyhow::{Context as _, Result};
     use futures::{Stream, stream};
     use tokio::io::unix::AsyncFd;
@@ -132,9 +145,13 @@ mod pty {
         }
     }
 
-    /// Start `$SHELL` in a new PTY; also returns the PTY's (non-blocking)
-    /// master, registered with tokio.
-    pub fn spawn(kubeconfig: &Path, size: (u16, u16)) -> Result<(Pty, AsyncFd<File>)> {
+    /// Start `shell`, or else `$SHELL`, in a new PTY; also returns the PTY's
+    /// (non-blocking) master, registered with tokio.
+    pub fn spawn(
+        shell: Option<String>,
+        kubeconfig: &Path,
+        size: (u16, u16),
+    ) -> Result<(Pty, AsyncFd<File>)> {
         let env = HashMap::from([
             ("KUBECONFIG".to_owned(), kubeconfig.display().to_string()),
             ("TERM".to_owned(), "xterm-256color".to_owned()),
@@ -142,7 +159,7 @@ mod pty {
             ("TERM_PROGRAM".to_owned(), "orlens".to_owned()),
         ]);
         let options = Options {
-            shell: None,
+            shell: shell.map(|program| Shell::new(program, Vec::new())),
             working_directory: std::env::var_os("HOME").map(PathBuf::from),
             drain_on_exit: false,
             env,
@@ -262,7 +279,8 @@ mod tests {
         let path = PathBuf::from("/orlens-test/terminal.kubeconfig");
         let (in_tx, in_rx) = mpsc::unbounded_channel();
         let (_size_tx, size_rx) = mpsc::unbounded_channel();
-        let events = session(path, in_rx, size_rx, (80, 24));
+        // A plain sh: a user's zsh hooks may rewrite the exit status.
+        let events = session_in(Some("/bin/sh"), path, in_rx, size_rx, (80, 24));
         in_tx
             .send(b"echo \"kc=$KUBECONFIG\"; exit 3\n".to_vec())
             .unwrap();
