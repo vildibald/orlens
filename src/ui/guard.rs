@@ -65,6 +65,17 @@ impl AppShell {
         }
         cx.notify();
     }
+
+    /// Move pinned `context` to the hotbar slot of `target`.
+    pub fn move_pinned(context: &str, target: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(e) = AppSettings::move_pinned(cx, context, target) {
+            window.push_notification(
+                Notification::error(format!("{e:#}")).title("Pinned contexts not saved"),
+                cx,
+            );
+        }
+        cx.notify();
+    }
 }
 
 fn blocked(settings: &Settings, demo: bool, context: &str) -> Option<&'static str> {

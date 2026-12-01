@@ -305,6 +305,24 @@ impl Settings {
         self.pinned_contexts.iter().any(|c| c == context)
     }
 
+    /// Move pinned `context` to where pinned `target` is, so it takes that
+    /// slot; returns whether the order changed.
+    pub fn move_pinned(&mut self, context: &str, target: &str) -> bool {
+        let pins = &mut self.pinned_contexts;
+        let (Some(from), Some(to)) = (
+            pins.iter().position(|c| c == context),
+            pins.iter().position(|c| c == target),
+        ) else {
+            return false;
+        };
+        if from == to {
+            return false;
+        }
+        let c = pins.remove(from);
+        pins.insert(to, c);
+        true
+    }
+
     /// Pin `context` to the end of the hotbar, or unpin it; returns whether
     /// that changed.
     pub fn set_pinned(&mut self, context: &str, on: bool) -> bool {
@@ -436,6 +454,19 @@ impl AppSettings {
     pub fn set_pinned(cx: &mut App, context: &str, on: bool) -> Result<()> {
         if !Self::set(cx, |s| {
             s.set_pinned(context, on);
+        }) {
+            return Ok(());
+        }
+        Self::save_reporting(cx)
+    }
+
+    /// Move pinned `context` to the slot of `target` and save at once.
+    ///
+    /// # Errors
+    /// As for [`Self::set_read_only`].
+    pub fn move_pinned(cx: &mut App, context: &str, target: &str) -> Result<()> {
+        if !Self::set(cx, |s| {
+            s.move_pinned(context, target);
         }) {
             return Ok(());
         }
@@ -649,6 +680,18 @@ mod tests {
         assert!(s.set_read_only("prod", false));
         assert!(!s.is_read_only("prod"));
         assert!(s.is_read_only("dev"));
+    }
+
+    #[test]
+    fn move_pinned_takes_the_target_slot() {
+        let mut s = Settings::parse("pinned_contexts = [\"a\", \"b\", \"c\"]\n").unwrap();
+        assert!(s.move_pinned("a", "c"));
+        assert_eq!(s.pinned_contexts, ["b", "c", "a"]);
+        assert!(s.move_pinned("a", "b"));
+        assert_eq!(s.pinned_contexts, ["a", "b", "c"]);
+        assert!(!s.move_pinned("a", "a"));
+        assert!(!s.move_pinned("a", "gone"));
+        assert!(!s.move_pinned("gone", "a"));
     }
 
     #[test]

@@ -59,6 +59,28 @@ pub fn tooltip_text(c: &ContextInfo, conn: Option<&ConnState>, read_only: bool) 
     s
 }
 
+/// Drag payload of a hotbar avatar: the context being moved.
+#[derive(Clone)]
+struct DraggedContext(String);
+
+impl Render for DraggedContext {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let name = &self.0;
+        div()
+            .size(px(32.))
+            .rounded(px(8.))
+            .bg(avatar_color(name))
+            .opacity(0.85)
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(zpx(12.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(white())
+            .child(initials(name))
+    }
+}
+
 fn avatar(i: usize, c: &ContextInfo, shell: &AppShell, cx: &Context<AppShell>) -> impl IntoElement {
     let t = tokens(cx);
     let active = shell.active_context.as_deref() == Some(c.name.as_str());
@@ -68,6 +90,9 @@ fn avatar(i: usize, c: &ContextInfo, shell: &AppShell, cx: &Context<AppShell>) -
     let tip: SharedString = tooltip_text(c, conn, read_only).into();
     let name: SharedString = c.name.clone().into();
     let menu_name = c.name.clone();
+    let drag_name = c.name.clone();
+    let drop_target = c.name.clone();
+    let t_accent = t.accent;
     let weak = cx.entity().downgrade();
     h_flex()
         .id(("context", i))
@@ -130,6 +155,11 @@ fn avatar(i: usize, c: &ContextInfo, shell: &AppShell, cx: &Context<AppShell>) -
                 }),
         )
         .cursor_pointer()
+        .on_drag(DraggedContext(drag_name), |d, _, _, cx| cx.new(|_| d.clone()))
+        .drag_over::<DraggedContext>(move |d, _, _, _| d.border_t_2().border_color(t_accent))
+        .on_drop(cx.listener(move |_, d: &DraggedContext, window, cx| {
+            AppShell::move_pinned(&d.0, &drop_target, window, cx);
+        }))
         .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
         .on_click(cx.listener(move |this, _, window, cx| {
             this.open_context(name.clone(), window, cx);
