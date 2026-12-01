@@ -122,16 +122,14 @@ pub fn provider(kind: &str) -> Option<&'static Provider> {
 fn node_filter(o: &QueryOpts, label: &str) -> String {
     o.nodes
         .as_ref()
-        .map(|n| format!("{{{label}=~\"{n}\"}}"))
-        .unwrap_or_default()
+        .map_or_default(|n| format!("{{{label}=~\"{n}\"}}"))
 }
 
 /// `,label=~"nodes"`, or nothing without a node filter.
 fn node_filter_additive(o: &QueryOpts, label: &str) -> String {
     o.nodes
         .as_ref()
-        .map(|n| format!(",{label}=~\"{n}\""))
-        .unwrap_or_default()
+        .map_or_default(|n| format!(",{label}=~\"{n}\""))
 }
 
 /// Requests and limits of pending and running pods; capacities of nodes.
@@ -209,12 +207,11 @@ fn pod_usage(o: &QueryOpts, label: &str) -> String {
 fn node_exporter_join(o: &QueryOpts) -> String {
     o.nodes
         .as_ref()
-        .map(|n| {
+        .map_or_default(|n| {
             format!(
                 " * on (pod,namespace) group_left(node) topk by (namespace, pod) (1, max by (namespace, pod, node) (kube_pod_info{{node=~\"{n}\"}}))"
             )
         })
-        .unwrap_or_default()
 }
 
 /// The Prometheus Operator and `OpenShift` queries.
@@ -243,17 +240,14 @@ fn gke(o: &QueryOpts, m: Metric) -> Option<String> {
         format!("kubernetes_io:{path}{{{}}}", all.join(","))
     };
     let node_matchers = |resource: &str| -> Vec<String> {
-        o.nodes
-            .as_ref()
-            .map(|n| {
-                let label = if resource == "k8s_node" {
-                    "node_name"
-                } else {
-                    NODE_LABEL
-                };
-                vec![format!("{label}=~\"{n}\"")]
-            })
-            .unwrap_or_default()
+        o.nodes.as_ref().map_or_default(|n| {
+            let label = if resource == "k8s_node" {
+                "node_name"
+            } else {
+                NODE_LABEL
+            };
+            vec![format!("{label}=~\"{n}\"")]
+        })
     };
     let containers = |path: &str| {
         let s = series(path, "k8s_container", &[]);
@@ -325,7 +319,7 @@ type Found = (String, String, i32, Option<String>);
 /// # Errors
 /// If no provider finds a service.
 pub async fn detect(client: Client, over: Option<&PrometheusOverride>) -> Result<Details> {
-    let prefix = over.map(|o| o.prefix.clone()).unwrap_or_default();
+    let prefix = over.map_or_default(|o| o.prefix.clone());
     let https = over.is_some_and(|o| o.https);
     let wanted = over.and_then(|o| o.provider.as_deref());
     let path = |ns: &str, svc: &str, port: i32| {

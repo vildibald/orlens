@@ -158,13 +158,12 @@ fn stale_ids() -> Vec<String> {
     std::process::Command::new("docker")
         .args(["ps", "-aq", "--filter", "label=orlens-test=k3s"])
         .output()
-        .map(|o| {
+        .map_or_default(|o| {
             String::from_utf8_lossy(&o.stdout)
                 .split_whitespace()
                 .map(str::to_owned)
                 .collect()
         })
-        .unwrap_or_default()
 }
 
 fn stop_stale() {

@@ -175,10 +175,7 @@ fn containers(obj: &Value) -> Vec<Container> {
                     .and_then(|s| s.get("restartCount"))
                     .and_then(Value::as_i64)
                     .unwrap_or(0),
-                state: st
-                    .and_then(|s| s.get("state"))
-                    .map(state)
-                    .unwrap_or_default(),
+                state: st.and_then(|s| s.get("state")).map_or_default(state),
             }
         })
     };

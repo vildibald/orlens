@@ -72,11 +72,10 @@ impl Row for NodeRow {
             created: created(meta),
             allocatable: st
                 .and_then(|s| s.allocatable.as_ref())
-                .map(|a| Usage {
+                .map_or_default(|a| Usage {
                     cpu_m: a.get("cpu").and_then(|q| cpu_millis(&q.0)).unwrap_or(0),
                     mem_kib: a.get("memory").and_then(|q| mem_kib(&q.0)).unwrap_or(0),
-                })
-                .unwrap_or_default(),
+                }),
         })
     }
 }

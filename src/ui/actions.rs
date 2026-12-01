@@ -436,7 +436,7 @@ fn port_forward_dialog(
     let remote = cx.new(|cx| {
         InputState::new(window, cx)
             .placeholder("Port")
-            .default_value(first_port.map(|p| p.to_string()).unwrap_or_default())
+            .default_value(first_port.map_or_default(|p| p.to_string()))
     });
     let local = cx.new(|cx| {
         InputState::new(window, cx)
@@ -444,8 +444,7 @@ fn port_forward_dialog(
             .default_value(
                 first_port
                     .and_then(default_local)
-                    .map(|p| p.to_string())
-                    .unwrap_or_default(),
+                    .map_or_default(|p| p.to_string()),
             )
     });
     let open = Rc::new(Cell::new(false));
@@ -466,9 +465,7 @@ fn port_forward_dialog(
                 .label(label)
                 .on_click(move |_, window, cx| {
                     remote.update(cx, |s, cx| s.set_value(port.to_string(), window, cx));
-                    let l = default_local(port)
-                        .map(|p| p.to_string())
-                        .unwrap_or_default();
+                    let l = default_local(port).map_or_default(|p| p.to_string());
                     local.update(cx, |s, cx| s.set_value(l, window, cx));
                 })
         });

@@ -995,8 +995,7 @@ impl ClusterOverview {
         let head = |label: &'static str, col: Option<WarnCol>, w: Option<f32>| {
             let arrow = col
                 .filter(|c| *c == self.sort.0)
-                .map(|_| if self.sort.1 { " ▲" } else { " ▼" })
-                .unwrap_or_default();
+                .map_or_default(|_| if self.sort.1 { " ▲" } else { " ▼" });
             let cell = div()
                 .id(label)
                 .truncate()
@@ -1160,24 +1159,18 @@ fn local(secs: i64) -> Option<jiff::Zoned> {
 
 /// Unix seconds as `YYYY-MM-DDTHH:MM` in local time.
 fn format_local(secs: i64) -> String {
-    local(secs)
-        .map(|z| z.strftime("%Y-%m-%dT%H:%M").to_string())
-        .unwrap_or_default()
+    local(secs).map_or_default(|z| z.strftime("%Y-%m-%dT%H:%M").to_string())
 }
 
 /// Unix seconds as `DD/MM/YYYY HH:MM` in local time.
 fn format_display(secs: i64) -> String {
-    local(secs)
-        .map(|z| z.strftime("%d/%m/%Y %H:%M").to_string())
-        .unwrap_or_default()
+    local(secs).map_or_default(|z| z.strftime("%d/%m/%Y %H:%M").to_string())
 }
 
 /// A chart tick: `HH:MM`, with the date for spans over a day.
 fn format_tick(secs: i64, long: bool) -> String {
     let f = if long { "%d/%m %H:%M" } else { "%H:%M" };
-    local(secs)
-        .map(|z| z.strftime(f).to_string())
-        .unwrap_or_default()
+    local(secs).map_or_default(|z| z.strftime(f).to_string())
 }
 
 #[cfg(test)]

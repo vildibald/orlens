@@ -371,13 +371,10 @@ impl<R: TableRow> TableDelegate for ResourceTableDelegate<R> {
     }
 
     fn cell_text(&self, row_ix: usize, col_ix: usize, _: &App) -> String {
-        self.model
-            .row(row_ix)
-            .map(|r| {
-                self.model
-                    .usage_text(r, col_ix)
-                    .unwrap_or_else(|| r.cell_text(col_ix, now()))
-            })
-            .unwrap_or_default()
+        self.model.row(row_ix).map_or_default(|r| {
+            self.model
+                .usage_text(r, col_ix)
+                .unwrap_or_else(|| r.cell_text(col_ix, now()))
+        })
     }
 }

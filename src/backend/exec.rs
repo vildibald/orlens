@@ -232,7 +232,7 @@ pub async fn create_node_shell(
             Some(anyhow!(
                 "node-shell pod {name} did not start within {}s{}",
                 NODE_SHELL_START.as_secs(),
-                why.map(|w| format!(": {w}")).unwrap_or_default()
+                why.map_or_default(|w| format!(": {w}"))
             ))
         }
     };

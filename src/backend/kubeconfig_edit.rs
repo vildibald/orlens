@@ -32,8 +32,7 @@ pub fn default_paths() -> Vec<PathBuf> {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .filter(|h| !h.is_empty())
-        .map(|h| vec![PathBuf::from(h).join(".kube").join("config")])
-        .unwrap_or_default()
+        .map_or_default(|h| vec![PathBuf::from(h).join(".kube").join("config")])
 }
 
 /// The file (or pasted source) that defines `name` in the merged

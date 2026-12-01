@@ -51,8 +51,7 @@ pub async fn fetch_schema(client: Client, info: &ApiResourceInfo) -> Result<Sche
         .with_context(|| format!("reading the OpenAPI schema of {key}"))?;
     let components = doc
         .pointer_mut("/components/schemas")
-        .map(Value::take)
-        .unwrap_or_default();
+        .map_or_default(Value::take);
     let kind = find_kind(&components, info)
         .ok_or_else(|| anyhow!("no OpenAPI schema for {}", info.kind))?
         .clone();
@@ -190,13 +189,12 @@ fn ref_key(s: &Value) -> Option<String> {
 fn required_of(s: &Value) -> HashSet<String> {
     s.get("required")
         .and_then(Value::as_array)
-        .map(|a| {
+        .map_or_default(|a| {
             a.iter()
                 .filter_map(Value::as_str)
                 .map(str::to_owned)
                 .collect()
         })
-        .unwrap_or_default()
 }
 
 /// The template value of a field with schema `s`: its default, the

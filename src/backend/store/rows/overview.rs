@@ -97,7 +97,7 @@ impl Row for OvPod {
         let meta = &pod.metadata;
         let uid = Uid::from_meta(meta)?;
         let spec = pod.spec.as_ref();
-        let containers = spec.map(|s| s.containers.as_slice()).unwrap_or_default();
+        let containers = spec.map_or_default(|s| s.containers.as_slice());
         let sum =
             |pick: fn(&Container) -> Option<&std::collections::BTreeMap<String, Quantity>>| {
                 containers
@@ -229,7 +229,7 @@ fn unready_containers(pod: &Pod) -> bool {
         .unwrap_or_default()
         .iter()
         .filter(|c| c.restart_policy.as_deref() == Some("Always"));
-    let containers = spec.map(|s| s.containers.as_slice()).unwrap_or_default();
+    let containers = spec.map_or_default(|s| s.containers.as_slice());
     sidecars
         .chain(containers)
         .any(|c| unready(by_name(&c.name)))

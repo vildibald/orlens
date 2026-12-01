@@ -253,9 +253,7 @@ impl WorkloadsOverview {
         let now = now();
         let header_cell = |label: &'static str, col: Option<EventCol>, width: Option<f32>| {
             let sorted = col.filter(|c| *c == self.sort.0);
-            let arrow = sorted
-                .map(|_| if self.sort.1 { " ▲" } else { " ▼" })
-                .unwrap_or_default();
+            let arrow = sorted.map_or_default(|_| if self.sort.1 { " ▲" } else { " ▼" });
             let cell = div()
                 .id(label)
                 .truncate()

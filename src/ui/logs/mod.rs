@@ -419,8 +419,7 @@ impl LogsView {
             s.target
                 .container
                 .as_ref()
-                .map(|c| format!("-{c}"))
-                .unwrap_or_default(),
+                .map_or_default(|c| format!("-{c}")),
             if s.previous { "-previous" } else { "" }
         );
         let picked = cx.prompt_for_new_path(&download_dir(), Some(&name));
@@ -879,14 +878,13 @@ impl Render for LogsView {
 
 /// A pod's containers as `(name, init)`.
 pub fn containers(pod: Option<&Extra>) -> Vec<(String, bool)> {
-    pod.map(|e| {
+    pod.map_or_default(|e| {
         e.details
             .containers
             .iter()
             .map(|c| (c.name.clone(), c.init))
             .collect()
     })
-    .unwrap_or_default()
 }
 
 fn status(t: &Tokens, s: &Status) -> Div {

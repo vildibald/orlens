@@ -35,9 +35,7 @@ impl Store {
     /// Remembered file and folder sources; empty if none were saved or the
     /// list cannot be read.
     pub fn read_sources(&self) -> Vec<Source> {
-        fs::read_to_string(self.root.join(SOURCES))
-            .map(|t| parse(&t))
-            .unwrap_or_default()
+        fs::read_to_string(self.root.join(SOURCES)).map_or_default(|t| parse(&t))
     }
 
     /// Replace the remembered list. `Raw` sources are not written.

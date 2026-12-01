@@ -186,7 +186,7 @@ impl ClientPool {
         let sources = self.sources.lock().await.clone();
         let store = self.store.clone();
         tokio::task::spawn_blocking(move || {
-            let pasted = store.as_ref().map(|s| s.pasted_files()).unwrap_or_default();
+            let pasted = store.as_ref().map_or_default(|s| s.pasted_files());
             sources
                 .into_iter()
                 .map(LoadedSource::Source)

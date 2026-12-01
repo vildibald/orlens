@@ -63,8 +63,7 @@ pub async fn printer_columns(
     let crds = Api::<CustomResourceDefinition>::all(client);
     crds.get(&format!("{}.{}", info.plural, info.group))
         .await
-        .map(|crd| rows::printer_columns(&crd, &info.version))
-        .unwrap_or_default()
+        .map_or_default(|crd| rows::printer_columns(&crd, &info.version))
 }
 
 pub const fn group_label(group: &str) -> &str {
@@ -84,14 +83,12 @@ pub async fn discover(client: Client) -> Result<Vec<ApiResourceInfo>> {
     let (discovery, crd_list) =
         futures::join!(Discovery::new(client).run(), crds.list_metadata(&lp));
     let discovery = discovery.context("running API discovery")?;
-    let crd_names: HashSet<String> = crd_list
-        .map(|l| {
-            l.items
-                .into_iter()
-                .filter_map(|c| c.metadata.name)
-                .collect()
-        })
-        .unwrap_or_default();
+    let crd_names: HashSet<String> = crd_list.map_or_default(|l| {
+        l.items
+            .into_iter()
+            .filter_map(|c| c.metadata.name)
+            .collect()
+    });
 
     let mut out: Vec<ApiResourceInfo> = discovery
         .groups()

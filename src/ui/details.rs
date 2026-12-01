@@ -278,8 +278,7 @@ fn usage_chart(t: &Tokens, col: UsageCol, u: &UsageView) -> Div {
     let current = u
         .samples
         .last()
-        .map(|&(_, x)| metrics::cell(Some(x), col, u.allocatable))
-        .unwrap_or_default();
+        .map_or_default(|&(_, x)| metrics::cell(Some(x), col, u.allocatable));
     let max = u.samples.iter().map(|&(_, x)| value(x)).max().unwrap_or(0);
     // (time label, plotted value, raw value for the tooltip)
     let data: Vec<(SharedString, f64, u32)> = u

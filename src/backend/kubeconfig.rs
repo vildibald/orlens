@@ -219,7 +219,7 @@ fn context_infos(kc: &Kubeconfig) -> Vec<ContextInfo> {
         .iter()
         .map(|nc| {
             let ctx = nc.context.as_ref();
-            let cluster = ctx.map(|c| c.cluster.clone()).unwrap_or_default();
+            let cluster = ctx.map_or_default(|c| c.cluster.clone());
             let user = ctx.and_then(|c| c.user.clone());
             let server = kc
                 .clusters

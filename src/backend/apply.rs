@@ -226,11 +226,7 @@ pub fn classify(e: kube::Error) -> ApplyError {
     let kube::Error::Api(s) = e else {
         return ApplyError::Other(e.into());
     };
-    let causes = s
-        .details
-        .as_ref()
-        .map(|d| d.causes.as_slice())
-        .unwrap_or_default();
+    let causes = s.details.as_ref().map_or_default(|d| d.causes.as_slice());
     if s.is_conflict() {
         let conflicts: Vec<String> = causes
             .iter()

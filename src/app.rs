@@ -1665,10 +1665,7 @@ impl AppShell {
         .detach();
         let settings = cx.global::<AppSettings>();
         if let Some(e) = settings.load_error.clone() {
-            let path = settings
-                .path()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default();
+            let path = settings.path().map_or_default(|p| p.display().to_string());
             cx.defer_in(window, move |_, window, cx| {
                 window.push_notification(
                     Notification::warning(format!(
