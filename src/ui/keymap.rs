@@ -102,7 +102,7 @@ pub fn find(name: &str) -> Option<&'static ActionInfo> {
     ACTIONS.iter().find(|a| a.name == name)
 }
 
-/// Default bindings, JetBrains style: (keystrokes, action name).
+/// Default bindings, `JetBrains` style: (keystrokes, action name).
 #[cfg(target_os = "macos")]
 const DEFAULTS: &[(&str, &str)] = &[
     ("cmd-shift-a", "FindAction"),

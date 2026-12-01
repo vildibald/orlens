@@ -1805,7 +1805,7 @@ impl AppShell {
 
     /// Whether the main pane shows the contexts list, which has no
     /// resources nor dock to go with it.
-    pub fn contexts_view_shown(&self) -> bool {
+    pub const fn contexts_view_shown(&self) -> bool {
         self.contexts_list.open && matches!(&self.contexts, Contexts::Loaded(l) if !l.is_empty())
     }
 

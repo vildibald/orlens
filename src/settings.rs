@@ -670,8 +670,10 @@ mod tests {
             name: name.into(),
             resources: Vec::new(),
         };
-        let mut s = Settings::default();
-        s.sections = vec![section("All")];
+        let mut s = Settings {
+            sections: vec![section("All")],
+            ..Settings::default()
+        };
         s.context_sections
             .insert("dev".into(), vec![section("Dev")]);
         let back = Settings::parse(&s.to_toml().unwrap()).unwrap();
