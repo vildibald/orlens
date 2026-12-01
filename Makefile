@@ -3,7 +3,7 @@ CARGO ?= cargo
 # Strict lint levels (clippy all + pedantic + nursery) are configured in Cargo.toml [lints].
 CLIPPY_FLAGS := -D warnings
 
-.PHONY: all lint fmt test coverage build release run run-release clean install-desktop package-mac install-mac package-linux install-linux uninstall-linux install
+.PHONY: all lint fmt test coverage build release run run-release clean install-desktop package-mac install-mac package-linux install-linux uninstall-linux uninstall-mac uninstall
 
 all: lint test build
 
@@ -112,10 +112,22 @@ uninstall-linux:
 		$(PREFIX)/share/icons/hicolor/scalable/apps/orlens.svg
 	-update-desktop-database $(PREFIX)/share/applications >/dev/null 2>&1
 
+uninstall-mac:
+	rm -rf $(APPS_DIR)/$(APP_NAME).app
+	@echo "Removed $(APPS_DIR)/$(APP_NAME).app"
+
 # Platform-aware install: the app bundle on macOS, binary + desktop entry elsewhere.
 install:
 ifeq ($(shell uname),Darwin)
 	$(MAKE) install-mac
 else
 	$(MAKE) install-linux
+endif
+
+# Platform-aware uninstall, the counterpart of `install`.
+uninstall:
+ifeq ($(shell uname),Darwin)
+	$(MAKE) uninstall-mac
+else
+	$(MAKE) uninstall-linux
 endif

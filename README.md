@@ -31,7 +31,22 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 rustup default stable
 ```
 
-- `kubectl` should already be on your `PATH`; exec-auth plugins such as `kubelogin` are only needed by kubeconfigs that use them.
+- [`kubectl`](https://kubernetes.io/docs/tasks/tools/) on your `PATH`.
+- [`kubelogin`](https://github.com/int128/kubelogin) (`kubectl oidc-login`), only for kubeconfigs that use OIDC exec auth. Other exec-auth plugins (e.g. cloud CLIs) are likewise only needed if your kubeconfig references them.
+
+Install `kubectl` and `kubelogin` with your package manager:
+
+```sh
+# macOS
+brew install kubectl int128/kubelogin/kubelogin
+```
+
+```sh
+# Linux: kubectl via your distro or the official docs, kubelogin via krew or a release binary
+kubectl krew install oidc-login
+```
+
+Krew itself is installed as described at <https://krew.sigs.k8s.io/docs/user-guide/setup/install/>.
 
 #### Linux
 
@@ -78,27 +93,9 @@ The app reads your existing kubeconfig (`~/.kube/config` and `$KUBECONFIG`); not
 ### Install to OS
 
 ```sh
-make install
+make install                    # app bundle in /Applications on macOS; binary, desktop entry and icon in ~/.local on Linux
+make uninstall                  # removes them again (PREFIX=... / APPS_DIR=... override the locations)
 ```
-
-### Linux package
-
-```sh
-make package-linux              # target/dist/orlens-<version>-linux-<arch>.tar.gz (bin/, share/applications/, share/icons/)
-make install-linux              # installs binary, desktop entry and icon into ~/.local (override with PREFIX=...)
-make uninstall-linux            # removes them again
-```
-
-The tarball is laid out as a prefix: `tar -xzf orlens-*.tar.gz --strip-components=1 -C ~/.local`.
-
-### macOS app bundle
-
-```sh
-make package-mac                # target/dist/orlens-<version>-<arch>.dmg, icon rendered from assets/icons/orlens.svg
-make install-mac                # also copies orlens.app into /Applications (override with APPS_DIR=...) for Finder/Spotlight
-```
-
-The bundle is ad-hoc signed only, so a copy downloaded from elsewhere needs right-click > Open on first launch.
 
 ### Development
 
