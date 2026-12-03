@@ -1,0 +1,405 @@
+# Derived from the upstream OpenTelemetry Demo compose files (v3.1.0).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: frontend
+  namespace: opentelemetry-demo
+  labels:
+    app.kubernetes.io/name: frontend
+    app.kubernetes.io/part-of: opentelemetry-demo
+    app.kubernetes.io/component: frontend
+    app.kubernetes.io/version: "3.1.0"
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: frontend
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: frontend
+        app.kubernetes.io/part-of: opentelemetry-demo
+        app.kubernetes.io/component: frontend
+        app.kubernetes.io/version: "3.1.0"
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: frontend
+          image: ghcr.io/open-telemetry/demo:3.1.0-frontend
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: grpc-http
+              containerPort: 8080
+          env:
+            - name: PORT
+              value: "8080"
+            - name: FRONTEND_ADDR
+              value: "frontend:8080"
+            - name: AD_ADDR
+              value: "ad:9555"
+            - name: CART_ADDR
+              value: "cart:7070"
+            - name: CHECKOUT_ADDR
+              value: "checkout:5050"
+            - name: CURRENCY_ADDR
+              value: "currency:7001"
+            - name: PRODUCT_CATALOG_ADDR
+              value: "product-catalog:3550"
+            - name: RECOMMENDATION_ADDR
+              value: "recommendation:9001"
+            - name: SHIPPING_ADDR
+              value: "http://shipping:50050"
+            - name: ENV_PLATFORM
+              value: "local"
+            - name: WEB_OTEL_SERVICE_NAME
+              value: "frontend-web"
+            - name: PUBLIC_OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
+              value: "http://localhost:8080/otlp-http/v1/traces"
+            - name: PUBLIC_OTEL_EXPORTER_OTLP_LOGS_ENDPOINT
+              value: "http://localhost:8080/otlp-http/v1/logs"
+            - name: OTEL_COLLECTOR_HOST
+              value: "otel-collector"
+            - name: FLAGD_HOST
+              value: "flagd"
+            - name: FLAGD_PORT
+              value: "8013"
+            - name: OTEL_SERVICE_NAME
+              value: "frontend"
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: "http://otel-collector:4317"
+            - name: OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE
+              value: "cumulative"
+            - name: OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION
+              value: "explicit_bucket_histogram"
+            - name: OTEL_RESOURCE_ATTRIBUTES
+              value: "service.namespace=opentelemetry-demo,service.version=3.1.0,service.criticality=critical"
+          resources:
+            requests:
+              cpu: 100m
+              memory: 150Mi
+            limits:
+              memory: 250Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: frontend
+  namespace: opentelemetry-demo
+  labels:
+    app.kubernetes.io/name: frontend
+spec:
+  selector:
+    app.kubernetes.io/name: frontend
+  ports:
+    - name: grpc-http
+      port: 8080
+      targetPort: 8080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: image-provider
+  namespace: opentelemetry-demo
+  labels:
+    app.kubernetes.io/name: image-provider
+    app.kubernetes.io/part-of: opentelemetry-demo
+    app.kubernetes.io/component: image-provider
+    app.kubernetes.io/version: "3.1.0"
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: image-provider
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: image-provider
+        app.kubernetes.io/part-of: opentelemetry-demo
+        app.kubernetes.io/component: image-provider
+        app.kubernetes.io/version: "3.1.0"
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: image-provider
+          image: ghcr.io/open-telemetry/demo:3.1.0-image-provider
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: grpc-http
+              containerPort: 8081
+          env:
+            - name: IMAGE_PROVIDER_PORT
+              value: "8081"
+            - name: OTEL_COLLECTOR_HOST
+              value: "otel-collector"
+            - name: OTEL_COLLECTOR_PORT_GRPC
+              value: "4317"
+            - name: OTEL_SERVICE_NAME
+              value: "image-provider"
+            - name: OTEL_RESOURCE_ATTRIBUTES
+              value: "service.namespace=opentelemetry-demo,service.version=3.1.0,service.criticality=low"
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              memory: 120Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: image-provider
+  namespace: opentelemetry-demo
+  labels:
+    app.kubernetes.io/name: image-provider
+spec:
+  selector:
+    app.kubernetes.io/name: image-provider
+  ports:
+    - name: grpc-http
+      port: 8081
+      targetPort: 8081
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: frontend-proxy
+  namespace: opentelemetry-demo
+  labels:
+    app.kubernetes.io/name: frontend-proxy
+    app.kubernetes.io/part-of: opentelemetry-demo
+    app.kubernetes.io/component: frontend
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: frontend-proxy
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: frontend-proxy
+        app.kubernetes.io/part-of: opentelemetry-demo
+        app.kubernetes.io/component: frontend
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: frontend-proxy
+          image: ghcr.io/open-telemetry/demo:3.1.0-frontend-proxy
+          imagePullPolicy: IfNotPresent
+          ports:
+            - {name: http, containerPort: 8080}
+            - {name: admin, containerPort: 10000}
+          env:
+            - name: ENVOY_PORT
+              value: "8080"
+            - name: ENVOY_ADDR
+              value: "0.0.0.0"
+            - name: ENVOY_ADMIN_PORT
+              value: "10000"
+            - name: FRONTEND_HOST
+              value: "frontend"
+            - name: FRONTEND_PORT
+              value: "8080"
+            - name: FLAGD_HOST
+              value: "flagd"
+            - name: FLAGD_PORT
+              value: "8013"
+            - name: FLAGD_UI_HOST
+              value: "flagd-ui"
+            - name: FLAGD_UI_PORT
+              value: "4000"
+            - name: LOCUST_WEB_HOST
+              value: "load-generator"
+            - name: LOCUST_WEB_PORT
+              value: "8089"
+            - name: TELEMETRY_DOCS_HOST
+              value: "telemetry-docs"
+            - name: TELEMETRY_DOCS_PORT
+              value: "8000"
+            - name: IMAGE_PROVIDER_HOST
+              value: "image-provider"
+            - name: IMAGE_PROVIDER_PORT
+              value: "8081"
+            - name: OTEL_COLLECTOR_HOST
+              value: "otel-collector"
+            - name: OTEL_COLLECTOR_PORT_GRPC
+              value: "4317"
+            - name: OTEL_COLLECTOR_PORT_HTTP
+              value: "4318"
+            - name: GRAFANA_HOST
+              value: "grafana"
+            - name: GRAFANA_PORT
+              value: "3000"
+            - name: JAEGER_HOST
+              value: "jaeger"
+            - name: JAEGER_UI_PORT
+              value: "16686"
+            - name: OPAMP_SERVER_HOST
+              value: "opamp-server"
+            - name: OPAMP_SERVER_UI_PORT
+              value: "4321"
+            - name: FIREPIT_HOST
+              value: "firepit"
+            - name: FIREPIT_PORT
+              value: "8080"
+            - name: CHATBOT_HOST
+              value: "chatbot"
+            - name: CHATBOT_PORT
+              value: "7860"
+            - name: OTEL_SERVICE_NAME
+              value: "frontend-proxy"
+            - name: OTEL_SERVICE_NAMESPACE
+              value: "opentelemetry-demo"
+            - name: OTEL_RESOURCE_ATTRIBUTES
+              value: "service.namespace=opentelemetry-demo,service.version=3.1.0,service.criticality=critical"
+          resources:
+            requests: {cpu: 20m, memory: 50Mi}
+            limits: {memory: 100Mi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: frontend-proxy
+  namespace: opentelemetry-demo
+spec:
+  type: NodePort
+  selector:
+    app.kubernetes.io/name: frontend-proxy
+  ports:
+    - {name: http, port: 8080, targetPort: 8080, nodePort: 30080}
+    - {name: admin, port: 10000, targetPort: 10000}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: load-generator
+  namespace: opentelemetry-demo
+  labels:
+    app.kubernetes.io/name: load-generator
+    app.kubernetes.io/part-of: opentelemetry-demo
+    app.kubernetes.io/component: load-generator
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: load-generator
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: load-generator
+        app.kubernetes.io/part-of: opentelemetry-demo
+        app.kubernetes.io/component: load-generator
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: load-generator
+          image: ghcr.io/open-telemetry/demo:3.1.0-load-generator
+          imagePullPolicy: IfNotPresent
+          ports:
+            - {name: http, containerPort: 8089}
+          env:
+            - name: LOCUST_WEB_PORT
+              value: "8089"
+            - name: LOCUST_WEB_HOST
+              value: "0.0.0.0"
+            - name: LOCUST_USERS
+              value: "5"
+            - name: LOCUST_HOST
+              value: "http://frontend-proxy:8080"
+            - name: LOCUST_HEADLESS
+              value: "false"
+            - name: LOCUST_AUTOSTART
+              value: "true"
+            - name: LOCUST_BROWSER_TRAFFIC_ENABLED
+              value: "false"
+            - name: LOCUST_HTTP_USER_WEIGHT
+              value: "9"
+            - name: LOCUST_BROWSER_USER_WEIGHT
+              value: "1"
+            - name: FLAGD_HOST
+              value: "flagd"
+            - name: FLAGD_PORT
+              value: "8013"
+            - name: FLAGD_OFREP_PORT
+              value: "8016"
+            - name: OTEL_SERVICE_NAME
+              value: "load-generator"
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: "http://otel-collector:4318"
+            - name: OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE
+              value: "cumulative"
+            - name: OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION
+              value: "explicit_bucket_histogram"
+            - name: OTEL_PYTHON_SDK_INTERNAL_METRICS_ENABLED
+              value: "true"
+            - name: PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION
+              value: "python"
+            - name: OTEL_RESOURCE_ATTRIBUTES
+              value: "service.namespace=opentelemetry-demo,service.version=3.1.0,service.criticality=low"
+          resources:
+            requests: {cpu: 20m, memory: 256Mi}
+            limits: {memory: 1500Mi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: load-generator
+  namespace: opentelemetry-demo
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: load-generator
+  ports:
+    - {name: http, port: 8089, targetPort: 8089}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: telemetry-docs
+  namespace: opentelemetry-demo
+  labels:
+    app.kubernetes.io/name: telemetry-docs
+    app.kubernetes.io/part-of: opentelemetry-demo
+    app.kubernetes.io/component: telemetry-docs
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: telemetry-docs
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: telemetry-docs
+        app.kubernetes.io/part-of: opentelemetry-demo
+        app.kubernetes.io/component: telemetry-docs
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: telemetry-docs
+          image: ghcr.io/open-telemetry/demo:3.1.0-telemetry-docs
+          imagePullPolicy: IfNotPresent
+          ports:
+            - {name: http, containerPort: 8000}
+          env:
+            - name: TELEMETRY_DOCS_PORT
+              value: "8000"
+            - name: OTEL_COLLECTOR_HOST
+              value: "otel-collector"
+            - name: OTEL_COLLECTOR_PORT_GRPC
+              value: "4317"
+            - name: OTEL_SERVICE_NAME
+              value: "telemetry-docs"
+          resources:
+            requests: {cpu: 20m, memory: 32Mi}
+            limits: {memory: 100Mi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: telemetry-docs
+  namespace: opentelemetry-demo
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: telemetry-docs
+  ports:
+    - {name: http, port: 8000, targetPort: 8000}

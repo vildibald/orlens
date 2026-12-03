@@ -1,0 +1,111 @@
+# Derived from the upstream OpenTelemetry Demo compose files (v3.1.0).
+# Slimmed-down collector: receives OTLP from every service and drops it into
+# the debug exporter, Jaeger (traces) and Prometheus (metrics, incl. span metrics).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: otel-collector-config
+  namespace: opentelemetry-demo
+  labels:
+    app.kubernetes.io/name: otel-collector
+    app.kubernetes.io/part-of: opentelemetry-demo
+    app.kubernetes.io/component: otel-collector
+data:
+  config.yaml: |
+    receivers:
+      otlp:
+        protocols:
+          grpc:
+            endpoint: 0.0.0.0:4317
+          http:
+            endpoint: 0.0.0.0:4318
+            cors:
+              allowed_origins: ["http://*", "https://*"]
+              allowed_headers: ["content-type", "traceparent", "baggage"]
+    processors:
+      memory_limiter:
+        check_interval: 5s
+        limit_mib: 300
+        spike_limit_mib: 80
+      batch: {}
+    exporters:
+      debug:
+        verbosity: basic
+      otlp/jaeger:
+        endpoint: jaeger.monitoring.svc:4317
+        tls:
+          insecure: true
+      prometheus:
+        endpoint: 0.0.0.0:8889
+        resource_to_telemetry_conversion:
+          enabled: true
+    connectors:
+      spanmetrics: {}
+    service:
+      pipelines:
+        traces:
+          receivers: [otlp]
+          processors: [memory_limiter, batch]
+          exporters: [debug, otlp/jaeger, spanmetrics]
+        metrics:
+          receivers: [otlp, spanmetrics]
+          processors: [memory_limiter, batch]
+          exporters: [debug, prometheus]
+        logs:
+          receivers: [otlp]
+          processors: [memory_limiter, batch]
+          exporters: [debug]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: otel-collector
+  namespace: opentelemetry-demo
+  labels:
+    app.kubernetes.io/name: otel-collector
+    app.kubernetes.io/part-of: opentelemetry-demo
+    app.kubernetes.io/component: otel-collector
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: otel-collector
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: otel-collector
+        app.kubernetes.io/part-of: opentelemetry-demo
+        app.kubernetes.io/component: otel-collector
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: otel-collector
+          image: ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:0.166.0
+          imagePullPolicy: IfNotPresent
+          args: ["--config=/etc/otelcol/config.yaml"]
+          ports:
+            - {name: otlp-grpc, containerPort: 4317}
+            - {name: otlp-http, containerPort: 4318}
+            - {name: prometheus, containerPort: 8889}
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {memory: 400Mi}
+          volumeMounts:
+            - {name: config, mountPath: /etc/otelcol}
+      volumes:
+        - name: config
+          configMap:
+            name: otel-collector-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: otel-collector
+  namespace: opentelemetry-demo
+spec:
+  selector:
+    app.kubernetes.io/name: otel-collector
+  ports:
+    - {name: otlp-grpc, port: 4317, targetPort: 4317}
+    - {name: otlp-http, port: 4318, targetPort: 4318}
+    - {name: prometheus, port: 8889, targetPort: 8889}

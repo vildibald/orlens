@@ -1,0 +1,639 @@
+# Derived from the upstream OpenTelemetry Demo compose files (v3.1.0).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: flagd-config
+  namespace: opentelemetry-demo
+  labels:
+    app.kubernetes.io/name: flagd
+    app.kubernetes.io/part-of: opentelemetry-demo
+    app.kubernetes.io/component: flagd
+data:
+  demo.flagd.json: |
+    {
+      "$schema": "https://flagd.dev/schema/v0/flags.json",
+      "flags": {
+        "adFailure": {
+          "defaultVariant": "off",
+          "description": "Fail ad service",
+          "state": "ENABLED",
+          "variants": {
+            "off": false,
+            "on": true
+          }
+        },
+        "adHighCpu": {
+          "defaultVariant": "off",
+          "description": "Triggers high cpu load in the ad service",
+          "state": "ENABLED",
+          "variants": {
+            "off": false,
+            "on": true
+          }
+        },
+        "adManualGc": {
+          "defaultVariant": "off",
+          "description": "Triggers full manual garbage collections in the ad service",
+          "state": "ENABLED",
+          "variants": {
+            "off": false,
+            "on": true
+          }
+        },
+        "aiRunawayAgent": {
+          "defaultVariant": "off",
+          "description": "forces the agent to keep looping tool calls until it hits its recursion limit",
+          "state": "ENABLED",
+          "variants": {
+            "off": 0,
+            "on": 20
+          }
+        },
+        "aiSlowResponse": {
+          "defaultVariant": "off",
+          "description": "slow LLM responses in the agent service",
+          "state": "ENABLED",
+          "variants": {
+            "10sec": 10000,
+            "5sec": 5000,
+            "off": 0
+          }
+        },
+        "cartFailure": {
+          "defaultVariant": "off",
+          "description": "Fail cart service n% of the time",
+          "state": "ENABLED",
+          "variants": {
+            "10%": 0.1,
+            "100%": 1,
+            "25%": 0.25,
+            "50%": 0.5,
+            "75%": 0.75,
+            "90%": 0.9,
+            "off": 0
+          }
+        },
+        "cartMetricCardinalityOverflow": {
+          "defaultVariant": "off",
+          "description": "Adds the current trace ID to demo.cart.get_cart.latency to trigger SDK metric cardinality overflow. View it in the Self-Observability dashboard.",
+          "state": "ENABLED",
+          "variants": {
+            "off": false,
+            "on": true
+          }
+        },
+        "emailMemoryLeak": {
+          "defaultVariant": "off",
+          "description": "Memory leak in the email service.",
+          "state": "ENABLED",
+          "variants": {
+            "10000x": 10000,
+            "1000x": 1000,
+            "100x": 100,
+            "10x": 10,
+            "1x": 1,
+            "off": 0
+          }
+        },
+        "emitRawPii": {
+          "defaultVariant": "off",
+          "description": "Emit raw PII attributes (user.email, demo.payment.card_number, demo.payment.card_cvv) from checkout and payment for the collector redaction example. Not a failure scenario -- controls PII emission, independent of collector-side redaction which always runs.",
+          "metadata": {
+            "schedulable": false
+          },
+          "state": "ENABLED",
+          "variants": {
+            "off": false,
+            "on": true
+          }
+        },
+        "failedReadinessProbe": {
+          "defaultVariant": "off",
+          "description": "readiness probe failure for cart service",
+          "state": "ENABLED",
+          "variants": {
+            "off": false,
+            "on": true
+          }
+        },
+        "imageSlowLoad": {
+          "defaultVariant": "off",
+          "description": "slow loading images in the frontend",
+          "state": "ENABLED",
+          "variants": {
+            "10sec": 10000,
+            "5sec": 5000,
+            "off": 0
+          }
+        },
+        "intlShippingSlowdown": {
+          "defaultVariant": "off",
+          "description": "Delays international shipping responses to simulate overseas shipping delay",
+          "state": "ENABLED",
+          "variants": {
+            "10sec": 10,
+            "5sec": 5,
+            "off": 0
+          }
+        },
+        "kafkaConsumerDead": {
+          "defaultVariant": "off",
+          "description": "fraud-detection leaves the orders consumer group (unsubscribes and stops polling) while checkout keeps producing, so the group empties (members -> 0) and lag climbs against a zero-member group",
+          "state": "ENABLED",
+          "variants": {
+            "off": false,
+            "on": true
+          }
+        },
+        "kafkaQueueProblems": {
+          "defaultVariant": "off",
+          "description": "Throttles the fraud-detection consumer by sleeping N ms per consumed record (value = per-record delay in ms). Drains slower than checkout produces, so consumer lag climbs. Tune the delay live from this flag.",
+          "state": "ENABLED",
+          "variants": {
+            "1sec": 1000,
+            "3sec": 3000,
+            "5sec": 5000,
+            "off": 0
+          }
+        },
+        "loadGeneratorFloodHomepage": {
+          "defaultVariant": "off",
+          "description": "Flood the frontend with a large amount of requests.",
+          "state": "ENABLED",
+          "variants": {
+            "off": 0,
+            "on": 100
+          }
+        },
+        "paymentFailure": {
+          "defaultVariant": "off",
+          "description": "Fail payment service charge requests n%",
+          "state": "ENABLED",
+          "variants": {
+            "10%": 0.1,
+            "100%": 1,
+            "25%": 0.25,
+            "50%": 0.5,
+            "75%": 0.75,
+            "90%": 0.95,
+            "off": 0
+          }
+        },
+        "paymentUnreachable": {
+          "defaultVariant": "off",
+          "description": "Payment service is unavailable",
+          "state": "ENABLED",
+          "variants": {
+            "off": false,
+            "on": true
+          }
+        },
+        "productCatalogFailure": {
+          "defaultVariant": "off",
+          "description": "Fail product catalog service on a specific product",
+          "state": "ENABLED",
+          "targeting": {
+            "if": [
+              {
+                "==": [
+                  {
+                    "var": "product_id"
+                  },
+                  "OLJCESPC7Z"
+                ]
+              },
+              "off",
+              "off"
+            ]
+          },
+          "variants": {
+            "off": false,
+            "on": true
+          }
+        },
+        "productCatalogLockContention": {
+          "defaultVariant": "off",
+          "description": "Trigger lock contention on the product catalog database",
+          "state": "ENABLED",
+          "variants": {
+            "off": false,
+            "on": true
+          }
+        },
+        "recommendationCacheFailure": {
+          "defaultVariant": "off",
+          "description": "Fail recommendation service cache",
+          "state": "ENABLED",
+          "variants": {
+            "off": false,
+            "on": true
+          }
+        },
+        "valkeyMemoryPressure": {
+          "defaultVariant": "off",
+          "description": "Sets the cart service's Valkey maxmemory just below its current usage with the noeviction policy, so cart writes fail with OOM errors.",
+          "state": "ENABLED",
+          "variants": {
+            "off": false,
+            "on": true
+          }
+        },
+        "webInteractionSlowdown": {
+          "defaultVariant": "off",
+          "description": "make a third-party analytics tag serialize, sort and fingerprint a large event queue on every click, blocking the main thread and degrading Interaction to Next Paint",
+          "state": "ENABLED",
+          "variants": {
+            "1200k": 1200000,
+            "300k": 300000,
+            "600k": 600000,
+            "off": 0
+          }
+        }
+      }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: flagd
+  namespace: opentelemetry-demo
+  labels:
+    app.kubernetes.io/name: flagd
+    app.kubernetes.io/part-of: opentelemetry-demo
+    app.kubernetes.io/component: flagd
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: flagd
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: flagd
+        app.kubernetes.io/part-of: opentelemetry-demo
+        app.kubernetes.io/component: flagd
+    spec:
+      enableServiceLinks: false
+      # flagd-ui edits the flag file, so both containers share a writable copy.
+      initContainers:
+        - name: copy-flags
+          image: busybox:1.36
+          command: ["sh", "-c", "cp /config/demo.flagd.json /flags/demo.flagd.json"]
+          volumeMounts:
+            - {name: config, mountPath: /config}
+            - {name: flags, mountPath: /flags}
+      containers:
+        - name: flagd
+          image: ghcr.io/open-feature/flagd:v0.19.0
+          imagePullPolicy: IfNotPresent
+          args: ["start", "--uri", "file:/etc/flagd/demo.flagd.json"]
+          ports:
+            - {name: grpc, containerPort: 8013}
+            - {name: ofrep, containerPort: 8016}
+          env:
+            - {name: GOMEMLIMIT, value: "60MiB"}
+            - {name: OTEL_SERVICE_NAME, value: flagd}
+            - {name: OTEL_EXPORTER_OTLP_ENDPOINT, value: "http://otel-collector:4318"}
+            - {name: OTEL_EXPORTER_OTLP_PROTOCOL, value: http/protobuf}
+            - {name: OTEL_RESOURCE_ATTRIBUTES, value: "service.namespace=opentelemetry-demo,service.version=3.1.0,service.criticality=low"}
+          resources:
+            requests: {cpu: 20m, memory: 32Mi}
+            limits: {memory: 100Mi}
+          volumeMounts:
+            - {name: flags, mountPath: /etc/flagd}
+        - name: flagd-ui
+          image: ghcr.io/open-telemetry/demo:3.1.0-flagd-ui
+          imagePullPolicy: IfNotPresent
+          ports:
+            - {name: http, containerPort: 4000}
+          env:
+            - {name: FLAGD_UI_PORT, value: "4000"}
+            - {name: PHX_HOST, value: localhost}
+            - {name: SECRET_KEY_BASE, value: yYrECL4qbNwleYInGJYvVnSkwJuSQJ4ijPTx5tirGUXrbznFIBFVJdPl5t6O9ASw}
+            - {name: OTEL_SERVICE_NAME, value: flagd-ui}
+            - {name: OTEL_EXPORTER_OTLP_ENDPOINT, value: "http://otel-collector:4318"}
+            - {name: OTEL_RESOURCE_ATTRIBUTES, value: "service.namespace=opentelemetry-demo,service.version=3.1.0,service.criticality=low"}
+          resources:
+            requests: {cpu: 20m, memory: 100Mi}
+            limits: {memory: 250Mi}
+          volumeMounts:
+            - {name: flags, mountPath: /app/data}
+      volumes:
+        - name: config
+          configMap:
+            name: flagd-config
+        - name: flags
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: flagd
+  namespace: opentelemetry-demo
+spec:
+  selector:
+    app.kubernetes.io/name: flagd
+  ports:
+    - {name: grpc, port: 8013, targetPort: 8013}
+    - {name: ofrep, port: 8016, targetPort: 8016}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: flagd-ui
+  namespace: opentelemetry-demo
+spec:
+  selector:
+    app.kubernetes.io/name: flagd
+  ports:
+    - {name: http, port: 4000, targetPort: 4000}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: astronomy-db-init
+  namespace: opentelemetry-demo
+  labels:
+    app.kubernetes.io/name: astronomy-db
+    app.kubernetes.io/part-of: opentelemetry-demo
+    app.kubernetes.io/component: astronomy-db
+data:
+  init.sql: |
+    -- Copyright The OpenTelemetry Authors
+    -- SPDX-License-Identifier: Apache-2.0
+
+    -- Enable pg_stat_statements in the default postgres database
+    CREATE EXTENSION IF NOT EXISTS pg_stat_statements;
+
+    -- Create application user
+    CREATE USER astronomy_user WITH PASSWORD 'astronomy_password';
+
+    -- Create application database
+    CREATE DATABASE astronomy_db OWNER astronomy_user;
+
+    -- Create monitoring user with pg_monitor role (visibility on all databases and schemas)
+    CREATE USER monitoring_user WITH PASSWORD 'monitoring_password';
+    GRANT pg_monitor TO monitoring_user;
+
+    -- Switch to the application database
+    \connect astronomy_db
+
+    -- Enable pg_stat_statements in the application database
+    CREATE EXTENSION IF NOT EXISTS pg_stat_statements;
+
+    -- Accounting Service: create a schema
+    CREATE SCHEMA accounting;
+    GRANT USAGE ON SCHEMA accounting TO astronomy_user;
+
+    -- Accounting Service: create tables
+    CREATE TABLE accounting."order" (
+        order_id TEXT PRIMARY KEY
+    );
+
+    CREATE TABLE accounting.shipping (
+        shipping_tracking_id TEXT PRIMARY KEY,
+        shipping_cost_currency_code TEXT NOT NULL,
+        shipping_cost_units BIGINT NOT NULL,
+        shipping_cost_nanos INT NOT NULL,
+        street_address TEXT,
+        city TEXT,
+        state TEXT,
+        country TEXT,
+        zip_code TEXT,
+        order_id TEXT NOT NULL,
+        FOREIGN KEY (order_id) REFERENCES accounting."order"(order_id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE accounting.orderitem (
+        item_cost_currency_code TEXT NOT NULL,
+        item_cost_units BIGINT NOT NULL,
+        item_cost_nanos INT NOT NULL,
+        product_id TEXT NOT NULL,
+        quantity INT NOT NULL,
+        order_id TEXT NOT NULL,
+        PRIMARY KEY (order_id, product_id),
+        FOREIGN KEY (order_id) REFERENCES accounting."order"(order_id) ON DELETE CASCADE
+    );
+
+    -- Accounting Service: grant permission to schema
+    GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA accounting TO astronomy_user;
+
+    -- Product Catalog Service: create a schema
+    CREATE SCHEMA catalog;
+    GRANT USAGE ON SCHEMA catalog TO astronomy_user;
+
+    -- Product Catalog Service: create tables
+    CREATE TABLE catalog.products (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        description TEXT,
+        picture TEXT,
+        price_currency_code TEXT NOT NULL,
+        price_units BIGINT NOT NULL,
+        price_nanos INT NOT NULL,
+        categories TEXT
+    );
+
+    -- Product Catalog Service: grant permission to schema
+    -- UPDATE is required to acquire the ACCESS EXCLUSIVE lock used by the
+    -- productCatalogLockContention fault-injection flag; the service otherwise
+    -- only reads from this schema.
+    GRANT SELECT, UPDATE ON ALL TABLES IN SCHEMA catalog TO astronomy_user;
+
+    -- Product Catalog Service: add product data
+    INSERT INTO catalog.products (id, name, description, picture, price_currency_code, price_units, price_nanos, categories)
+    VALUES
+        ('OLJCESPC7Z', 'National Park Foundation Explorascope', 'The National Park Foundation''s (NPF) Explorascope 60AZ is a manual alt-azimuth, refractor telescope perfect for celestial viewing on the go. The NPF Explorascope 60 can view the planets, moon, star clusters and brighter deep sky objects like the Orion Nebula and Andromeda Galaxy.', 'NationalParkFoundationExplorascope.jpg', 'USD', 101, 960000000, 'telescopes'),
+        ('66VCHSJNUP', 'Starsense Explorer Refractor Telescope', 'The first telescope that uses your smartphone to analyze the night sky and calculate its position in real time. StarSense Explorer is ideal for beginners thanks to the app''s user-friendly interface and detailed tutorials. It''s like having your own personal tour guide of the night sky', 'StarsenseExplorer.jpg', 'USD', 349, 950000000, 'telescopes'),
+        ('1YMWWN1N4O', 'Eclipsmart Travel Refractor Telescope', 'Dedicated white-light solar scope for the observer on the go. The 50mm refracting solar scope uses Solar Safe, ISO compliant, full-aperture glass filter material to ensure the safest view of solar events.  The kit comes complete with everything you need, including the dedicated travel solar scope, a Solar Safe finderscope, tripod, a high quality 20mm (18x) Kellner eyepiece and a nylon backpack to carry everything in.  This Travel Solar Scope makes it easy to share the Sun as well as partial and total solar eclipses with the whole family and offers much higher magnifications than you would otherwise get using handheld solar viewers or binoculars.', 'EclipsmartTravelRefractorTelescope.jpg', 'USD', 129, 950000000, 'telescopes,travel'),
+        ('L9ECAV7KIM', 'Lens Cleaning Kit', 'Wipe away dust, dirt, fingerprints and other particles on your lenses to see clearly with the Lens Cleaning Kit. This cleaning kit works on all glass and optical surfaces, including telescopes, binoculars, spotting scopes, monoculars, microscopes, and even your camera lenses, computer screens, and mobile devices.  The kit comes complete with a retractable lens brush to remove dust particles and dirt and two options to clean smudges and fingerprints off of your optics, pre-moistened lens wipes and a bottled lens cleaning fluid with soft cloth.', 'LensCleaningKit.jpg', 'USD', 21, 950000000, 'accessories'),
+        ('2ZYFJ3GM2N', 'Roof Binoculars', 'This versatile, all-around binocular is a great choice for the trail, the stadium, the arena, or just about anywhere you want a close-up view of the action without sacrificing brightness or detail. It''s an especially great companion for nature observation and bird watching, with ED glass that helps you spot the subtlest field markings and a close focus of just 6.5 feet.', 'RoofBinoculars.jpg', 'USD', 209, 950000000, 'binoculars'),
+        ('0PUK6V6EV0', 'Solar System Color Imager', 'You have your new telescope and have observed Saturn and Jupiter. Now you''re ready to take the next step and start imaging them. But where do you begin? The NexImage 10 Solar System Imager is the perfect solution.', 'SolarSystemColorImager.jpg', 'USD', 175, 0, 'accessories,telescopes'),
+        ('LS4PSXUNUM', 'Red Flashlight', 'This 3-in-1 device features a 3-mode red flashlight, a hand warmer, and a portable power bank for recharging your personal electronics on the go. Whether you use it to light the way at an astronomy star party, a night walk, or wildlife research, ThermoTorch 3 Astro Red''s rugged, IPX4-rated design will withstand your everyday activities.', 'RedFlashlight.jpg', 'USD', 57, 80000000, 'accessories,flashlights'),
+        ('9SIQT8TOJO', 'Optical Tube Assembly', 'Capturing impressive deep-sky astroimages is easier than ever with Rowe-Ackermann Schmidt Astrograph (RASA) V2, the perfect companion to today''s top DSLR or astronomical CCD cameras. This fast, wide-field f/2.2 system allows for shorter exposure times compared to traditional f/10 astroimaging, without sacrificing resolution. Because shorter sub-exposure times are possible, your equatorial mount won''t need to accurately track over extended periods. The short focal length also lessens equatorial tracking demands. In many cases, autoguiding will not be required.', 'OpticalTubeAssembly.jpg', 'USD', 3599, 0, 'accessories,telescopes,assembly'),
+        ('6E92ZMYYFZ', 'Solar Filter', 'Enhance your viewing experience with EclipSmart Solar Filter for 8" telescopes. With two Velcro straps and four self-adhesive Velcro pads for added safety, you can be assured that the solar filter cannot be accidentally knocked off and will provide Solar Safe, ISO compliant viewing.', 'SolarFilter.jpg', 'USD', 69, 950000000, 'accessories,telescopes'),
+        ('HQTGWGPNH4', 'The Comet Book', 'A 16th-century treatise on comets, created anonymously in Flanders (now northern France) and now held at the Universitätsbibliothek Kassel. Commonly known as The Comet Book (or Kometenbuch in German), its full title translates as "Comets and their General and Particular Meanings, According to Ptolomeé, Albumasar, Haly, Aliquind and other Astrologers". The image is from https://publicdomainreview.org/collection/the-comet-book, made available by the Universitätsbibliothek Kassel under a CC-BY SA 4.0 license (https://creativecommons.org/licenses/by-sa/4.0/)', 'TheCometBook.jpg', 'USD', 0, 990000000, 'books');
+
+    -- Grant schema access for postgresql receiver's top_query metric
+    -- The receiver needs SELECT access to explain its own query samples
+    GRANT USAGE ON SCHEMA catalog TO monitoring_user;
+    GRANT SELECT ON ALL TABLES IN SCHEMA catalog TO monitoring_user;
+    ALTER DEFAULT PRIVILEGES IN SCHEMA catalog GRANT SELECT ON TABLES TO monitoring_user;
+    GRANT USAGE ON SCHEMA accounting TO monitoring_user;
+    -- Scope to non-PII tables only: shipping contains customer address data (street, city, state, country, zip)
+    GRANT SELECT ON accounting."order" TO monitoring_user;
+    GRANT SELECT ON accounting.orderitem TO monitoring_user;
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: astronomy-db
+  namespace: opentelemetry-demo
+  labels:
+    app.kubernetes.io/name: astronomy-db
+    app.kubernetes.io/part-of: opentelemetry-demo
+    app.kubernetes.io/component: astronomy-db
+spec:
+  serviceName: astronomy-db
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: astronomy-db
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: astronomy-db
+        app.kubernetes.io/part-of: opentelemetry-demo
+        app.kubernetes.io/component: astronomy-db
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: postgres
+          image: postgres:17-alpine
+          imagePullPolicy: IfNotPresent
+          args: ["-c", "shared_preload_libraries=pg_stat_statements"]
+          ports:
+            - {name: postgres, containerPort: 5432}
+          env:
+            - {name: POSTGRES_PASSWORD, value: changeit}
+            - {name: PGDATA, value: /var/lib/postgresql/data/pgdata}
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "postgres"]
+            periodSeconds: 5
+          resources:
+            requests: {cpu: 20m, memory: 64Mi}
+            limits: {memory: 256Mi}
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/postgresql/data}
+            - {name: init, mountPath: /docker-entrypoint-initdb.d}
+      volumes:
+        - name: init
+          configMap:
+            name: astronomy-db-init
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 1Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: astronomy-db
+  namespace: opentelemetry-demo
+spec:
+  selector:
+    app.kubernetes.io/name: astronomy-db
+  ports:
+    - {name: postgres, port: 5432, targetPort: 5432}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: valkey-cart
+  namespace: opentelemetry-demo
+  labels:
+    app.kubernetes.io/name: valkey-cart
+    app.kubernetes.io/part-of: opentelemetry-demo
+    app.kubernetes.io/component: valkey-cart
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: valkey-cart
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: valkey-cart
+        app.kubernetes.io/part-of: opentelemetry-demo
+        app.kubernetes.io/component: valkey-cart
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: valkey-cart
+          image: ghcr.io/valkey-io/valkey:9.2.1-alpine3.24
+          imagePullPolicy: IfNotPresent
+          ports:
+            - {name: valkey, containerPort: 6379}
+          readinessProbe:
+            exec:
+              command: ["valkey-cli", "ping"]
+            periodSeconds: 5
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {memory: 64Mi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: valkey-cart
+  namespace: opentelemetry-demo
+spec:
+  selector:
+    app.kubernetes.io/name: valkey-cart
+  ports:
+    - {name: valkey, port: 6379, targetPort: 6379}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kafka
+  namespace: opentelemetry-demo
+  labels:
+    app.kubernetes.io/name: kafka
+    app.kubernetes.io/part-of: opentelemetry-demo
+    app.kubernetes.io/component: kafka
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kafka
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: kafka
+        app.kubernetes.io/part-of: opentelemetry-demo
+        app.kubernetes.io/component: kafka
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: kafka
+          image: ghcr.io/open-telemetry/demo:3.1.0-kafka
+          imagePullPolicy: IfNotPresent
+          ports:
+            - {name: plaintext, containerPort: 9092}
+            - {name: controller, containerPort: 9093}
+          env:
+            - {name: KAFKA_LISTENERS, value: "PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093"}
+            - {name: KAFKA_ADVERTISED_LISTENERS, value: "PLAINTEXT://kafka:9092"}
+            - {name: KAFKA_CONTROLLER_QUORUM_VOTERS, value: "1@localhost:9093"}
+            - {name: KAFKA_HEAP_OPTS, value: "-Xmx400m -Xms400m"}
+            - {name: OTEL_SERVICE_NAME, value: kafka}
+            - {name: OTEL_EXPORTER_OTLP_ENDPOINT, value: "http://otel-collector:4318"}
+            - {name: OTEL_RESOURCE_ATTRIBUTES, value: "service.namespace=opentelemetry-demo,service.version=3.1.0,service.criticality=low"}
+          readinessProbe:
+            tcpSocket:
+              port: 9092
+            initialDelaySeconds: 15
+            periodSeconds: 5
+          resources:
+            requests: {cpu: 100m, memory: 500Mi}
+            limits: {memory: 700Mi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kafka
+  namespace: opentelemetry-demo
+spec:
+  selector:
+    app.kubernetes.io/name: kafka
+  ports:
+    - {name: plaintext, port: 9092, targetPort: 9092}
+    - {name: controller, port: 9093, targetPort: 9093}

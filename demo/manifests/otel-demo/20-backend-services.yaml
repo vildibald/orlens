@@ -1,0 +1,775 @@
+# Derived from the upstream OpenTelemetry Demo compose files (v3.1.0).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ad
+  namespace: opentelemetry-demo
+  labels:
+    app.kubernetes.io/name: ad
+    app.kubernetes.io/part-of: opentelemetry-demo
+    app.kubernetes.io/component: ad
+    app.kubernetes.io/version: "3.1.0"
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ad
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: ad
+        app.kubernetes.io/part-of: opentelemetry-demo
+        app.kubernetes.io/component: ad
+        app.kubernetes.io/version: "3.1.0"
+    spec:
+      enableServiceLinks: false
+      initContainers:
+        - name: wait-for-deps
+          image: busybox:1.36
+          command: ["sh", "-c", "until nc -z otel-collector 4318; do sleep 2; done"]
+      containers:
+        - name: ad
+          image: ghcr.io/open-telemetry/demo:3.1.0-ad
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: grpc-http
+              containerPort: 9555
+            - name: prometheus
+              containerPort: 9465
+          env:
+            - name: AD_PORT
+              value: "9555"
+            - name: AD_PROMETHEUS_PORT
+              value: "9465"
+            - name: FLAGD_HOST
+              value: "flagd"
+            - name: FLAGD_PORT
+              value: "8013"
+            - name: OTEL_LOGS_EXPORTER
+              value: "otlp"
+            - name: OTEL_SERVICE_NAME
+              value: "ad"
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: "http://otel-collector:4318"
+            - name: OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE
+              value: "cumulative"
+            - name: OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION
+              value: "explicit_bucket_histogram"
+            - name: OTEL_RESOURCE_ATTRIBUTES
+              value: "service.namespace=opentelemetry-demo,service.version=3.1.0,service.criticality=medium"
+          resources:
+            requests:
+              cpu: 50m
+              memory: 200Mi
+            limits:
+              memory: 300Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ad
+  namespace: opentelemetry-demo
+  labels:
+    app.kubernetes.io/name: ad
+spec:
+  selector:
+    app.kubernetes.io/name: ad
+  ports:
+    - name: grpc-http
+      port: 9555
+      targetPort: 9555
+    - name: prometheus
+      port: 9465
+      targetPort: 9465
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cart
+  namespace: opentelemetry-demo
+  labels:
+    app.kubernetes.io/name: cart
+    app.kubernetes.io/part-of: opentelemetry-demo
+    app.kubernetes.io/component: cart
+    app.kubernetes.io/version: "3.1.0"
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: cart
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: cart
+        app.kubernetes.io/part-of: opentelemetry-demo
+        app.kubernetes.io/component: cart
+        app.kubernetes.io/version: "3.1.0"
+    spec:
+      enableServiceLinks: false
+      initContainers:
+        - name: wait-for-deps
+          image: busybox:1.36
+          command: ["sh", "-c", "until nc -z valkey-cart 6379; do sleep 2; done"]
+      containers:
+        - name: cart
+          image: ghcr.io/open-telemetry/demo:3.1.0-cart
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: grpc-http
+              containerPort: 7070
+          env:
+            - name: CART_PORT
+              value: "7070"
+            - name: FLAGD_HOST
+              value: "flagd"
+            - name: FLAGD_PORT
+              value: "8013"
+            - name: VALKEY_ADDR
+              value: "valkey-cart:6379"
+            - name: ASPNETCORE_HTTP_PORTS
+              value: "7070"
+            - name: OTEL_SERVICE_NAME
+              value: "cart"
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: "http://otel-collector:4318"
+            - name: OTEL_EXPORTER_OTLP_PROTOCOL
+              value: "http/protobuf"
+            - name: OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE
+              value: "cumulative"
+            - name: OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION
+              value: "explicit_bucket_histogram"
+            - name: OTEL_RESOURCE_ATTRIBUTES
+              value: "service.namespace=opentelemetry-demo,service.version=3.1.0,service.criticality=high"
+          resources:
+            requests:
+              cpu: 20m
+              memory: 100Mi
+            limits:
+              memory: 160Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: cart
+  namespace: opentelemetry-demo
+  labels:
+    app.kubernetes.io/name: cart
+spec:
+  selector:
+    app.kubernetes.io/name: cart
+  ports:
+    - name: grpc-http
+      port: 7070
+      targetPort: 7070
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: checkout
+  namespace: opentelemetry-demo
+  labels:
+    app.kubernetes.io/name: checkout
+    app.kubernetes.io/part-of: opentelemetry-demo
+    app.kubernetes.io/component: checkout
+    app.kubernetes.io/version: "3.1.0"
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: checkout
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: checkout
+        app.kubernetes.io/part-of: opentelemetry-demo
+        app.kubernetes.io/component: checkout
+        app.kubernetes.io/version: "3.1.0"
+    spec:
+      enableServiceLinks: false
+      initContainers:
+        - name: wait-for-deps
+          image: busybox:1.36
+          command: ["sh", "-c", "until nc -z kafka 9092; do sleep 2; done"]
+      containers:
+        - name: checkout
+          image: ghcr.io/open-telemetry/demo:3.1.0-checkout
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: grpc-http
+              containerPort: 5050
+          env:
+            - name: CHECKOUT_PORT
+              value: "5050"
+            - name: FLAGD_HOST
+              value: "flagd"
+            - name: FLAGD_PORT
+              value: "8013"
+            - name: CART_ADDR
+              value: "cart:7070"
+            - name: CURRENCY_ADDR
+              value: "currency:7001"
+            - name: EMAIL_ADDR
+              value: "http://email:6060"
+            - name: PAYMENT_ADDR
+              value: "payment:50051"
+            - name: PRODUCT_CATALOG_ADDR
+              value: "product-catalog:3550"
+            - name: SHIPPING_ADDR
+              value: "http://shipping:50050"
+            - name: KAFKA_ADDR
+              value: "kafka:9092"
+            - name: KAFKA_TOPIC
+              value: "orders"
+            - name: GOMEMLIMIT
+              value: "48MiB"
+            - name: OTEL_GO_X_OBSERVABILITY
+              value: "true"
+            - name: OTEL_SERVICE_NAME
+              value: "checkout"
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: "http://otel-collector:4318"
+            - name: OTEL_EXPORTER_OTLP_PROTOCOL
+              value: "http/protobuf"
+            - name: OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE
+              value: "cumulative"
+            - name: OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION
+              value: "explicit_bucket_histogram"
+            - name: OTEL_RESOURCE_ATTRIBUTES
+              value: "service.namespace=opentelemetry-demo,service.version=3.1.0,service.criticality=critical"
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              memory: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: checkout
+  namespace: opentelemetry-demo
+  labels:
+    app.kubernetes.io/name: checkout
+spec:
+  selector:
+    app.kubernetes.io/name: checkout
+  ports:
+    - name: grpc-http
+      port: 5050
+      targetPort: 5050
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: currency
+  namespace: opentelemetry-demo
+  labels:
+    app.kubernetes.io/name: currency
+    app.kubernetes.io/part-of: opentelemetry-demo
+    app.kubernetes.io/component: currency
+    app.kubernetes.io/version: "3.1.0"
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: currency
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: currency
+        app.kubernetes.io/part-of: opentelemetry-demo
+        app.kubernetes.io/component: currency
+        app.kubernetes.io/version: "3.1.0"
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: currency
+          image: ghcr.io/open-telemetry/demo:3.1.0-currency
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: grpc-http
+              containerPort: 7001
+          env:
+            - name: CURRENCY_PORT
+              value: "7001"
+            - name: IPV6_ENABLED
+              value: "false"
+            - name: VERSION
+              value: "3.1.0"
+            - name: OTEL_SERVICE_NAME
+              value: "currency"
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: "http://otel-collector:4318"
+            - name: OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE
+              value: "cumulative"
+            - name: OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION
+              value: "explicit_bucket_histogram"
+            - name: OTEL_RESOURCE_ATTRIBUTES
+              value: "service.namespace=opentelemetry-demo,service.version=3.1.0,service.criticality=high"
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              memory: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: currency
+  namespace: opentelemetry-demo
+  labels:
+    app.kubernetes.io/name: currency
+spec:
+  selector:
+    app.kubernetes.io/name: currency
+  ports:
+    - name: grpc-http
+      port: 7001
+      targetPort: 7001
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: email
+  namespace: opentelemetry-demo
+  labels:
+    app.kubernetes.io/name: email
+    app.kubernetes.io/part-of: opentelemetry-demo
+    app.kubernetes.io/component: email
+    app.kubernetes.io/version: "3.1.0"
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: email
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: email
+        app.kubernetes.io/part-of: opentelemetry-demo
+        app.kubernetes.io/component: email
+        app.kubernetes.io/version: "3.1.0"
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: email
+          image: ghcr.io/open-telemetry/demo:3.1.0-email
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: grpc-http
+              containerPort: 6060
+          env:
+            - name: APP_ENV
+              value: "production"
+            - name: EMAIL_PORT
+              value: "6060"
+            - name: OTEL_SERVICE_NAME
+              value: "email"
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: "http://otel-collector:4318"
+            - name: OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE
+              value: "cumulative"
+            - name: OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION
+              value: "explicit_bucket_histogram"
+            - name: OTEL_RESOURCE_ATTRIBUTES
+              value: "service.namespace=opentelemetry-demo,service.version=3.1.0,service.criticality=medium"
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              memory: 100Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: email
+  namespace: opentelemetry-demo
+  labels:
+    app.kubernetes.io/name: email
+spec:
+  selector:
+    app.kubernetes.io/name: email
+  ports:
+    - name: grpc-http
+      port: 6060
+      targetPort: 6060
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: payment
+  namespace: opentelemetry-demo
+  labels:
+    app.kubernetes.io/name: payment
+    app.kubernetes.io/part-of: opentelemetry-demo
+    app.kubernetes.io/component: payment
+    app.kubernetes.io/version: "3.1.0"
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: payment
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: payment
+        app.kubernetes.io/part-of: opentelemetry-demo
+        app.kubernetes.io/component: payment
+        app.kubernetes.io/version: "3.1.0"
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: payment
+          image: ghcr.io/open-telemetry/demo:3.1.0-payment
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: grpc-http
+              containerPort: 50051
+          env:
+            - name: PAYMENT_PORT
+              value: "50051"
+            - name: IPV6_ENABLED
+              value: "false"
+            - name: FLAGD_HOST
+              value: "flagd"
+            - name: FLAGD_PORT
+              value: "8013"
+            - name: NODE_OPTIONS
+              value: "--require @opentelemetry/auto-instrumentations-node/register"
+            - name: OTEL_SERVICE_NAME
+              value: "payment"
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: "http://otel-collector:4318"
+            - name: OTEL_EXPORTER_OTLP_PROTOCOL
+              value: "http/protobuf"
+            - name: OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE
+              value: "cumulative"
+            - name: OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION
+              value: "explicit_bucket_histogram"
+            - name: OTEL_RESOURCE_ATTRIBUTES
+              value: "service.namespace=opentelemetry-demo,service.version=3.1.0,service.criticality=critical"
+          resources:
+            requests:
+              cpu: 20m
+              memory: 80Mi
+            limits:
+              memory: 140Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: payment
+  namespace: opentelemetry-demo
+  labels:
+    app.kubernetes.io/name: payment
+spec:
+  selector:
+    app.kubernetes.io/name: payment
+  ports:
+    - name: grpc-http
+      port: 50051
+      targetPort: 50051
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: product-catalog
+  namespace: opentelemetry-demo
+  labels:
+    app.kubernetes.io/name: product-catalog
+    app.kubernetes.io/part-of: opentelemetry-demo
+    app.kubernetes.io/component: product-catalog
+    app.kubernetes.io/version: "3.1.0"
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: product-catalog
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: product-catalog
+        app.kubernetes.io/part-of: opentelemetry-demo
+        app.kubernetes.io/component: product-catalog
+        app.kubernetes.io/version: "3.1.0"
+    spec:
+      enableServiceLinks: false
+      initContainers:
+        - name: wait-for-deps
+          image: busybox:1.36
+          command: ["sh", "-c", "until nc -z astronomy-db 5432; do sleep 2; done"]
+      containers:
+        - name: product-catalog
+          image: ghcr.io/open-telemetry/demo:3.1.0-product-catalog
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: grpc-http
+              containerPort: 3550
+          env:
+            - name: PRODUCT_CATALOG_PORT
+              value: "3550"
+            - name: FLAGD_HOST
+              value: "flagd"
+            - name: FLAGD_PORT
+              value: "8013"
+            - name: GOMEMLIMIT
+              value: "48MiB"
+            - name: OTEL_GO_X_OBSERVABILITY
+              value: "true"
+            - name: OTEL_SEMCONV_STABILITY_OPT_IN
+              value: "database"
+            - name: DB_CONNECTION_STRING
+              value: "postgres://astronomy_user:astronomy_password@astronomy-db:5432/astronomy_db?sslmode=disable"
+            - name: OTEL_SERVICE_NAME
+              value: "product-catalog"
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: "http://otel-collector:4318"
+            - name: OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE
+              value: "cumulative"
+            - name: OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION
+              value: "explicit_bucket_histogram"
+            - name: OTEL_RESOURCE_ATTRIBUTES
+              value: "service.namespace=opentelemetry-demo,service.version=3.1.0,service.criticality=high"
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              memory: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: product-catalog
+  namespace: opentelemetry-demo
+  labels:
+    app.kubernetes.io/name: product-catalog
+spec:
+  selector:
+    app.kubernetes.io/name: product-catalog
+  ports:
+    - name: grpc-http
+      port: 3550
+      targetPort: 3550
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: quote
+  namespace: opentelemetry-demo
+  labels:
+    app.kubernetes.io/name: quote
+    app.kubernetes.io/part-of: opentelemetry-demo
+    app.kubernetes.io/component: quote
+    app.kubernetes.io/version: "3.1.0"
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: quote
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: quote
+        app.kubernetes.io/part-of: opentelemetry-demo
+        app.kubernetes.io/component: quote
+        app.kubernetes.io/version: "3.1.0"
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: quote
+          image: ghcr.io/open-telemetry/demo:3.1.0-quote
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: grpc-http
+              containerPort: 8090
+          env:
+            - name: IPV6_ENABLED
+              value: "false"
+            - name: QUOTE_PORT
+              value: "8090"
+            - name: OTEL_PHP_AUTOLOAD_ENABLED
+              value: "true"
+            - name: OTEL_PHP_INTERNAL_METRICS_ENABLED
+              value: "true"
+            - name: OTEL_SERVICE_NAME
+              value: "quote"
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: "http://otel-collector:4318"
+            - name: OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE
+              value: "cumulative"
+            - name: OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION
+              value: "explicit_bucket_histogram"
+            - name: OTEL_RESOURCE_ATTRIBUTES
+              value: "service.namespace=opentelemetry-demo,service.version=3.1.0,service.criticality=low"
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              memory: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: quote
+  namespace: opentelemetry-demo
+  labels:
+    app.kubernetes.io/name: quote
+spec:
+  selector:
+    app.kubernetes.io/name: quote
+  ports:
+    - name: grpc-http
+      port: 8090
+      targetPort: 8090
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: recommendation
+  namespace: opentelemetry-demo
+  labels:
+    app.kubernetes.io/name: recommendation
+    app.kubernetes.io/part-of: opentelemetry-demo
+    app.kubernetes.io/component: recommendation
+    app.kubernetes.io/version: "3.1.0"
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: recommendation
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: recommendation
+        app.kubernetes.io/part-of: opentelemetry-demo
+        app.kubernetes.io/component: recommendation
+        app.kubernetes.io/version: "3.1.0"
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: recommendation
+          image: ghcr.io/open-telemetry/demo:3.1.0-recommendation
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: grpc-http
+              containerPort: 9001
+          env:
+            - name: RECOMMENDATION_PORT
+              value: "9001"
+            - name: PRODUCT_CATALOG_ADDR
+              value: "product-catalog:3550"
+            - name: FLAGD_HOST
+              value: "flagd"
+            - name: FLAGD_PORT
+              value: "8013"
+            - name: OTEL_SERVICE_NAME
+              value: "recommendation"
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: "http://otel-collector:4318"
+            - name: OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE
+              value: "cumulative"
+            - name: OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION
+              value: "explicit_bucket_histogram"
+            - name: OTEL_RESOURCE_ATTRIBUTES
+              value: "service.namespace=opentelemetry-demo,service.version=3.1.0,service.criticality=medium"
+          resources:
+            requests:
+              cpu: 20m
+              memory: 100Mi
+            limits:
+              memory: 500Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: recommendation
+  namespace: opentelemetry-demo
+  labels:
+    app.kubernetes.io/name: recommendation
+spec:
+  selector:
+    app.kubernetes.io/name: recommendation
+  ports:
+    - name: grpc-http
+      port: 9001
+      targetPort: 9001
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: shipping
+  namespace: opentelemetry-demo
+  labels:
+    app.kubernetes.io/name: shipping
+    app.kubernetes.io/part-of: opentelemetry-demo
+    app.kubernetes.io/component: shipping
+    app.kubernetes.io/version: "3.1.0"
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: shipping
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: shipping
+        app.kubernetes.io/part-of: opentelemetry-demo
+        app.kubernetes.io/component: shipping
+        app.kubernetes.io/version: "3.1.0"
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: shipping
+          image: ghcr.io/open-telemetry/demo:3.1.0-shipping
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: grpc-http
+              containerPort: 50050
+          env:
+            - name: IPV6_ENABLED
+              value: "false"
+            - name: SHIPPING_PORT
+              value: "50050"
+            - name: QUOTE_ADDR
+              value: "http://quote:8090"
+            - name: FLAGD_HOST
+              value: "flagd"
+            - name: FLAGD_PORT
+              value: "8013"
+            - name: OTEL_SERVICE_NAME
+              value: "shipping"
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: "http://otel-collector:4318"
+            - name: OTEL_EXPORTER_OTLP_PROTOCOL
+              value: "http/protobuf"
+            - name: OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE
+              value: "cumulative"
+            - name: OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION
+              value: "explicit_bucket_histogram"
+            - name: OTEL_RESOURCE_ATTRIBUTES
+              value: "service.namespace=opentelemetry-demo,service.version=3.1.0,service.criticality=high"
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              memory: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: shipping
+  namespace: opentelemetry-demo
+  labels:
+    app.kubernetes.io/name: shipping
+spec:
+  selector:
+    app.kubernetes.io/name: shipping
+  ports:
+    - name: grpc-http
+      port: 50050
+      targetPort: 50050

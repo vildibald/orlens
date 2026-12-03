@@ -1,0 +1,210 @@
+# Extra, healthy workloads in their own namespaces, so the namespace switcher,
+# DaemonSets, CronJobs, Ingresses, ConfigMaps and Secrets all have something to show.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: platform
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: batch
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: status-page-html
+  namespace: platform
+data:
+  index.html: |
+    <!doctype html><title>status</title><h1>All systems operational</h1>
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: status-page-credentials
+  namespace: platform
+type: Opaque
+stringData:
+  username: demo
+  password: not-a-real-password
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: status-page
+  namespace: platform
+  labels:
+    app.kubernetes.io/name: status-page
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: status-page
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: status-page
+    spec:
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: status-page
+      containers:
+        - name: nginx
+          image: nginx:1.27-alpine
+          imagePullPolicy: IfNotPresent
+          ports:
+            - {name: http, containerPort: 80}
+          readinessProbe:
+            httpGet: {path: /, port: http}
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {memory: 64Mi}
+          volumeMounts:
+            - {name: html, mountPath: /usr/share/nginx/html}
+      volumes:
+        - name: html
+          configMap:
+            name: status-page-html
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: status-page
+  namespace: platform
+spec:
+  selector:
+    app.kubernetes.io/name: status-page
+  ports:
+    - {name: http, port: 80, targetPort: http}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: status-page
+  namespace: platform
+spec:
+  rules:
+    - host: status.demo.local
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: status-page
+                port:
+                  name: http
+---
+# One pod per node.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: node-heartbeat
+  namespace: platform
+  labels:
+    app.kubernetes.io/name: node-heartbeat
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: node-heartbeat
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: node-heartbeat
+    spec:
+      containers:
+        - name: heartbeat
+          image: busybox:1.36
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "-c", "while true; do echo \"heartbeat node=$NODE_NAME\"; sleep 15; done"]
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef: {fieldPath: spec.nodeName}
+          resources:
+            requests: {cpu: 5m, memory: 8Mi}
+            limits: {memory: 32Mi}
+---
+# Emits a mix of JSON and plain log lines at every level, for the log viewer.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: log-generator
+  namespace: platform
+  labels:
+    app.kubernetes.io/name: log-generator
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: log-generator
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: log-generator
+    spec:
+      containers:
+        - name: app
+          image: busybox:1.36
+          imagePullPolicy: IfNotPresent
+          command:
+            - sh
+            - -c
+            - |
+              i=0
+              while true; do
+                i=$((i+1))
+                ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+                case $((i % 7)) in
+                  0) echo "{\"ts\":\"$ts\",\"level\":\"error\",\"msg\":\"upstream timeout\",\"service\":\"billing\",\"retry\":$((i % 3))}" ;;
+                  1|4) echo "{\"ts\":\"$ts\",\"level\":\"info\",\"msg\":\"request served\",\"path\":\"/api/orders/$i\",\"status\":200,\"ms\":$((i % 97 + 3))}" ;;
+                  2) echo "{\"ts\":\"$ts\",\"level\":\"warn\",\"msg\":\"slow query\",\"table\":\"orders\",\"ms\":$((i % 400 + 250))}" ;;
+                  3) echo "$ts INFO cache refresh complete entries=$((i % 500 + 100))" ;;
+                  5) echo "{\"ts\":\"$ts\",\"level\":\"debug\",\"msg\":\"feature flag evaluated\",\"flag\":\"newCheckout\",\"value\":true}" ;;
+                  6) echo "$ts WARN connection pool at $((i % 40 + 60))% capacity" ;;
+                esac
+                sleep 2
+              done
+          resources:
+            requests: {cpu: 5m, memory: 8Mi}
+            limits: {memory: 32Mi}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: nightly-report
+  namespace: batch
+spec:
+  schedule: "*/2 * * * *"
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 1
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: report
+              image: busybox:1.36
+              imagePullPolicy: IfNotPresent
+              command: ["sh", "-c", "echo building report; sleep 5; echo done: 1284 rows"]
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: db-migrate
+  namespace: batch
+spec:
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: migrate
+          image: busybox:1.36
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "-c", "echo applying 42 migrations; sleep 3; echo ok"]
