@@ -303,7 +303,33 @@ fn is_executable(p: &Path) -> bool {
     p.is_file() || p.with_extension("exe").is_file()
 }
 
-/// Inherited `PATH`, then the login shell's, then well-known plugin dirs; deduplicated.
+/// Folders next to the running executable where `make install` puts the
+/// `kubectl`/`kubelogin` it downloaded: the macOS bundle's `Resources/bin`,
+/// a Linux prefix's `libexec/orlens/bin`, or a sibling `bin`. Only existing
+/// folders are returned.
+pub fn bundled_tool_dirs() -> Vec<PathBuf> {
+    let Some(exe_dir) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+    else {
+        return Vec::new();
+    };
+    bundled_tool_dirs_in(&exe_dir)
+}
+
+fn bundled_tool_dirs_in(exe_dir: &Path) -> Vec<PathBuf> {
+    [
+        exe_dir.join("../Resources/bin"),
+        exe_dir.join("../libexec/orlens/bin"),
+        exe_dir.join("bin"),
+    ]
+    .into_iter()
+    .filter(|d| d.is_dir())
+    .collect()
+}
+
+/// Inherited `PATH`, then the login shell's, then well-known plugin dirs, then
+/// the bundled tools; deduplicated.
 fn search_path() -> &'static [PathBuf] {
     static PATH: OnceLock<Vec<PathBuf>> = OnceLock::new();
     PATH.get_or_init(|| {
@@ -323,7 +349,8 @@ fn search_path() -> &'static [PathBuf] {
             ["/usr/local/bin", "/opt/homebrew/bin", "/snap/bin"]
                 .iter()
                 .map(PathBuf::from),
-        );
+        )
+        .chain(bundled_tool_dirs());
         let mut out: Vec<PathBuf> = Vec::new();
         for dir in std::env::split_paths(&inherited)
             .chain(std::env::split_paths(&login))
@@ -483,6 +510,20 @@ pub fn explain(err: anyhow::Error, auth: &AuthKind) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bundled_tool_dirs_only_lists_existing_folders() {
+        let root = std::env::temp_dir().join(format!("orlens-bundled-{}", std::process::id()));
+        let exe_dir = root.join("MacOS");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        assert_eq!(bundled_tool_dirs_in(&exe_dir).len(), 0);
+        std::fs::create_dir_all(root.join("Resources/bin")).unwrap();
+        assert_eq!(
+            bundled_tool_dirs_in(&exe_dir),
+            [exe_dir.join("../Resources/bin")]
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     const A: &str = r"
 apiVersion: v1

@@ -135,6 +135,7 @@ mod pty {
     use tokio::sync::mpsc;
 
     use super::{CHUNK, ExecEvent};
+    use crate::backend::kubeconfig::bundled_tool_dirs;
 
     const fn window_size((cols, rows): (u16, u16)) -> WindowSize {
         WindowSize {
@@ -152,12 +153,21 @@ mod pty {
         kubeconfig: &Path,
         size: (u16, u16),
     ) -> Result<(Pty, AsyncFd<File>)> {
-        let env = HashMap::from([
+        let mut env = HashMap::from([
             ("KUBECONFIG".to_owned(), kubeconfig.display().to_string()),
             ("TERM".to_owned(), "xterm-256color".to_owned()),
             ("COLORTERM".to_owned(), "truecolor".to_owned()),
             ("TERM_PROGRAM".to_owned(), "orlens".to_owned()),
         ]);
+        // Bundled kubectl/kubelogin come last: the user's own tools win.
+        let bundled = bundled_tool_dirs();
+        if !bundled.is_empty() {
+            let inherited = std::env::var_os("PATH").unwrap_or_default();
+            let dirs = std::env::split_paths(&inherited).chain(bundled);
+            if let Ok(path) = std::env::join_paths(dirs) {
+                env.insert("PATH".to_owned(), path.to_string_lossy().into_owned());
+            }
+        }
         let options = Options {
             shell: shell.map(|program| Shell::new(program, Vec::new())),
             working_directory: std::env::var_os("HOME").map(PathBuf::from),

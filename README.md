@@ -25,30 +25,19 @@ Linux and macOS are supported; Windows support is a TODO.
 
 ### Prerequisites
 
-- A C toolchain and `pkg-config` — `freetype` is compiled from source.
-- [rustup](https://rustup.rs) and the Rust toolchain it installs (1.85 or newer; the crate uses edition 2024):
+- A C toolchain — and on Linux `pkg-config` plus the development libraries listed below. `freetype` is compiled from source.
+
+`make install` also checks for `cargo` (Rust 1.85 or newer; the crate uses edition 2024), [`kubectl`](https://kubernetes.io/docs/tasks/tools/) and [`kubelogin`](https://github.com/int128/kubelogin) (`kubectl oidc-login`, only needed for OIDC exec auth). Anything missing is downloaded (checksum-verified) into the git-ignored `.bin/` folder — Rust via rustup into `.bin/cargo`, `kubectl` and `kubelogin` as plain binaries. The downloaded `kubectl`/`kubelogin` are copied next to the installed app (`orlens.app/Contents/Resources/bin` on macOS, `~/.local/libexec/orlens/bin` on Linux) and used as a fallback when they are not on your `PATH`, including in the dock's terminal tabs. Run `make tools` to do just that step, `SKIP_TOOLS=1 make ...` to skip it, and `make distclean` to remove `.bin/`.
+
+To install them yourself instead:
 
 ```sh
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-rustup default stable
-```
-
-- [`kubectl`](https://kubernetes.io/docs/tasks/tools/) on your `PATH`.
-- [`kubelogin`](https://github.com/int128/kubelogin) (`kubectl oidc-login`), only for kubeconfigs that use OIDC exec auth. Other exec-auth plugins (e.g. cloud CLIs) are likewise only needed if your kubeconfig references them.
-
-Install `kubectl` and `kubelogin` with your package manager:
-
-```sh
 # macOS
 brew install kubectl int128/kubelogin/kubelogin
-```
-
-```sh
 # Linux: kubectl via your distro or the official docs, kubelogin via krew or a release binary
 kubectl krew install oidc-login
 ```
-
-Krew itself is installed as described at <https://krew.sigs.k8s.io/docs/user-guide/setup/install/>.
 
 #### Linux
 

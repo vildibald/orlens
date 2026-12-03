@@ -1,11 +1,21 @@
+# `tools` (scripts/bootstrap-tools.sh) downloads a missing cargo/kubectl/kubelogin into TOOLS_DIR
+# and writes env.mk, which puts a downloaded cargo on PATH for the recipes below.
+TOOLS_DIR ?= .bin
+export TOOLS_DIR
+-include $(TOOLS_DIR)/env.mk
+
 CARGO ?= cargo
 
 # Strict lint levels (clippy all + pedantic + nursery) are configured in Cargo.toml [lints].
 CLIPPY_FLAGS := -D warnings
 
-.PHONY: all lint fmt test coverage build release run run-release clean install-desktop package-mac install-mac package-linux package-appimage install-linux uninstall-linux uninstall-mac uninstall
+.PHONY: tools distclean all lint fmt test coverage build release run run-release clean install-desktop package-mac install-mac package-linux package-appimage install-linux uninstall-linux uninstall-mac uninstall
 
 all: lint test build
+
+# Check build prerequisites and download a missing cargo, kubectl or kubelogin into $(TOOLS_DIR).
+tools:
+	@scripts/bootstrap-tools.sh
 
 lint:
 	$(CARGO) fmt --all -- --check
@@ -38,6 +48,10 @@ run-release:
 clean:
 	$(CARGO) clean
 
+# clean, plus the tools downloaded into $(TOOLS_DIR).
+distclean: clean
+	rm -rf $(TOOLS_DIR)
+
 # Install the .desktop entry + icon so the compositor shows the app icon
 # (on Wayland the window icon is resolved from the desktop file matching app_id).
 PREFIX ?= $(HOME)/.local
@@ -53,7 +67,16 @@ APP := $(DIST)/$(APP_NAME).app
 DMG := $(DIST)/$(APP_NAME)-$(VERSION)-$(shell uname -m).dmg
 APPS_DIR ?= /Applications
 
-package-mac: release
+# Copy the downloaded kubectl/kubelogin (whichever exist in $(TOOLS_DIR)) into $(1).
+define bundle_tools
+	mkdir -p $(1)
+	for t in kubectl kubelogin kubectl-oidc_login; do \
+		[ -x $(TOOLS_DIR)/$$t ] && install -m755 $(TOOLS_DIR)/$$t $(1)/$$t || true; \
+	done
+endef
+
+package-mac: tools
+	$(MAKE) release
 	@[ "$$(uname)" = Darwin ] || { echo "package-mac only runs on macOS"; exit 1; }
 	rm -rf $(DIST)
 	mkdir -p $(APP)/Contents/MacOS $(APP)/Contents/Resources $(DIST)/icon $(DIST)/dmg
@@ -65,6 +88,7 @@ package-mac: release
 	done
 	iconutil -c icns $(DIST)/icon/$(APP_NAME).iconset -o $(APP)/Contents/Resources/$(APP_NAME).icns
 	cp target/release/$(APP_NAME) $(APP)/Contents/MacOS/$(APP_NAME)
+	$(call bundle_tools,$(APP)/Contents/Resources/bin)
 	sed 's/@VERSION@/$(VERSION)/g' packaging/macos/Info.plist.in > $(APP)/Contents/Info.plist
 	codesign --force --deep -s - $(APP)
 	cp -R $(APP) $(DIST)/dmg/
@@ -87,13 +111,15 @@ LINUX_PKG := $(APP_NAME)-$(VERSION)-linux-$(shell uname -m)
 LINUX_STAGE := $(DIST)/$(LINUX_PKG)
 TARBALL := $(DIST)/$(LINUX_PKG).tar.gz
 
-package-linux: release
+package-linux: tools
+	$(MAKE) release
 	@[ "$$(uname)" = Linux ] || { echo "package-linux only runs on Linux"; exit 1; }
 	rm -rf $(LINUX_STAGE) $(TARBALL)
 	install -Dm755 target/release/$(APP_NAME) $(LINUX_STAGE)/bin/$(APP_NAME)
 	install -Dm644 assets/icons/orlens.svg $(LINUX_STAGE)/share/icons/hicolor/scalable/apps/orlens.svg
 	install -Dm644 packaging/orlens.desktop $(LINUX_STAGE)/share/applications/orlens.desktop
 	install -Dm644 LICENSE $(LINUX_STAGE)/share/doc/$(APP_NAME)/LICENSE
+	$(call bundle_tools,$(LINUX_STAGE)/libexec/$(APP_NAME)/bin)
 	tar -czf $(TARBALL) -C $(DIST) $(LINUX_PKG)
 	rm -rf $(LINUX_STAGE)
 	@echo "Built $(TARBALL)"
@@ -105,7 +131,8 @@ APPDIR := $(DIST)/AppDir
 APPIMAGETOOL := $(DIST)/appimagetool-$(shell uname -m).AppImage
 APPIMAGETOOL_URL ?= https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-$(shell uname -m).AppImage
 
-package-appimage: release
+package-appimage: tools
+	$(MAKE) release
 	@[ "$$(uname)" = Linux ] || { echo "package-appimage only runs on Linux"; exit 1; }
 	rm -rf $(APPDIR) $(APPIMAGE)
 	install -Dm755 target/release/$(APP_NAME) $(APPDIR)/usr/bin/$(APP_NAME)
@@ -113,6 +140,7 @@ package-appimage: release
 	install -Dm644 packaging/orlens.desktop $(APPDIR)/usr/share/applications/orlens.desktop
 	install -Dm644 assets/icons/orlens.svg $(APPDIR)/orlens.svg
 	install -Dm644 packaging/orlens.desktop $(APPDIR)/orlens.desktop
+	$(call bundle_tools,$(APPDIR)/usr/libexec/$(APP_NAME)/bin)
 	ln -s usr/bin/$(APP_NAME) $(APPDIR)/AppRun
 	[ -x $(APPIMAGETOOL) ] || { curl -fsSL -o $(APPIMAGETOOL) $(APPIMAGETOOL_URL) && chmod +x $(APPIMAGETOOL); }
 	ARCH=$$(uname -m) APPIMAGE_EXTRACT_AND_RUN=1 $(APPIMAGETOOL) $(APPDIR) $(APPIMAGE)
@@ -121,13 +149,16 @@ package-appimage: release
 
 # Install the release binary plus desktop entry and icon into PREFIX (default ~/.local;
 # PREFIX/bin must be on PATH for the desktop entry's Exec=orlens).
-install-linux: release install-desktop
+install-linux: tools install-desktop
+	$(MAKE) release
 	install -Dm755 target/release/$(APP_NAME) $(PREFIX)/bin/$(APP_NAME)
+	$(call bundle_tools,$(PREFIX)/libexec/$(APP_NAME)/bin)
 	-update-desktop-database $(PREFIX)/share/applications >/dev/null 2>&1
 	-gtk-update-icon-cache -q -t $(PREFIX)/share/icons/hicolor >/dev/null 2>&1
 	@echo "Installed $(PREFIX)/bin/$(APP_NAME)"
 
 uninstall-linux:
+	rm -rf $(PREFIX)/libexec/$(APP_NAME)
 	rm -f $(PREFIX)/bin/$(APP_NAME) \
 		$(PREFIX)/share/applications/orlens.desktop \
 		$(PREFIX)/share/icons/hicolor/scalable/apps/orlens.svg
