@@ -404,6 +404,15 @@ pub enum AuthKind {
     /// Exec auth plugin, with its command as written in the kubeconfig.
     Exec(String),
     /// Legacy `auth-provider: oidc`.
+    ///
+    /// Security constraint: the upstream client reads the id-token's `exp`
+    /// claim without verifying its signature, `iss` or `aud`, and accepts
+    /// refreshed tokens as returned. That is safe only because orlens never
+    /// makes a decision from token claims; the API server is the sole
+    /// authority and rejects bad tokens (see the 401 path in `explain`). Do
+    /// not gate any feature on claims. If one is ever needed, validate
+    /// `iss`/`aud` against the kubeconfig issuer or ask the API server who
+    /// the user is instead.
     Oidc,
     Other,
 }
