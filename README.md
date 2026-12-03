@@ -1,5 +1,7 @@
 # orlens
 
+![orlens screenshot](docs/picture.png)
+
 A native Kubernetes desktop client written in Rust on top of [GPUI](https://github.com/zed-industries/zed).
 
 It keeps every kubeconfig context one click away: live resource tables backed by watchers, a details drawer with YAML editing and apply, streaming pod logs, terminal shells into containers and nodes, port-forwarding, and CPU/memory charts from metrics-server or Prometheus.
