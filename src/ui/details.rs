@@ -566,7 +566,7 @@ fn container(
         .child(
             div()
                 .pl_4()
-                .truncate()
+                .min_w_0()
                 .font_family(t.font_mono)
                 .text_size(zpx(12.))
                 .text_color(t.text_muted)
