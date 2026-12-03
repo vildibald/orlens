@@ -8,11 +8,13 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use k8s_openapi::jiff::Timestamp;
 
+use super::overview::fmt_bytes;
 use super::resource_table::metrics::{self, MetricsStatus, UsageCol, fmt_cpu, fmt_mem};
 use super::resource_table::{
     Data, Extra, ResourceView, UsageView, age, duration, now, status_color,
 };
 use super::theme::Tokens;
+use super::volume_usage::{VolumeStatus, VolumeUsageState};
 use super::{
     island::island,
     theme::{tokens, zpx},
@@ -21,6 +23,7 @@ use crate::app::{AppShell, FullObject};
 use crate::backend::metrics::Usage;
 use crate::backend::store::details::{Condition, Container, EventInfo, ObjectDetails};
 use crate::backend::store::{Uid, demo};
+use crate::backend::volumes::VolumeUsage;
 use crate::ui::guard;
 
 /// What a masked Secret value shows.
@@ -67,6 +70,10 @@ pub fn render(shell: &AppShell, uid: &Uid, cx: &Context<AppShell>) -> Option<Div
     let writable = !guard::is_read_only(shell.active_context.as_deref(), cx);
     let namespace = shell.view.namespace(uid, cx).unwrap_or_default();
     let toolbar = actions(shell, uid, &name, &namespace, writable, cx);
+    let volumes = shell
+        .volume_usage
+        .as_ref()
+        .map(|v| volume_section(&t, v, &namespace, cx));
     let lazy = match &shell.full_object {
         FullObject::Loading if demo::demo_pods().is_some() => {
             muted(&t, "Full object not available in demo mode.").pt_3()
@@ -114,6 +121,7 @@ pub fn render(shell: &AppShell, uid: &Uid, cx: &Context<AppShell>) -> Option<Div
                     .p_3()
                     .children(fields.into_iter().map(|(k, v)| field(k, v)))
                     .children(usage)
+                    .children(volumes)
                     .child(lazy),
             ),
     )
@@ -315,46 +323,27 @@ fn usage_chart(t: &Tokens, col: UsageCol, u: &UsageView) -> Div {
         UsageCol::Cpu => ("CPU", |x| x.cpu_m),
         UsageCol::Mem => ("Memory", |x| x.mem_kib),
     };
-    let fmt = move |v: u32| match col {
-        UsageCol::Cpu => fmt_cpu(v),
-        UsageCol::Mem => fmt_mem(v),
-    };
-    let latest = u.samples.last().map_or(0, |&(at, _)| at);
     let current = u
         .samples
         .last()
         .map_or_default(|&(_, x)| metrics::cell(Some(x), col, u.allocatable));
     let max = u.samples.iter().map(|&(_, x)| value(x)).max().unwrap_or(0);
-    // (time label, plotted value, raw value for the tooltip)
-    let data: Vec<(SharedString, f64, u32)> = u
+    let points: Vec<(i64, f64, u32)> = u
         .samples
         .iter()
-        .map(|&(at, x)| {
-            let ago = latest - at;
-            let label = if ago == 0 {
-                "now".to_owned()
-            } else {
-                format!("-{}", duration(ago))
-            };
-            (label.into(), f64::from(value(x)), value(x))
-        })
+        .map(|&(at, x)| (at, f64::from(value(x)), value(x)))
         .collect();
-    let chart = (data.len() >= 2).then(|| {
-        div().h(px(56.)).child(
-            AreaChart::new(data)
-                .x(|d: &(SharedString, f64, u32)| d.0.clone())
-                .y(|d: &(SharedString, f64, u32)| d.1)
-                .stroke(t.accent)
-                .fill(t.accent.opacity(0.2))
-                .linear()
-                .x_axis(false)
-                .grid(false)
-                .y_domain(0., f64::from(max).max(1.) * 1.2)
-                .tooltip_value(move |d: &(SharedString, f64, u32), _, _| fmt(d.2).into())
-                .name(label)
-                .id(label),
-        )
-    });
+    let chart = spark(
+        label,
+        label,
+        &points,
+        f64::from(max).max(1.) * 1.2,
+        t.accent,
+        move |&v| match col {
+            UsageCol::Cpu => fmt_cpu(v),
+            UsageCol::Mem => fmt_mem(v),
+        },
+    );
     v_flex()
         .gap_1()
         .child(
@@ -363,6 +352,189 @@ fn usage_chart(t: &Tokens, col: UsageCol, u: &UsageView) -> Div {
                 .child(div().flex_1().text_color(t.text_muted).child(label))
                 .child(div().child(current)),
         )
+        .children(chart)
+}
+
+/// A small area chart of `points` (Unix second, plotted value, raw value),
+/// labelled by age against the newest point, from 0 to `y_max`; `tip`
+/// formats a raw value for the tooltip. `None` below two points.
+fn spark<V: Clone + 'static>(
+    id: impl Into<ElementId>,
+    name: impl Into<SharedString>,
+    points: &[(i64, f64, V)],
+    y_max: f64,
+    color: Hsla,
+    tip: impl Fn(&V) -> String + 'static,
+) -> Option<Div> {
+    if points.len() < 2 {
+        return None;
+    }
+    let latest = points.last().map_or(0, |p| p.0);
+    let data: Vec<(SharedString, f64, V)> = points
+        .iter()
+        .map(|(at, y, raw)| {
+            let ago = latest - at;
+            let label = if ago == 0 {
+                "now".to_owned()
+            } else {
+                format!("-{}", duration(ago))
+            };
+            (label.into(), *y, raw.clone())
+        })
+        .collect();
+    Some(
+        div().h(px(56.)).child(
+            AreaChart::new(data)
+                .x(|d: &(SharedString, f64, V)| d.0.clone())
+                .y(|d: &(SharedString, f64, V)| d.1)
+                .stroke(color)
+                .fill(color.opacity(0.2))
+                .linear()
+                .x_axis(false)
+                .grid(false)
+                .y_domain(0., y_max)
+                .tooltip_value(move |d: &(SharedString, f64, V), _, _| tip(&d.2).into())
+                .name(name)
+                .id(id),
+        ),
+    )
+}
+
+/// Fill level from which a claim's usage shows as a warning.
+const VOLUME_WARN: f64 = 0.9;
+
+/// Usage of the claims behind a PVC or pod: why there is none, then for
+/// each claim its latest used and total bytes (and inodes) and a chart of
+/// the kept samples. In a pod's drawer claim names open their PVC.
+fn volume_section(
+    t: &Tokens,
+    v: &VolumeUsageState,
+    namespace: &str,
+    cx: &Context<AppShell>,
+) -> Div {
+    let note = match &v.status {
+        VolumeStatus::Pending => Some("Waiting for volume stats…".to_owned()),
+        VolumeStatus::Live => None,
+        VolumeStatus::NotMounted(why) => Some(why.clone()),
+        VolumeStatus::Unavailable(why) => Some(format!("Volume stats unavailable: {why}")),
+    };
+    let live = v.status == VolumeStatus::Live;
+    let body = v_flex()
+        .gap_2()
+        .children(note.map(|n| muted(t, n)))
+        .children(
+            v.claims
+                .iter()
+                .enumerate()
+                .map(|(ix, claim)| volume_claim(t, v, ix, claim, namespace, live, cx)),
+        )
+        .when_some(v.error.as_ref(), |d, e| {
+            d.child(
+                div()
+                    .text_size(zpx(12.))
+                    .text_color(t.warning)
+                    .line_clamp(2)
+                    .child(format!("Last poll failed: {e}")),
+            )
+        });
+    section(t, "Volume usage", body)
+}
+
+/// `1.2GiB / 10.0GiB (12%)`; the capacity part only when known.
+fn volume_value(u: &VolumeUsage) -> String {
+    #[allow(clippy::cast_precision_loss)]
+    let (used, cap) = (u.used as f64, u.capacity as f64);
+    u.fraction().map_or_else(
+        || fmt_bytes(used),
+        |f| {
+            format!(
+                "{} / {} ({:.0}%)",
+                fmt_bytes(used),
+                fmt_bytes(cap),
+                f * 100.
+            )
+        },
+    )
+}
+
+/// One claim of [`volume_section`]. `live`: whether the kubelet answers,
+/// so a claim it left out has no stats.
+fn volume_claim(
+    t: &Tokens,
+    v: &VolumeUsageState,
+    ix: usize,
+    claim: &str,
+    namespace: &str,
+    live: bool,
+    cx: &Context<AppShell>,
+) -> Div {
+    let series = v.series(claim);
+    let current = v.current(claim);
+    // The kubelet's latest value, else the newest backfilled one.
+    let shown = current.or_else(|| series.last().map(|&(_, u)| u));
+    let full = shown
+        .and_then(|u| u.fraction())
+        .is_some_and(|f| f >= VOLUME_WARN);
+    let color = if full { t.warning } else { t.accent };
+    let name = if v.links {
+        let (ns, c) = (namespace.to_owned(), claim.to_owned());
+        div()
+            .id(("pvc-link", ix))
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .cursor_pointer()
+            .text_color(t.accent)
+            .hover(Styled::underline)
+            .child(claim.to_owned())
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.reveal_pvc(&ns, &c, window, cx);
+            }))
+            .into_any_element()
+    } else {
+        div()
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .text_color(t.text_muted)
+            .child("Used")
+            .into_any_element()
+    };
+    let value = div()
+        .when(full, |d| d.text_color(t.warning))
+        .child(shown.as_ref().map_or_else(|| "-".to_owned(), volume_value));
+    let inodes = current.and_then(|u| Some((u.inodes_used?, u.inodes?)));
+    let cap = series
+        .iter()
+        .map(|&(_, u)| u.capacity.max(u.used))
+        .max()
+        .unwrap_or(0);
+    #[allow(clippy::cast_precision_loss)]
+    let points: Vec<(i64, f64, u64)> = series
+        .iter()
+        .map(|&(at, u)| (at, u.used as f64, u.used))
+        .collect();
+    #[allow(clippy::cast_precision_loss)]
+    let chart = spark(
+        SharedString::from(format!("volume-{claim}")),
+        claim.to_owned(),
+        &points,
+        (cap as f64).max(1.),
+        color,
+        |&b| {
+            #[allow(clippy::cast_precision_loss)]
+            fmt_bytes(b as f64)
+        },
+    );
+    v_flex()
+        .gap_1()
+        .child(h_flex().gap_2().child(name).child(value))
+        .when_some(inodes, |d, (used, total)| {
+            d.child(muted(t, format!("Inodes {used} / {total}")).text_size(zpx(12.)))
+        })
+        .when(live && current.is_none(), |d| {
+            d.child(muted(t, "The kubelet reports no stats for this volume (it does not measure hostPath volumes, such as local-path makes by default).").text_size(zpx(12.)))
+        })
         .children(chart)
 }
 

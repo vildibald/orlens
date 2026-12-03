@@ -478,3 +478,109 @@ async fn forwards_hotbar_rows(cx: &mut TestAppContext) {
     }
     settle(&mut vcx, 500).await;
 }
+
+#[gpui::test]
+async fn drawer_charts_a_claims_usage(cx: &mut TestAppContext) {
+    claim_usage(cx).await;
+}
+
+/// Kept samples of `claim` in the drawer's volume usage, waiting up to
+/// `secs` for one the kubelet reported.
+async fn until_usage(
+    vcx: &mut VisualTestContext,
+    app: &Entity<AppShell>,
+    claim: &str,
+    secs: u64,
+) -> bool {
+    for _ in 0..secs * 2 {
+        let live = app.update_in(vcx, |shell, _, _| {
+            shell
+                .volume_usage
+                .as_ref()
+                .is_some_and(|v| v.current(claim).is_some_and(|u| u.used > 0))
+        });
+        if live {
+            return true;
+        }
+        settle(vcx, 500).await;
+    }
+    false
+}
+
+async fn claim_usage(cx: &mut TestAppContext) {
+    // A pod without claims shows no volume usage.
+    let Some((mut vcx, app, _)) = shell_on_pod(cx, "claims", "no-claim-pod", "sleep 3600").await
+    else {
+        return;
+    };
+    settle(&mut vcx, 1000).await;
+    assert!(app.update_in(&mut vcx, |shell, _, _| shell.volume_usage.is_none()));
+
+    let client = cluster::block_on(async {
+        cluster::pool()
+            .await
+            .unwrap()
+            .client(Some(cluster::CONTEXT))
+            .await
+            .unwrap()
+    });
+    cluster::block_on(cluster::run_pod_with_claim(
+        &client,
+        "ui-claim-pod",
+        "ui-claim",
+    ));
+    let mut uid = None;
+    for _ in 0..60 {
+        uid = app.update_in(&mut vcx, |shell, _, cx| {
+            shell.view.find_uid("default", "ui-claim-pod", cx)
+        });
+        if uid.is_some() {
+            break;
+        }
+        settle(&mut vcx, 500).await;
+    }
+    let uid = uid.expect("pod with a claim listed");
+
+    // The pod's drawer charts its claim, linked to the PVC.
+    app.update_in(&mut vcx, |shell, window, cx| {
+        shell.open_drawer(uid, window, cx);
+    });
+    assert!(until_usage(&mut vcx, &app, "ui-claim", 150).await);
+    let (claims, links) = app.update_in(&mut vcx, |shell, _, _| {
+        let v = shell.volume_usage.as_ref().unwrap();
+        (v.claims.clone(), v.links)
+    });
+    assert_eq!(claims, ["ui-claim"]);
+    assert!(links);
+
+    // Following the link selects the PVC, whose drawer polls it too.
+    app.update_in(&mut vcx, |shell, window, cx| {
+        shell.reveal_pvc("default", "ui-claim", window, cx);
+    });
+    let mut on_pvc = false;
+    for _ in 0..60 {
+        settle(&mut vcx, 500).await;
+        on_pvc = app.update_in(&mut vcx, |shell, _, cx| {
+            let ident = shell
+                .selected_row
+                .as_ref()
+                .and_then(|u| shell.view.ident(u, cx));
+            shell.nav_selected == "Persistent Volume Claims"
+                && ident == Some(("default".to_owned(), "ui-claim".to_owned()))
+        });
+        if on_pvc {
+            break;
+        }
+    }
+    assert!(on_pvc, "the PVC is selected");
+    assert!(until_usage(&mut vcx, &app, "ui-claim", 150).await);
+    assert!(app.update_in(&mut vcx, |shell, _, _| {
+        !shell.volume_usage.as_ref().unwrap().links
+    }));
+
+    // Closing the drawer stops the poller.
+    app.update_in(&mut vcx, |shell, window, cx| {
+        shell.clear_selection(window, cx)
+    });
+    assert!(app.update_in(&mut vcx, |shell, _, _| shell.volume_usage.is_none()));
+}

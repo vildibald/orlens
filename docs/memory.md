@@ -56,6 +56,32 @@ Closing the view, or switching namespace or context, drops the poller.
 - Demo mode: `ORLENS_DEMO_PODS=<n>` also streams synthetic usage for the
   demo pods every 2 s.
 
+## Volume usage
+
+The drawer of a PVC, or of a pod that mounts claims, shows each claim's used
+and total bytes (and inodes) with a chart (`src/backend/volumes.rs`,
+`src/ui/volume_usage.rs`). Only the kubelet knows volume usage, so while such a
+drawer is open its node's stats summary
+(`/api/v1/nodes/{node}/proxy/stats/summary`) is read every 15 s. It is cut down to
+the wanted claims on the tokio thread: the summary itself (one per node, often
+hundreds of KiB) never reaches the UI.
+
+- A pod's node and claims come from the drawer's fetched object. For a PVC,
+  the running pods of its namespace are listed once to find a node that
+  mounts it, and listed again only when that node stops reporting the claim.
+- Each claim keeps its last 240 samples (56 B each, about 13 KiB a claim), so
+  one hour of polls. Everything is dropped when the drawer closes or changes
+  row, which also aborts the poller.
+- If a Prometheus is found (as for the Cluster page), the last hour of
+  `kubelet_volume_stats_*` is read once when the drawer opens, so the chart
+  starts filled. Its points go before the first polled sample.
+- Reading the summary needs `get` on `nodes/proxy`. If that is forbidden
+  (403), the drawer says so, still charts the Prometheus history if there is
+  any, and the poller re-checks every 5 minutes.
+- The kubelet does not measure hostPath volumes (local-path's default).
+  Such a claim shows no value.
+- Not available in demo mode.
+
 ## Logs
 
 Each pod log opened gets its own dock tab, streaming one container at a time

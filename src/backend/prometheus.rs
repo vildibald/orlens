@@ -568,7 +568,7 @@ const ATTEMPTS: u64 = 5;
 
 /// One range query, retried after 1, 2, 3, 4 s unless the request itself
 /// was rejected (4xx).
-async fn query_range(
+pub async fn query_range(
     client: &Client,
     d: &Details,
     query: &str,

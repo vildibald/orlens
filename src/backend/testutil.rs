@@ -278,6 +278,45 @@ pub async fn run_pod_in(client: &Client, ns: &str, name: &str, port: i32, script
     .unwrap();
 }
 
+/// Claim `claim` (64 MiB) in `default` and pod `name` running with it
+/// mounted at `/data`, 2 MiB written to it. The claim's volume is `local`:
+/// local-path makes hostPath volumes by default, which the kubelet does
+/// not measure.
+pub async fn run_pod_with_claim(client: &Client, name: &str, claim: &str) {
+    use k8s_openapi::api::core::v1::Pod;
+    use kube::api::{Api, PostParams};
+    create_json(
+        client,
+        serde_json::json!({"apiVersion": "v1", "kind": "PersistentVolumeClaim",
+            "metadata": {"name": claim, "annotations": {"volumeType": "local"}},
+            "spec": {"accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": "64Mi"}}}}),
+    )
+    .await;
+    let pod: Pod = serde_json::from_value(serde_json::json!({
+        "metadata": {"name": name},
+        "spec": {
+            "containers": [{"name": "main", "image": "busybox:1.36", "command": ["sh", "-c",
+                "dd if=/dev/zero of=/data/blob bs=1M count=2 && sleep 3600"],
+                "volumeMounts": [{"name": "data", "mountPath": "/data"}]}],
+            "volumes": [{"name": "data", "persistentVolumeClaim": {"claimName": claim}}],
+        },
+    }))
+    .unwrap();
+    let api = Api::<Pod>::namespaced(client.clone(), "default");
+    api.create(&PostParams::default(), &pod).await.unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(240),
+        kube::runtime::wait::await_condition(
+            api,
+            name,
+            kube::runtime::conditions::is_pod_running(),
+        ),
+    )
+    .await
+    .expect("pod did not start in time")
+    .unwrap();
+}
+
 /// Remove k3s containers labelled by earlier test runs.
 fn stale_ids() -> Vec<String> {
     std::process::Command::new("docker")

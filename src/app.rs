@@ -27,6 +27,7 @@ use crate::backend::overview::WarningTarget;
 use crate::backend::sections::CompiledSection;
 use crate::backend::store::rows::PrinterColumn;
 use crate::backend::store::{Uid, demo};
+use crate::backend::volumes::{VolumeTarget, poll_volumes, volume_history};
 use crate::backend::{Backend, StreamGuard, bridge, stats};
 use crate::settings::{AppSettings, WindowGeometry};
 use crate::ui::clusters::ContextsList;
@@ -40,6 +41,7 @@ use crate::ui::port_forwards::{self, PortForward};
 use crate::ui::resource_table::warm::{ViewKey, WarmViews};
 use crate::ui::resource_table::{Extra, ResourceView, builtin_nav, each_table, nav_namespaced};
 use crate::ui::terminal::ShellTab;
+use crate::ui::volume_usage::VolumeUsageState;
 use crate::ui::yaml_edit::{YamlEditTab, YamlTab};
 use crate::ui::{
     actions, bottom_dock, commands, details, hotbar, main_area, sidebar, status_bar, theme::tokens,
@@ -176,6 +178,9 @@ pub struct AppShell {
     /// deleted and recreated under a new uid.
     drawer_ident: Option<(String, String)>,
     full_object_task: Task<()>,
+    /// Usage of the claims behind the drawer's PVC or pod; `None` for other
+    /// objects and pods that mount no claim.
+    pub volume_usage: Option<VolumeUsageState>,
     /// Whether the drawer shows Secret values; reset whenever it changes row.
     pub reveal_secret: bool,
     pub dock_open: bool,
@@ -358,6 +363,7 @@ impl AppShell {
             full_object: FullObject::Loading,
             drawer_ident: None,
             full_object_task: Task::ready(()),
+            volume_usage: None,
             reveal_secret: false,
             dock_open: layout.dock_open,
             dock: DockLayout::default(),
@@ -1519,17 +1525,35 @@ impl AppShell {
         self.selected_row = Some(uid);
         self.full_object = FullObject::Loading;
         self.reveal_secret = false;
+        self.volume_usage = None;
+        let pod = matches!(self.view, ResourceView::Pods(_));
+        if matches!(self.view, ResourceView::Pvcs(_))
+            && let Some((namespace, name)) = self.drawer_ident.clone()
+        {
+            self.start_volume_usage(VolumeTarget::Claim { namespace, name }, cx);
+        }
         self.refresh_yaml(window, cx);
         self.full_object_task = fetch.map_or_else(
             || Task::ready(()),
             |fut| {
-                bridge::spawn_request_in(cx, window, fut, |this: &mut Self, res, window, cx| {
-                    this.full_object = match res {
-                        Ok(extra) => FullObject::Loaded(Box::new(extra)),
-                        Err(e) => FullObject::Error(format!("{e:#}")),
-                    };
-                    this.refresh_yaml(window, cx);
-                })
+                bridge::spawn_request_in(
+                    cx,
+                    window,
+                    fut,
+                    move |this: &mut Self, res, window, cx| {
+                        if pod
+                            && let Ok(extra) = &res
+                            && let Some(target) = VolumeTarget::of_pod(&extra.object)
+                        {
+                            this.start_volume_usage(target, cx);
+                        }
+                        this.full_object = match res {
+                            Ok(extra) => FullObject::Loaded(Box::new(extra)),
+                            Err(e) => FullObject::Error(format!("{e:#}")),
+                        };
+                        this.refresh_yaml(window, cx);
+                    },
+                )
             },
         );
         cx.notify();
@@ -1592,9 +1616,78 @@ impl AppShell {
         self.drawer_ident = None;
         self.full_object = FullObject::Loading;
         self.full_object_task = Task::ready(());
+        self.volume_usage = None;
         self.reveal_secret = false;
         self.refresh_yaml(window, cx);
         cx.notify();
+    }
+
+    /// Poll the usage of `target`'s claims for the drawer, and read their
+    /// last hour from Prometheus if there is one. Not in demo mode.
+    fn start_volume_usage(&mut self, target: VolumeTarget, cx: &Context<Self>) {
+        let Some(context) = self.active_context.as_ref().map(ToString::to_string) else {
+            return;
+        };
+        if demo::demo_pods().is_some() {
+            return;
+        }
+        let (namespace, claims, links) = match &target {
+            VolumeTarget::Pod {
+                namespace, claims, ..
+            } => (namespace.clone(), claims.clone(), true),
+            VolumeTarget::Claim { namespace, name } => {
+                (namespace.clone(), vec![name.clone()], false)
+            }
+        };
+        let mut state = VolumeUsageState::new(claims.clone(), links);
+        let backend = Backend::global(cx);
+        let ctx = context.clone();
+        let (rx, guard) = backend.stream(move |pool| poll_volumes(pool, ctx, target));
+        let task = bridge::spawn_batched(cx, rx, |this: &mut Self, batch, _| {
+            if let Some(s) = this.volume_usage.as_mut() {
+                for ev in batch {
+                    s.apply(ev);
+                }
+            }
+        });
+        state.poll = Some((task, guard));
+        let over = AppSettings::get(cx).prometheus.get(&context).cloned();
+        let (rx, guard) = backend.stream(move |pool| {
+            futures::stream::once(volume_history(pool, context, over, namespace, claims))
+        });
+        let task = bridge::spawn_batched(cx, rx, |this: &mut Self, batch, _| {
+            let Some(s) = this.volume_usage.as_mut() else {
+                return;
+            };
+            // Without a Prometheus the chart fills from the polls alone.
+            for (claim, points) in batch.into_iter().flatten().flatten() {
+                s.add_history(&claim, points);
+            }
+        });
+        state.backfill = Some((task, guard));
+        self.volume_usage = Some(state);
+    }
+
+    /// Switch to Persistent Volume Claims and select claim `name` in
+    /// `namespace`.
+    pub fn reveal_pvc(
+        &mut self,
+        namespace: &str,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.on_overview_event(
+            &OverviewEvent::Reveal(WarningTarget::Object {
+                kind: "PersistentVolumeClaim".into(),
+                api_version: "v1".into(),
+                namespace: namespace.into(),
+                name: name.into(),
+                uid: None,
+            }),
+            window,
+            cx,
+        );
     }
 
     /// Replace the YAML tab's text.

@@ -28,4 +28,5 @@ pub mod terminal;
 #[cfg(test)]
 pub mod testutil;
 pub mod theme;
+pub mod volume_usage;
 pub mod yaml_edit;

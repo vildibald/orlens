@@ -6,6 +6,8 @@
 
 pub mod cluster;
 mod widgets;
+
+pub use widgets::fmt_bytes;
 pub mod workloads;
 
 use gpui_kit::*;

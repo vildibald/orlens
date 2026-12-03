@@ -28,6 +28,7 @@ pub mod template;
 #[cfg(test)]
 pub mod testutil;
 pub mod timing;
+pub mod volumes;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
