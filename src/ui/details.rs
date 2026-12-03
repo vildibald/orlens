@@ -35,8 +35,21 @@ const fn shown_value<'a>(data: &Data, value: &'a str, reveal: bool) -> &'a str {
 pub fn render(shell: &AppShell, uid: &Uid, cx: &Context<AppShell>) -> Option<Div> {
     let t = tokens(cx);
     let (name, fields) = shell.view.details(uid, cx)?;
+    let is_pod = matches!(shell.view, ResourceView::Pods(_));
     let field = |k: SharedString, v: SharedString| {
-        let el = if k == "Status" || k == "Type" {
+        let el = if k == "Node" && v != "-" && is_pod {
+            let node = v.clone();
+            div()
+                .id("node-link")
+                .cursor_pointer()
+                .text_color(t.accent)
+                .hover(Styled::underline)
+                .child(v)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.reveal_node(&node, window, cx);
+                }))
+                .into_any_element()
+        } else if k == "Status" || k == "Type" {
             div()
                 .text_color(status_color(&t, &v))
                 .child(v)
@@ -44,7 +57,11 @@ pub fn render(shell: &AppShell, uid: &Uid, cx: &Context<AppShell>) -> Option<Div
         } else {
             v.into_any_element()
         };
-        kv(&t, k, el)
+        if k == "Node" {
+            kv_wrap(&t, k, el)
+        } else {
+            kv(&t, k, el)
+        }
     };
     let usage = shell.view.usage(uid, cx).map(|u| usage_section(&t, &u));
     let writable = !guard::is_read_only(shell.active_context.as_deref(), cx);
@@ -380,6 +397,22 @@ fn kv(t: &Tokens, k: impl Into<SharedString>, v: impl IntoElement) -> Div {
                 .child(k.into()),
         )
         .child(div().flex_1().min_w_0().truncate().child(v))
+}
+
+/// Like `kv`, but a long value wraps instead of being cut off.
+fn kv_wrap(t: &Tokens, k: impl Into<SharedString>, v: impl IntoElement) -> Div {
+    h_flex()
+        .py_1()
+        .border_b_1()
+        .border_color(t.separator)
+        .child(
+            div()
+                .w(px(110.))
+                .flex_shrink_0()
+                .text_color(t.text_muted)
+                .child(k.into()),
+        )
+        .child(div().flex_1().min_w_0().child(v))
 }
 
 /// `3d (2026-11-14T10:00:00Z)`; `-` if unknown.

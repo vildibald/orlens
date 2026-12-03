@@ -1482,6 +1482,15 @@ impl AppShell {
         }
     }
 
+    /// Switch to Nodes and select node `name`.
+    pub fn reveal_node(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.on_overview_event(
+            &OverviewEvent::Reveal(WarningTarget::Node(name.into())),
+            window,
+            cx,
+        );
+    }
+
     /// Point the details drawer at the table's cursor row.
     pub fn sync_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.view.cursor(cx) {

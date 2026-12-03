@@ -155,7 +155,9 @@ fn avatar(i: usize, c: &ContextInfo, shell: &AppShell, cx: &Context<AppShell>) -
                 }),
         )
         .cursor_pointer()
-        .on_drag(DraggedContext(drag_name), |d, _, _, cx| cx.new(|_| d.clone()))
+        .on_drag(DraggedContext(drag_name), |d, _, _, cx| {
+            cx.new(|_| d.clone())
+        })
         .drag_over::<DraggedContext>(move |d, _, _, _| d.border_t_2().border_color(t_accent))
         .on_drop(cx.listener(move |_, d: &DraggedContext, window, cx| {
             AppShell::move_pinned(&d.0, &drop_target, window, cx);
