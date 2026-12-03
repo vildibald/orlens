@@ -6,9 +6,9 @@
 
 use kube::Client;
 use kube::config::{KubeConfigOptions, Kubeconfig};
-use testcontainers::ContainerAsync;
-use testcontainers::ImageExt as _;
+use testcontainers::core::WaitFor;
 use testcontainers::runners::AsyncRunner as _;
+use testcontainers::{ContainerAsync, GenericImage, ImageExt as _};
 use testcontainers_modules::k3s::{K3s, KUBE_SECURE_PORT};
 use tokio::sync::OnceCell;
 
@@ -16,9 +16,24 @@ struct Cluster {
     /// Kept alive for the whole test process.
     _container: ContainerAsync<K3s>,
     kubeconfig: String,
+    /// Address the server's API is reachable at from other containers.
+    server_ip: std::net::IpAddr,
 }
 
 static CLUSTER: OnceCell<Option<Cluster>> = OnceCell::const_new();
+
+/// Token the agent joins the server with.
+const TOKEN: &str = "orlens-test";
+/// Label and `NoSchedule` taint key of the agent node: only pods that select
+/// and tolerate it run there, so draining it touches no other test's pods.
+pub const AGENT_LABEL: &str = "orlens-test/drain";
+/// Developer disks are often nearly full: don't let the kubelet's
+/// disk-pressure taint stop test pods from scheduling.
+const KUBELET_ARGS: [&str; 3] = [
+    "--kubelet-arg=eviction-hard=imagefs.available<1%,nodefs.available<1%",
+    "--kubelet-arg=image-gc-high-threshold=100",
+    "--kubelet-arg=image-gc-low-threshold=99",
+];
 
 fn docker_available() -> bool {
     std::process::Command::new("docker")
@@ -52,15 +67,16 @@ async fn try_start() -> Option<Cluster> {
     let container = K3s::default()
         .with_conf_mount(&tmp)
         .with_label("orlens-test", "k3s")
-        // Developer disks are often nearly full: don't let the kubelet's
-        // disk-pressure taint stop test pods from scheduling.
-        .with_cmd([
-            "server",
-            "--snapshotter=native",
-            "--kubelet-arg=eviction-hard=imagefs.available<1%,nodefs.available<1%",
-            "--kubelet-arg=image-gc-high-threshold=100",
-            "--kubelet-arg=image-gc-low-threshold=99",
-        ])
+        .with_cmd(
+            [
+                "server",
+                "--snapshotter=native",
+                &format!("--token={TOKEN}"),
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .chain(KUBELET_ARGS.map(str::to_owned)),
+        )
         .with_privileged(true)
         .with_userns_mode("host")
         .start()
@@ -74,6 +90,7 @@ async fn try_start() -> Option<Cluster> {
         .ok()?;
     import_image(container.id(), "busybox:1.36");
     let port = container.get_host_port_ipv4(KUBE_SECURE_PORT).await.ok()?;
+    let server_ip = container.get_bridge_ip_address().await.ok()?;
     // A unique context name, so nothing in the developer's own kubeconfig can clash.
     let kubeconfig = kubeconfig
         .replace(
@@ -90,17 +107,125 @@ async fn try_start() -> Option<Cluster> {
     Some(Cluster {
         _container: container,
         kubeconfig,
+        server_ip,
     })
+}
+
+/// A k3s agent joined to the shared server; started by the first [`agent_node`].
+struct Agent {
+    /// Kept alive for the whole test process.
+    _container: ContainerAsync<GenericImage>,
+    node: String,
+}
+
+static AGENT: OnceCell<Agent> = OnceCell::const_new();
+
+/// Name of a second node, joined to the shared cluster on first use, that
+/// carries label and `NoSchedule` taint [`AGENT_LABEL`] (value `true`). Call only
+/// with a client of the shared cluster (so Docker is available).
+///
+/// # Panics
+/// If the agent does not start or join.
+pub async fn agent_node(client: &Client) -> String {
+    AGENT.get_or_init(|| start_agent(client)).await.node.clone()
+}
+
+async fn start_agent(client: &Client) -> Agent {
+    use k8s_openapi::api::core::v1::Node;
+    let cluster = CLUSTER
+        .get()
+        .and_then(Option::as_ref)
+        .expect("agent_node needs the shared cluster");
+    // Same image as the server: keep in step with testcontainers_modules::k3s's TAG.
+    let container = GenericImage::new("rancher/k3s", "v1.28.8-k3s1")
+        .with_wait_for(WaitFor::Nothing)
+        .with_cmd(
+            [
+                "agent".to_owned(),
+                "--snapshotter=native".to_owned(),
+                format!("--node-label={AGENT_LABEL}=true"),
+                format!("--node-taint={AGENT_LABEL}=true:NoSchedule"),
+            ]
+            .into_iter()
+            .chain(KUBELET_ARGS.map(str::to_owned)),
+        )
+        .with_env_var(
+            "K3S_URL",
+            format!(
+                "https://{}:{}",
+                cluster.server_ip,
+                KUBE_SECURE_PORT.as_u16()
+            ),
+        )
+        .with_env_var("K3S_TOKEN", TOKEN)
+        .with_label("orlens-test", "k3s")
+        .with_privileged(true)
+        .with_userns_mode("host")
+        .start()
+        .await
+        .unwrap_or_else(|e| panic!("k3s agent did not start: {e}"));
+    import_image(container.id(), "busybox:1.36");
+
+    let nodes = kube::Api::<Node>::all(client.clone());
+    let lp = kube::api::ListParams::default().labels(&format!("{AGENT_LABEL}=true"));
+    let ready = |n: &Node| {
+        n.status
+            .as_ref()
+            .and_then(|s| s.conditions.as_ref())
+            .is_some_and(|c| c.iter().any(|c| c.type_ == "Ready" && c.status == "True"))
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+    loop {
+        if let Ok(list) = nodes.list(&lp).await
+            && let Some(n) = list.items.iter().find(|n| ready(n))
+        {
+            return Agent {
+                _container: container,
+                node: n.metadata.name.clone().unwrap(),
+            };
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "k3s agent did not join the cluster in time"
+        );
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
+}
+
+/// Name of the shared cluster's server node, never the [`agent_node`].
+pub async fn server_node(client: &Client) -> String {
+    use k8s_openapi::api::core::v1::Node;
+    let lp = kube::api::ListParams::default().labels(&format!("!{AGENT_LABEL}"));
+    kube::Api::<Node>::all(client.clone())
+        .list(&lp)
+        .await
+        .unwrap()
+        .items[0]
+        .metadata
+        .name
+        .clone()
+        .unwrap()
 }
 
 /// A client of the shared cluster, or `None` without Docker.
 pub async fn client() -> Option<Client> {
+    Client::try_from(config().await?).ok()
+}
+
+/// [`client`] without kube's built-in retrying of 429, 503 and 504
+/// responses, so the code under test sees them.
+pub async fn client_without_retry() -> Option<Client> {
+    let mut cfg = config().await?;
+    cfg.default_retry = false;
+    Client::try_from(cfg).ok()
+}
+
+async fn config() -> Option<kube::Config> {
     let cluster = CLUSTER.get_or_init(start).await.as_ref()?;
     let kc = Kubeconfig::from_yaml(&cluster.kubeconfig).ok()?;
-    let cfg = kube::Config::from_custom_kubeconfig(kc, &KubeConfigOptions::default())
+    kube::Config::from_custom_kubeconfig(kc, &KubeConfigOptions::default())
         .await
-        .ok()?;
-    Client::try_from(cfg).ok()
+        .ok()
 }
 
 /// Context name of the shared cluster inside [`pool`].

@@ -464,11 +464,7 @@ mod tests {
             return;
         };
         let client = pool.client(Some(testutil::CONTEXT)).await.unwrap();
-        let nodes = Api::<k8s_openapi::api::core::v1::Node>::all(client)
-            .list(&Default::default())
-            .await
-            .unwrap();
-        let node = nodes.items[0].metadata.name.clone().unwrap();
+        let node = testutil::server_node(&client).await;
         let target = create_node_shell(pool.clone(), testutil::CONTEXT.into(), node)
             .await
             .unwrap();

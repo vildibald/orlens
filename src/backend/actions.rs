@@ -604,11 +604,7 @@ mod tests {
             return;
         };
         let nodes = Api::<Node>::all(client.clone());
-        let node = nodes.list(&Default::default()).await.unwrap().items[0]
-            .metadata
-            .name
-            .clone()
-            .unwrap();
+        let node = testutil::server_node(&client).await;
 
         set_unschedulable(client.clone(), node.clone(), true)
             .await
@@ -626,7 +622,7 @@ mod tests {
         );
 
         // Without the force options the node's bare and emptyDir pods block the
-        // drain, so nothing is evicted. (Evicting needs a multi-node cluster.)
+        // drain, so nothing is evicted.
         testutil::run_pod(&client, "act-bare", 9, "sleep 3600").await;
         let report = drain(client.clone(), node.clone(), DrainOpts::default())
             .await
@@ -639,6 +635,154 @@ mod tests {
             "{report:?}"
         );
         assert_eq!(report.evicted, 0);
+        set_unschedulable(client, node, false).await.unwrap();
+    }
+
+    /// Pod template of `app` that runs only on the agent node. It takes ~3 s
+    /// to stop, so the drain has to wait for it.
+    fn agent_pod_spec(app: &str) -> Value {
+        json!({
+            "metadata": {"labels": {"app": app}},
+            "spec": {
+                "nodeSelector": {(testutil::AGENT_LABEL): "true"},
+                "tolerations": [{"key": testutil::AGENT_LABEL, "operator": "Exists", "effect": "NoSchedule"}],
+                "terminationGracePeriodSeconds": 10,
+                "volumes": [{"name": "scratch", "emptyDir": {}}],
+                "containers": [{
+                    "name": "c", "image": "busybox:1.36",
+                    "command": ["sh", "-c", "trap 'sleep 3; exit 0' TERM; sleep 3600 & wait"],
+                    "volumeMounts": [{"name": "scratch", "mountPath": "/scratch"}]
+                }]
+            }
+        })
+    }
+
+    /// The one running pod labelled `app=<app>`, once there is one.
+    async fn running_pod(pods: &Api<Pod>, app: &str) -> Pod {
+        let lp = ListParams::default().labels(&format!("app={app}"));
+        let deadline = Instant::now() + Duration::from_secs(240);
+        loop {
+            let list = pods.list(&lp).await.unwrap();
+            if let Some(p) = list.items.into_iter().find(|p| {
+                p.metadata.deletion_timestamp.is_none()
+                    && p.status.as_ref().and_then(|s| s.phase.as_deref()) == Some("Running")
+            }) {
+                return p;
+            }
+            assert!(Instant::now() < deadline, "no running pod app={app}");
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn drain_evicts_retries_budget_blocked_pods_and_waits() {
+        let Some(client) = testutil::client().await else {
+            return;
+        };
+        let node = testutil::agent_node(&client).await;
+        let pods = Api::<Pod>::namespaced(client.clone(), "default");
+
+        // A managed pod a disruption budget protects, a bare pod with
+        // emptyDir storage, and a DaemonSet pod, all on the agent node.
+        let mut bare = agent_pod_spec("drain-bare");
+        bare["apiVersion"] = json!("v1");
+        bare["kind"] = json!("Pod");
+        bare["metadata"]["name"] = json!("drain-bare");
+        testutil::create_json(&client, bare).await;
+        for kind in ["Deployment", "DaemonSet"] {
+            let app = format!("drain-{}", kind.to_lowercase());
+            testutil::create_json(
+                &client,
+                json!({
+                    "apiVersion": "apps/v1", "kind": kind, "metadata": {"name": app},
+                    "spec": {"selector": {"matchLabels": {"app": app}}, "template": agent_pod_spec(&app)}
+                }),
+            )
+            .await;
+        }
+        testutil::create_json(
+            &client,
+            json!({
+                "apiVersion": "policy/v1", "kind": "PodDisruptionBudget",
+                "metadata": {"name": "drain-pdb"},
+                "spec": {"maxUnavailable": 0, "selector": {"matchLabels": {"app": "drain-deployment"}}}
+            }),
+        )
+        .await;
+        let managed = running_pod(&pods, "drain-deployment").await;
+        let managed_uid = managed.metadata.uid.clone();
+        running_pod(&pods, "drain-bare").await;
+        running_pod(&pods, "drain-daemonset").await;
+
+        let opts = DrainOpts {
+            delete_emptydir: true,
+            force: true,
+        };
+        // Without kube's own retrying, so the 429s reach `evict_pod`.
+        let raw = testutil::client_without_retry().await.unwrap();
+        let drained = tokio::spawn(drain(raw, node.clone(), opts));
+
+        // The budget turns the managed pod's eviction away (429) and the drain
+        // keeps retrying; once the budget is gone the eviction goes through.
+        tokio::time::sleep(EVICT_RETRY + Duration::from_secs(2)).await;
+        assert!(!drained.is_finished(), "drain should still be retrying");
+        let blocked = pods
+            .get_opt(managed.metadata.name.as_deref().unwrap())
+            .await
+            .unwrap()
+            .expect("budget-protected pod evicted");
+        assert_eq!(blocked.metadata.uid, managed_uid);
+        assert!(blocked.metadata.deletion_timestamp.is_none());
+        Api::<k8s_openapi::api::policy::v1::PodDisruptionBudget>::namespaced(
+            client.clone(),
+            "default",
+        )
+        .delete("drain-pdb", &Default::default())
+        .await
+        .unwrap();
+
+        let report = tokio::time::timeout(Duration::from_secs(90), drained)
+            .await
+            .expect("drain did not finish in time")
+            .unwrap()
+            .unwrap();
+        assert!(report.refused.is_empty(), "{report:?}");
+        assert!(report.failed.is_empty(), "{report:?}");
+        assert_eq!(report.evicted, 2, "{report:?}");
+        assert_eq!(report.pending, 0, "{report:?}");
+        assert!(
+            report.skipped >= 1,
+            "the DaemonSet pod is skipped: {report:?}"
+        );
+
+        // The drain returned only once the evicted pods were gone.
+        assert!(pods.get_opt("drain-bare").await.unwrap().is_none());
+        let all = pods.list(&ListParams::default()).await.unwrap();
+        assert!(
+            all.items.iter().all(|p| p.metadata.uid != managed_uid),
+            "evicted pod still there"
+        );
+        assert_eq!(
+            Api::<Node>::all(client.clone())
+                .get(&node)
+                .await
+                .unwrap()
+                .spec
+                .unwrap()
+                .unschedulable,
+            Some(true)
+        );
+
+        for (kind, name) in [
+            ("Deployment", "drain-deployment"),
+            ("DaemonSet", "drain-daemonset"),
+        ] {
+            let ar = ApiResource::from_gvk(&GroupVersionKind::gvk("apps", "v1", kind));
+            Api::<DynamicObject>::namespaced_with(client.clone(), "default", &ar)
+                .delete(name, &Default::default())
+                .await
+                .unwrap();
+        }
         set_unschedulable(client, node, false).await.unwrap();
     }
 }

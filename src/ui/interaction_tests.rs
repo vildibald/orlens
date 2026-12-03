@@ -186,14 +186,8 @@ async fn drain_and_shells(cx: &mut TestAppContext) {
         return;
     };
     let client = cluster::block_on(cluster::client()).unwrap();
+    let node = cluster::block_on(cluster::server_node(&client));
     let nodes = kube::Api::<Node>::all(client);
-    let node = cluster::block_on(nodes.list(&kube::api::ListParams::default()))
-        .unwrap()
-        .items[0]
-        .metadata
-        .name
-        .clone()
-        .unwrap();
 
     app.update_in(&mut vcx, |shell, window, cx| {
         shell.select_nav("Nodes".into(), "Nodes".into(), window, cx);

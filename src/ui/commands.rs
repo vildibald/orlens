@@ -551,14 +551,7 @@ mod tests {
         );
 
         // Cordon and uncordon the node through the dialogs.
-        let node =
-            cluster::block_on(kube::Api::<Node>::all(client.clone()).list(&Default::default()))
-                .unwrap()
-                .items[0]
-                .metadata
-                .name
-                .clone()
-                .unwrap();
+        let node = cluster::block_on(cluster::server_node(&client));
         pick(&mut vcx, &app, "Nodes", "", &node).await;
         for on in [true, false] {
             app.update_in(&mut vcx, |shell, window, cx| {
