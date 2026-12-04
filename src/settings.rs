@@ -60,20 +60,42 @@ pub struct Settings {
     /// be used; keyed by context name.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub prometheus: BTreeMap<String, PrometheusOverride>,
-    /// Node-shell pods besides the built-in one, and which one Shell uses.
+    /// Node-shell pods besides the built-in one, local node-shell commands,
+    /// and which one Shell uses.
     #[serde(skip_serializing_if = "NodeShellSettings::is_empty")]
     pub node_shell: NodeShellSettings,
 }
 
-/// The user's node-shell pods and the one a node's Shell button starts.
+/// The user's node-shell pods and commands, and the one a node's Shell
+/// button starts.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NodeShellSettings {
-    /// Name of the pod Shell starts; `None` (or a name no longer listed)
-    /// is the built-in pod.
+    /// Name of the pod or command Shell starts; `None` (or a name no
+    /// longer listed) is the built-in pod.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default: Option<String>,
     pub pods: Vec<NodeShellPod>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub commands: Vec<NodeShellCommand>,
+}
+
+/// A node shell run on this machine instead of in a pod, e.g. `ssh {node}`:
+/// placeholders are filled in for the node (see
+/// [`crate::backend::node_command`]) and the result runs with `/bin/sh -c`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NodeShellCommand {
+    pub name: String,
+    pub command: String,
+}
+
+/// What a node shell of the user's settings starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeShellKind<'a> {
+    Builtin,
+    Pod(&'a NodeShellPod),
+    Command(&'a NodeShellCommand),
 }
 
 /// A node-shell pod of the user's: a Pod manifest that orlens pins to the
@@ -94,19 +116,37 @@ pub struct NodeShellPod {
 
 impl NodeShellSettings {
     pub const fn is_empty(&self) -> bool {
-        self.default.is_none() && self.pods.is_empty()
+        self.default.is_none() && self.pods.is_empty() && self.commands.is_empty()
     }
 
-    /// The custom pod named `name`; `None` for the built-in one (also when
-    /// `name` is not listed).
-    pub fn pod(&self, name: Option<&str>) -> Option<&NodeShellPod> {
-        let name = name?;
-        self.pods.iter().find(|p| p.name == name)
+    /// The pod or command named `name`; the built-in pod for `None` or a
+    /// name not listed.
+    pub fn shell(&self, name: Option<&str>) -> NodeShellKind<'_> {
+        let Some(name) = name else {
+            return NodeShellKind::Builtin;
+        };
+        if let Some(p) = self.pods.iter().find(|p| p.name == name) {
+            return NodeShellKind::Pod(p);
+        }
+        self.commands
+            .iter()
+            .find(|c| c.name == name)
+            .map_or(NodeShellKind::Builtin, NodeShellKind::Command)
     }
 
-    /// The custom pod Shell starts; `None` for the built-in one.
-    pub fn default_pod(&self) -> Option<&NodeShellPod> {
-        self.pod(self.default.as_deref())
+    /// The pod or command Shell starts.
+    pub fn default_shell(&self) -> NodeShellKind<'_> {
+        self.shell(self.default.as_deref())
+    }
+
+    /// The name of the pod or command Shell starts; `None` for the
+    /// built-in pod.
+    pub fn default_name(&self) -> Option<&str> {
+        match self.default_shell() {
+            NodeShellKind::Builtin => None,
+            NodeShellKind::Pod(p) => Some(&p.name),
+            NodeShellKind::Command(c) => Some(&c.name),
+        }
     }
 }
 
@@ -662,6 +702,10 @@ mod tests {
                     ..NodeShellPod::default()
                 },
             ],
+            commands: vec![NodeShellCommand {
+                name: "ssh".into(),
+                command: "ssh -F {kubeconfig_dir}/ssh-config {node}".into(),
+            }],
         };
         let text = s.to_toml().unwrap();
         assert_eq!(Settings::parse(&text).unwrap(), s);
@@ -672,19 +716,31 @@ mod tests {
         let mut s = Settings::default();
         assert!(s.node_shell.is_empty());
         assert!(!s.to_toml().unwrap().contains("node_shell"));
-        assert!(s.node_shell.default_pod().is_none());
+        assert_eq!(s.node_shell.default_shell(), NodeShellKind::Builtin);
         s.node_shell.pods.push(NodeShellPod {
             name: "a".into(),
             ..NodeShellPod::default()
         });
         s.node_shell.default = Some("gone".into());
-        assert!(s.node_shell.default_pod().is_none());
+        assert_eq!(s.node_shell.default_shell(), NodeShellKind::Builtin);
+        assert_eq!(s.node_shell.default_name(), None);
         s.node_shell.default = Some("a".into());
+        assert_eq!(s.node_shell.default_name(), Some("a"));
+        s.node_shell.commands.push(NodeShellCommand {
+            name: "ssh".into(),
+            command: "ssh {node}".into(),
+        });
+        s.node_shell.default = Some("ssh".into());
+        assert!(matches!(
+            s.node_shell.default_shell(),
+            NodeShellKind::Command(c) if c.name == "ssh"
+        ));
+        assert_eq!(s.node_shell.default_name(), Some("ssh"));
         assert_eq!(
-            s.node_shell.default_pod().map(|p| p.name.as_str()),
-            Some("a")
+            s.node_shell.shell(Some("a")),
+            NodeShellKind::Pod(&s.node_shell.pods[0])
         );
-        assert!(s.node_shell.pod(None).is_none());
+        assert_eq!(s.node_shell.shell(None), NodeShellKind::Builtin);
     }
 
     #[test]

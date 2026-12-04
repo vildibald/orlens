@@ -6,7 +6,16 @@ use std::borrow::Cow;
 use gpui_kit::assets::Assets;
 use gpui_kit::*;
 
-gpui_kit::assets::icon_assets!(ExtraIcons, [Lock, ScrollText, SquarePen, SquareTerminal]);
+gpui_kit::assets::icon_assets!(
+    ExtraIcons,
+    [
+        CircleQuestionMark,
+        Lock,
+        ScrollText,
+        SquarePen,
+        SquareTerminal
+    ]
+);
 
 /// The default component icons plus [`ExtraIcons`].
 pub struct AppAssets;

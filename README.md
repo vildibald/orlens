@@ -14,10 +14,32 @@ Unlike Electron-based tools, orlens never keeps full API objects in memory. Watc
 - **Resource views** for workloads, network, config, storage and cluster kinds, backed by watches: filter, sort, group, and a details drawer with metadata, labels, owners, conditions, events and YAML (with or without `managedFields`).
 - **YAML editing** with a diff against the server's dry-run result, and ConfigMap / Secret editors that mask secret values until you ask.
 - **Pod logs** in their own dock tabs: timestamps, follow with reconnect, ring-buffered and downloadable without a size limit.
-- **Shells** into containers, and node shells through a temporary pod that is cleaned up when the tab closes. Besides the built-in privileged pod, you can define your own node-shell pods in Settings (any Pod manifest, with an optional container and command) and pick a default. Right-click a node's Shell button to start another one.
+- **Shells** into containers, and node shells through a temporary pod that is cleaned up when the tab closes. Besides the built-in privileged pod, you can define your own node-shell pods in Settings (any Pod manifest, with an optional container and command), or local commands that reach the node without a pod (e.g. `ssh`, see [Node-shell commands](#node-shell-commands)), and pick a default. Right-click a node's Shell button to start another one.
 - **Port forwards** with local listeners and liveness, plus **metrics and charts** from metrics-server or a Prometheus found in the cluster.
 - **Overview pages** for workloads and the whole cluster, with warning events and usage history.
 - Demo mode: `ORLENS_DEMO_PODS=10000 ORLENS_FPS=1 cargo run --release` drives the UI without a cluster.
+
+### Node-shell commands
+
+A node shell can run a command on your machine instead of starting a pod: for example, when your nodes are reachable over SSH. Add one in **Settings → Edit Node Shells…** with the terminal button. orlens fills in the placeholders for the node and runs the line with `/bin/sh -c` in a terminal tab. The same values are also set as environment variables, for scripts. Hover the **?** next to the command for this list:
+
+| Placeholder | Environment variable | Value |
+|---|---|---|
+| `{node}` | `ORLENS_NODE` | The node's name |
+| `{node_ip}` | `ORLENS_NODE_IP` | The node's internal IP (empty if it has none) |
+| `{context}` | `ORLENS_CONTEXT` | The kubeconfig context |
+| `{cluster}` | `ORLENS_CLUSTER` | The cluster name of the context |
+| `{kubeconfig}` | `KUBECONFIG` | A temporary kubeconfig set to the context, removed with the tab |
+| `{kubeconfig_source}` | `ORLENS_KUBECONFIG_SOURCE` | The kubeconfig file that defines the context (empty if pasted) |
+| `{kubeconfig_dir}` | `ORLENS_KUBECONFIG_DIR` | The folder of that file (empty if pasted) |
+
+Values are shell-quoted for you, so don't quote placeholders yourself. `${…}` and other braces are left to the shell. Example, for an SSH config kept next to each cluster's kubeconfig:
+
+```toml
+[[node_shell.commands]]
+name = "ssh"
+command = "ssh -F {kubeconfig_dir}/ssh-config {node} -t 'sudo su -'"
+```
 
 ## Install
 

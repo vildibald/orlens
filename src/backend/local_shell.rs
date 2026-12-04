@@ -36,9 +36,17 @@ pub async fn write_kubeconfig(
     context: String,
     namespace: Option<String>,
 ) -> Result<PathBuf> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
     let kc = pool.kubeconfig_for(&context, namespace).await?;
-    let yaml = serde_yaml_ng::to_string(&kc).context("serializing the kubeconfig")?;
+    write_kubeconfig_file(&kc).await
+}
+
+/// Write `kc` as a terminal's kubeconfig, as [`write_kubeconfig`] does.
+///
+/// # Errors
+/// If the file cannot be written.
+pub async fn write_kubeconfig_file(kc: &kube::config::Kubeconfig) -> Result<PathBuf> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let yaml = serde_yaml_ng::to_string(kc).context("serializing the kubeconfig")?;
     let dir = kubeconfig_dir().context("no folder for the terminal's kubeconfig")?;
     let name = format!(
         "terminal-{}-{}.kubeconfig",
@@ -69,21 +77,36 @@ pub fn session(
     resize: mpsc::UnboundedReceiver<(u16, u16)>,
     size: (u16, u16),
 ) -> impl Stream<Item = ExecEvent> + Send {
-    session_in(None, kubeconfig, input, resize, size)
+    session_in(None, Vec::new(), kubeconfig, input, resize, size)
 }
 
-/// [`session`] running `shell` instead of `$SHELL`, if given.
+/// [`session`] running `argv` (a program and its arguments) instead of the
+/// user's shell, with `env` added to its environment.
 #[cfg(unix)]
-fn session_in(
-    shell: Option<&str>,
+pub fn command_session(
+    argv: Vec<String>,
+    env: Vec<(String, String)>,
     kubeconfig: PathBuf,
     input: mpsc::UnboundedReceiver<Vec<u8>>,
     resize: mpsc::UnboundedReceiver<(u16, u16)>,
     size: (u16, u16),
 ) -> impl Stream<Item = ExecEvent> + Send {
-    let shell = shell.map(str::to_owned);
+    session_in(Some(argv), env, kubeconfig, input, resize, size)
+}
+
+/// [`session`] running `argv` instead of `$SHELL`, if given, with `env`
+/// added.
+#[cfg(unix)]
+fn session_in(
+    argv: Option<Vec<String>>,
+    env: Vec<(String, String)>,
+    kubeconfig: PathBuf,
+    input: mpsc::UnboundedReceiver<Vec<u8>>,
+    resize: mpsc::UnboundedReceiver<(u16, u16)>,
+    size: (u16, u16),
+) -> impl Stream<Item = ExecEvent> + Send {
     stream::once(async move {
-        match spawn(shell, &kubeconfig, size) {
+        match spawn(argv, env, &kubeconfig, size) {
             Ok((pty, fd)) => {
                 let s = Session {
                     pty: Some(pty),
@@ -100,6 +123,19 @@ fn session_in(
         }
     })
     .flatten()
+}
+
+/// Local terminals need a Unix PTY.
+#[cfg(not(unix))]
+pub fn command_session(
+    _argv: Vec<String>,
+    _env: Vec<(String, String)>,
+    kubeconfig: PathBuf,
+    input: mpsc::UnboundedReceiver<Vec<u8>>,
+    resize: mpsc::UnboundedReceiver<(u16, u16)>,
+    size: (u16, u16),
+) -> impl Stream<Item = ExecEvent> + Send {
+    session(kubeconfig, input, resize, size)
 }
 
 /// Local terminals need a Unix PTY.
@@ -146,10 +182,12 @@ mod pty {
         }
     }
 
-    /// Start `shell`, or else `$SHELL`, in a new PTY; also returns the PTY's
-    /// (non-blocking) master, registered with tokio.
+    /// Start `argv` (a program and its arguments), or else `$SHELL`, in a
+    /// new PTY, with `extra` added to its environment; also returns the
+    /// PTY's (non-blocking) master, registered with tokio.
     pub fn spawn(
-        shell: Option<String>,
+        argv: Option<Vec<String>>,
+        extra: Vec<(String, String)>,
         kubeconfig: &Path,
         size: (u16, u16),
     ) -> Result<(Pty, AsyncFd<File>)> {
@@ -159,6 +197,7 @@ mod pty {
             ("COLORTERM".to_owned(), "truecolor".to_owned()),
             ("TERM_PROGRAM".to_owned(), "orlens".to_owned()),
         ]);
+        env.extend(extra);
         // Bundled kubectl/kubelogin come last: the user's own tools win.
         let bundled = bundled_tool_dirs();
         if !bundled.is_empty() {
@@ -169,7 +208,12 @@ mod pty {
             }
         }
         let options = Options {
-            shell: shell.map(|program| Shell::new(program, Vec::new())),
+            shell: argv.and_then(|mut argv| {
+                (!argv.is_empty()).then(|| {
+                    let program = argv.remove(0);
+                    Shell::new(program, argv)
+                })
+            }),
             working_directory: std::env::var_os("HOME").map(PathBuf::from),
             drain_on_exit: false,
             env,
@@ -290,7 +334,14 @@ mod tests {
         let (in_tx, in_rx) = mpsc::unbounded_channel();
         let (_size_tx, size_rx) = mpsc::unbounded_channel();
         // A plain sh: a user's zsh hooks may rewrite the exit status.
-        let events = session_in(Some("/bin/sh"), path, in_rx, size_rx, (80, 24));
+        let events = session_in(
+            Some(vec!["/bin/sh".into()]),
+            Vec::new(),
+            path,
+            in_rx,
+            size_rx,
+            (80, 24),
+        );
         in_tx
             .send(b"echo \"kc=$KUBECONFIG\"; exit 3\n".to_vec())
             .unwrap();
@@ -313,6 +364,37 @@ mod tests {
             matches!(events.last(), Some(ExecEvent::Exited(Some(why))) if why.contains('3')),
             "{:?}",
             events.last()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn command_runs_with_args_and_env() {
+        let path = PathBuf::from("/orlens-test/command.kubeconfig");
+        let (_in_tx, in_rx) = mpsc::unbounded_channel();
+        let (_size_tx, size_rx) = mpsc::unbounded_channel();
+        let argv = vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "echo \"n=$ORLENS_NODE kc=$KUBECONFIG\"".into(),
+        ];
+        let env = vec![("ORLENS_NODE".into(), "node-1".into())];
+        let events = command_session(argv, env, path, in_rx, size_rx, (80, 24));
+        let events: Vec<ExecEvent> =
+            tokio::time::timeout(std::time::Duration::from_secs(10), events.collect())
+                .await
+                .expect("the command did not exit");
+        let out: Vec<u8> = events
+            .iter()
+            .filter_map(|e| match e {
+                ExecEvent::Output(b) => Some(b.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        let out = String::from_utf8_lossy(&out);
+        assert!(
+            out.contains("n=node-1 kc=/orlens-test/command.kubeconfig"),
+            "{out}"
         );
     }
 }

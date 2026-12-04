@@ -17,6 +17,7 @@ pub mod login;
 pub mod logs;
 pub mod metrics;
 pub mod namespaces;
+pub mod node_command;
 pub mod overview;
 pub mod portforward;
 pub mod prometheus;

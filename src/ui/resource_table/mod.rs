@@ -883,6 +883,15 @@ impl ResourceView {
         }, None)
     }
 
+    /// The internal IP of node `uid`, in the Nodes view.
+    pub fn node_ip(&self, uid: &Uid, cx: &App) -> Option<String> {
+        let Self::Nodes(t) = self else {
+            return None;
+        };
+        let row = t.read(cx).delegate().model.store.get(uid)?;
+        row.internal_ip.as_deref().map(str::to_owned)
+    }
+
     /// Usage of the row behind `uid`, for kinds with metrics.
     pub fn usage(&self, uid: &Uid, cx: &App) -> Option<UsageView> {
         each_table!(self, t => {
