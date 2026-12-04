@@ -24,14 +24,19 @@ Unlike Electron-based tools, orlens never keeps full API objects in memory. Watc
 ### Homebrew (macOS, Apple Silicon)
 
 ```sh
+# Install
 brew install --cask vildibald/tap/orlens
+
+# Update
 brew upgrade --cask orlens
+
+# Uninstall
 brew uninstall --cask --zap orlens
 ```
 
 ### Release downloads
 
-[GitHub releases](https://github.com/vildibald/orlens/releases) carry a macOS `.dmg` (Apple Silicon), and a Linux x86_64 tarball and AppImage. The app is not notarized: after copying it from the `.dmg`, clear the download quarantine once with `xattr -dr com.apple.quarantine /Applications/orlens.app`. The Homebrew cask does this for you. Extract the Linux tarball into `~/.local` with `tar -xzf orlens-*-linux-*.tar.gz --strip-components=1 -C ~/.local`.
+[GitHub releases](https://github.com/vildibald/orlens/releases) carry a macOS `.dmg` (Apple Silicon), and for Linux x86_64 a `.deb`, an `.rpm`, a tarball and an AppImage. The app is not notarized: after copying it from the `.dmg`, clear the download quarantine once with `xattr -dr com.apple.quarantine /Applications/orlens.app`. The Homebrew cask does this for you. Install the `.deb` with `sudo apt install ./orlens_*_amd64.deb`, or the `.rpm` with `sudo dnf install ./orlens-*.x86_64.rpm`. Or extract the Linux tarball into `~/.local` with `tar -xzf orlens-*-linux-*.tar.gz --strip-components=1 -C ~/.local`.
 
 To build from source instead, see below.
 
