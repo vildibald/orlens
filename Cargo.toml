@@ -3,6 +3,9 @@ name = "orlens"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
+description = "Native Kubernetes desktop client built on GPUI"
+repository = "https://github.com/vildibald/orlens"
+homepage = "https://github.com/vildibald/orlens"
 
 [dependencies]
 # Terminal emulation (Apache-2.0) for the dock's shell tabs; its PTY module is unused.

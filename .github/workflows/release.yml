@@ -70,14 +70,33 @@ jobs:
             target/dist/orlens-*.tar.gz
             target/dist/orlens-*.AppImage
 
+  build-macos:
+    needs: prepare
+    strategy:
+      matrix:
+        os: [macos-14, macos-13]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+      - run: brew install pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: make package-mac
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.os }}
+          path: target/dist/orlens-*.dmg
+
   publish:
-    needs: [prepare, build-linux]
+    needs: [prepare, build-linux, build-macos]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: linux
           path: dist
+          merge-multiple: true
       - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -90,3 +109,36 @@ jobs:
           if [ -n "$NOTES" ]; then args+=(--notes "$NOTES"); else args+=(--generate-notes); fi
           if [[ "$TAG" == *-* ]]; then args+=(--prerelease); fi
           gh release create "$TAG" "${args[@]}" dist/*
+
+  update-tap:
+    needs: [prepare, publish]
+    if: ${{ !contains(needs.prepare.outputs.tag, '-') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: actions/checkout@v4
+        with:
+          repository: vildibald/homebrew-tap
+          token: ${{ secrets.TAP_TOKEN }}
+          path: tap
+      - name: Point the cask at the new release
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          arm=$(sha256sum dist/orlens-"$version"-arm64.dmg | cut -d' ' -f1)
+          intel=$(sha256sum dist/orlens-"$version"-x86_64.dmg | cut -d' ' -f1)
+          cd tap
+          sed -i -E \
+            -e "s/^  version \".*\"/  version \"$version\"/" \
+            -e "s/(sha256 arm: +)\"[0-9a-f]+\"/\1\"$arm\"/" \
+            -e "s/(intel: +)\"[0-9a-f]+\"/\1\"$intel\"/" \
+            Casks/orlens.rb
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "orlens $version"
+          git push

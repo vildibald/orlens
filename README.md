@@ -19,6 +19,16 @@ Unlike Electron-based tools, orlens never keeps full API objects in memory. Watc
 - **Overview pages** for workloads and the whole cluster, with warning events and usage history.
 - Demo mode: `ORLENS_DEMO_PODS=10000 ORLENS_FPS=1 cargo run --release` drives the UI without a cluster.
 
+## Install with Homebrew
+
+macOS:
+
+```sh
+brew install --cask vildibald/tap/orlens
+brew upgrade --cask orlens
+brew uninstall --cask --zap orlens
+```
+
 ## Building
 
 Linux and macOS are supported; Windows support is a TODO.

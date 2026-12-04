@@ -66,6 +66,9 @@ DIST := target/dist
 APP := $(DIST)/$(APP_NAME).app
 DMG := $(DIST)/$(APP_NAME)-$(VERSION)-$(shell uname -m).dmg
 APPS_DIR ?= /Applications
+# Ad-hoc by default; set SIGN_IDENTITY="Developer ID Application: ..." and CODESIGN_FLAGS="--options runtime --timestamp" to sign for distribution.
+SIGN_IDENTITY ?= -
+CODESIGN_FLAGS ?=
 
 # Copy the downloaded kubectl/kubelogin (whichever exist in $(TOOLS_DIR)) into $(1).
 define bundle_tools
@@ -90,7 +93,7 @@ package-mac: tools
 	cp target/release/$(APP_NAME) $(APP)/Contents/MacOS/$(APP_NAME)
 	$(call bundle_tools,$(APP)/Contents/Resources/bin)
 	sed 's/@VERSION@/$(VERSION)/g' packaging/macos/Info.plist.in > $(APP)/Contents/Info.plist
-	codesign --force --deep -s - $(APP)
+	codesign --force --deep $(CODESIGN_FLAGS) -s "$(SIGN_IDENTITY)" $(APP)
 	cp -R $(APP) $(DIST)/dmg/
 	ln -s /Applications $(DIST)/dmg/Applications
 	hdiutil create -volname $(APP_NAME) -srcfolder $(DIST)/dmg -ov -format UDZO $(DMG)
