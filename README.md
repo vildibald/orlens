@@ -56,7 +56,7 @@ Install the C toolchain and the development libraries for the GPUI windowing bac
 ```sh
 # Debian / Ubuntu
 sudo apt install build-essential pkg-config \
-    libx11-dev libxcb1-dev libxcb-xkb-dev libxkbcommon-dev \
+    libx11-dev libxcb1-dev libxcb-xkb-dev libxkbcommon-dev libxkbcommon-x11-dev \
     libfreetype-dev libfontconfig-dev libwayland-dev
 ```
 
