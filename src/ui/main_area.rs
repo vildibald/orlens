@@ -316,61 +316,39 @@ fn conn_error(shell: &AppShell, err: &str, cx: &Context<AppShell>) -> Div {
 /// kubeconfig names: what runs, from where, and for which issuer.
 fn needs_trust(req: &TrustRequest, cx: &Context<AppShell>) -> Div {
     let t = tokens(cx);
-    let mono = |s: String| {
-        div()
-            .max_w(px(640.))
-            .font_family(t.font_mono)
-            .text_size(zpx(12.))
-            .child(s)
-    };
-    let env = req
-        .run
-        .env
-        .iter()
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect::<Vec<_>>()
-        .join(" ");
     let name = SharedString::from(req.context.clone());
+    // What runs can be long (many args, env): it scrolls, so the title,
+    // warning and buttons stay visible on small screens.
     v_flex()
         .flex_1()
+        .min_h_0()
         .items_center()
         .justify_center()
         .gap_3()
         .p_6()
         .child(
             div()
+                .flex_shrink_0()
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(format!("Run auth program for {}?", req.context)),
         )
         .child(
             div()
-                .text_color(t.text_muted)
-                .child(format!("User {} in {} runs:", req.user, req.location)),
+                .id("trust-details")
+                .min_h_0()
+                .max_w(px(680.))
+                .px_2()
+                .overflow_y_scroll()
+                .child(trust_details(req, cx)),
         )
-        .child(mono(req.run.command_line()))
-        .when(!env.is_empty(), |d| {
-            d.child(mono(format!("env: {env}")).text_color(t.text_muted))
-        })
-        .when_some(req.run.issuer(), |d, issuer| {
-            let host = url_host(issuer).unwrap_or(issuer).to_owned();
-            d.child(
-                div()
-                    .text_color(t.text_muted)
-                    .child(format!("OIDC issuer: {host}")),
-            )
-        })
-        .when_some(req.run.client_id(), |d, id| {
-            d.child(
-                div()
-                    .text_color(t.text_muted)
-                    .child(format!("Client ID: {id}")),
-            )
-        })
-        .child(div().max_w(px(640.)).text_color(t.warning).child(
+        .child(div().flex_shrink_0().max_w(px(640.)).text_color(t.warning).child(
             "This runs a program on your computer. Only trust kubeconfigs from people you trust.",
         ))
         .child(
             h_flex()
+                .flex_shrink_0()
+                .flex_wrap()
+                .justify_center()
                 .gap_2()
                 .child(
                     Button::new("trust-connect")
@@ -406,6 +384,53 @@ fn needs_trust(req: &TrustRequest, cx: &Context<AppShell>) -> Div {
                         })),
                 ),
         )
+}
+
+/// What the trust prompt's auth program runs: from where, its command
+/// line and env, and the OIDC issuer and client it signs in to.
+fn trust_details(req: &TrustRequest, cx: &Context<AppShell>) -> Div {
+    let t = tokens(cx);
+    let mono = |s: String| {
+        div()
+            .max_w(px(640.))
+            .font_family(t.font_mono)
+            .text_size(zpx(12.))
+            .child(s)
+    };
+    let env = req
+        .run
+        .env
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    v_flex()
+        .gap_3()
+        .items_center()
+        .child(
+            div()
+                .text_color(t.text_muted)
+                .child(format!("User {} in {} runs:", req.user, req.location)),
+        )
+        .child(mono(req.run.command_line()))
+        .when(!env.is_empty(), |d| {
+            d.child(mono(format!("env: {env}")).text_color(t.text_muted))
+        })
+        .when_some(req.run.issuer(), |d, issuer| {
+            let host = url_host(issuer).unwrap_or(issuer).to_owned();
+            d.child(
+                div()
+                    .text_color(t.text_muted)
+                    .child(format!("OIDC issuer: {host}")),
+            )
+        })
+        .when_some(req.run.client_id(), |d, id| {
+            d.child(
+                div()
+                    .text_color(t.text_muted)
+                    .child(format!("Client ID: {id}")),
+            )
+        })
 }
 
 /// The host of `url`, if it has one.
