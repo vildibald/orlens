@@ -1,6 +1,7 @@
 # .deb and .rpm of orlens, built by `make package-deb-rpm` with nFPM
-# (https://nfpm.goreleaser.com). The Makefile stages the files under
-# PKG_ROOT and sets VERSION and PKG_ARCH (amd64, arm64).
+# (https://nfpm.goreleaser.com). The Makefile stages the built files under
+# target/dist/pkgroot (nFPM expands no variables in paths) and sets VERSION
+# and PKG_ARCH (amd64, arm64).
 name: orlens
 arch: ${PKG_ARCH}
 platform: linux
@@ -14,12 +15,12 @@ homepage: https://github.com/vildibald/orlens
 license: MIT
 
 contents:
-  - src: ${PKG_ROOT}/bin/orlens
+  - src: target/dist/pkgroot/bin/orlens
     dst: /usr/bin/orlens
     file_info:
       mode: 0755
   # kubelogin and friends; found next to the binary as ../libexec/orlens/bin.
-  - src: ${PKG_ROOT}/libexec/orlens/bin
+  - src: target/dist/pkgroot/libexec/orlens/bin
     dst: /usr/libexec/orlens/bin
     type: tree
   - src: packaging/orlens.desktop

@@ -158,6 +158,7 @@ NFPM_SHA256_x86_64 := 2afaa5ffb5e3493402e31e7c67a5a1fb42133e3f66fc315ca005193412
 NFPM_SHA256_arm64 := d4eee71839e92c68cbd3b101640bad32d2856fc551acae0635be9118e48c9d9c
 NFPM := $(DIST)/nfpm-$(NFPM_VERSION)/nfpm
 NFPM_URL := https://github.com/goreleaser/nfpm/releases/download/v$(NFPM_VERSION)/nfpm_$(NFPM_VERSION)_Linux_$(NFPM_ARCH).tar.gz
+# Also named in packaging/nfpm.yaml.
 PKG_ROOT := $(DIST)/pkgroot
 
 package-deb-rpm: tools
@@ -172,7 +173,7 @@ package-deb-rpm: tools
 		echo "$(NFPM_SHA256_$(NFPM_ARCH))  $(NFPM).tar.gz" | sha256sum -c - && \
 		tar -xzf $(NFPM).tar.gz -C $(dir $(NFPM)) nfpm && rm $(NFPM).tar.gz; }
 	for p in deb rpm; do \
-		VERSION=$(VERSION) PKG_ARCH=$(subst x86_64,amd64,$(NFPM_ARCH)) PKG_ROOT=$(PKG_ROOT) \
+		VERSION=$(VERSION) PKG_ARCH=$(subst x86_64,amd64,$(NFPM_ARCH)) \
 			$(NFPM) package -f packaging/nfpm.yaml -p $$p -t $(DIST)/ || exit 1; \
 	done
 	rm -rf $(PKG_ROOT)
