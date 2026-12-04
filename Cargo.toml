@@ -1,6 +1,6 @@
 [package]
 name = "orlens"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 edition = "2024"
 license = "MIT"
 description = "Native Kubernetes desktop client built on GPUI"
