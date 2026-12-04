@@ -4,6 +4,7 @@
 //! the user's holds a folder's, or those its commands list and fetch.
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
@@ -27,9 +28,11 @@ use super::{
 };
 use crate::app::{AppShell, ConnState, Contexts};
 use crate::backend::Backend;
+use crate::backend::context_tabs::secret_request;
 use crate::backend::kubeconfig::ContextInfo;
 use crate::settings::AppSettings;
 use crate::ui::guard;
+use crate::ui::secret_prompt::Retry;
 
 /// Tooltip of the insecure-TLS warning, here and in the status bar.
 pub const INSECURE_TLS_TIP: &str = "TLS verification is off (insecure-skip-tls-verify): \
@@ -449,8 +452,9 @@ impl AppShell {
             Backend::global(cx).request(async move |pool| pool.tab_items(name, refresh).await);
         cx.spawn_in(window, async move |this, cx| {
             let res = list.await;
-            let _ = this.update(cx, |this, cx| {
-                let s = this.contexts_list.items.entry(tab).or_default();
+            let _ = this.update_in(cx, |this, window, cx| {
+                let ask = res.as_ref().err().and_then(secret_request);
+                let s = this.contexts_list.items.entry(tab.clone()).or_default();
                 match res {
                     Ok(items) if refresh || !s.listed => s.items = items,
                     Err(e) if refresh => s.error = Some(format!("{e:#}")),
@@ -459,6 +463,12 @@ impl AppShell {
                 if refresh {
                     s.listing = false;
                     s.listed = true;
+                }
+                if let Some(req) = ask.filter(|_| refresh) {
+                    let retry: Retry = Rc::new(move |this, window, cx| {
+                        this.list_tab_items(tab.clone(), true, window, cx);
+                    });
+                    Self::ask_tab_secret(req, retry, window, cx);
                 }
                 cx.notify();
             });
@@ -484,7 +494,7 @@ impl AppShell {
         cx.spawn_in(window, async move |this, cx| {
             let res = fetch.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                let s = this.contexts_list.items.entry(tab).or_default();
+                let s = this.contexts_list.items.entry(tab.clone()).or_default();
                 s.fetching.remove(&item);
                 match res {
                     Ok((summary, open)) => {
@@ -494,12 +504,19 @@ impl AppShell {
                         }
                     }
                     Err(e) => {
-                        let msg = format!("{e:#}");
-                        s.fetch_errors.insert(item.clone(), msg.clone());
-                        window.push_notification(
-                            Notification::error(msg).title(format!("Cannot fetch {item}")),
-                            cx,
-                        );
+                        if let Some(req) = secret_request(&e) {
+                            let retry: Retry = Rc::new(move |this, window, cx| {
+                                this.fetch_tab_item(tab.clone(), item.clone(), window, cx);
+                            });
+                            Self::ask_tab_secret(req, retry, window, cx);
+                        } else {
+                            let msg = format!("{e:#}");
+                            s.fetch_errors.insert(item.clone(), msg.clone());
+                            window.push_notification(
+                                Notification::error(msg).title(format!("Cannot fetch {item}")),
+                                cx,
+                            );
+                        }
                     }
                 }
                 cx.notify();
@@ -543,11 +560,20 @@ impl AppShell {
                             );
                         }
                     }
-                    Err(e) => window.push_notification(
-                        Notification::error(format!("{e:#}"))
-                            .title(format!("Cannot fetch the kubeconfigs of tab {tab}")),
-                        cx,
-                    ),
+                    Err(e) => {
+                        if let Some(req) = secret_request(&e) {
+                            let retry: Retry = Rc::new(move |this, window, cx| {
+                                this.refetch_tab(tab.clone(), window, cx);
+                            });
+                            Self::ask_tab_secret(req, retry, window, cx);
+                        } else {
+                            window.push_notification(
+                                Notification::error(format!("{e:#}"))
+                                    .title(format!("Cannot fetch the kubeconfigs of tab {tab}")),
+                                cx,
+                            );
+                        }
+                    }
                 }
                 cx.notify();
             });

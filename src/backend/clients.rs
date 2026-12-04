@@ -22,7 +22,7 @@ use super::kubeconfig_edit;
 use super::kubeconfig_store::Store;
 use super::login::{self, LOGIN_TIMEOUT, LoginError};
 use super::trust::{self, Gate, Gates, Origin, SourceRef, TrustRequest, TrustRequired, TrustScope};
-use crate::settings::ContextTab;
+use crate::settings::{ContextTab, TabCommand};
 
 /// How many kubeconfigs a whole tab fetches at once.
 const REFETCH_CONCURRENCY: usize = 4;
@@ -63,6 +63,9 @@ struct Tabs {
     /// When each (tab, item) was last fetched, so a fetch and the switch
     /// to its context that follows do not fetch twice.
     fetched_at: HashMap<(String, String), Instant>,
+    /// Passwords typed for a tab's command but not saved in settings; kept
+    /// until orlens quits.
+    secrets: HashMap<(String, TabCommand), String>,
 }
 
 impl Tabs {
@@ -76,6 +79,18 @@ impl Tabs {
             .find(|t| t.name == name)
             .cloned()
             .with_context(|| format!("no context tab {name}"))
+    }
+
+    /// Tab `tab`'s settings and the password for its `command`: typed this
+    /// session, else saved.
+    fn with_secret(&self, tab: &str, command: TabCommand) -> Result<(ContextTab, Option<String>)> {
+        let t = self.get(tab)?;
+        let secret = self
+            .secrets
+            .get(&(tab.to_owned(), command))
+            .cloned()
+            .or_else(|| t.password(command).map(str::to_owned));
+        Ok((t, secret))
     }
 }
 
@@ -461,6 +476,16 @@ impl ClientPool {
         .await
         .context("tab state reader panicked")?;
         let mut current = self.tabs.lock().await;
+        // A password changed in settings wins over one typed this session.
+        let old = std::mem::take(&mut current.settings);
+        current.secrets.retain(|(tab, command), _| {
+            let password = |list: &[ContextTab]| {
+                list.iter()
+                    .find(|t| &t.name == tab)
+                    .and_then(|t| t.password(*command).map(str::to_owned))
+            };
+            password(&old) == password(&tabs)
+        });
         current.settings = tabs;
         current.states = states;
         drop(current);
@@ -473,12 +498,12 @@ impl ClientPool {
     /// # Errors
     /// If there is no such tab, or the list command fails.
     pub async fn tab_items(&self, tab: String, refresh: bool) -> Result<Vec<String>> {
-        let settings = self.tabs.lock().await.get(&tab)?;
+        let (settings, secret) = self.tabs.lock().await.with_secret(&tab, TabCommand::List)?;
         if !refresh {
             let tabs = self.tabs.lock().await;
             return Ok(tabs.states.get(&tab).map_or_default(|s| s.items.clone()));
         }
-        let items = context_tabs::list(&settings).await?;
+        let items = context_tabs::list(&settings, secret.as_deref()).await?;
         let mut tabs = self.tabs.lock().await;
         let state = tabs.states.entry(tab.clone()).or_default();
         state.items.clone_from(&items);
@@ -508,7 +533,38 @@ impl ClientPool {
         let open = tokio::task::spawn_blocking(move || context_tabs::context_to_open(&path, &i))
             .await
             .context("kubeconfig reader panicked")?;
-        Ok((self.load_kubeconfig().await?, open))
+        let summary = self.load_kubeconfig().await?;
+        // Renamed to `tab/name` if another source has the name.
+        let open = open.and_then(|name| {
+            let ours = |n: &str| {
+                self.tab_origin(n)
+                    .is_some_and(|o| o.tab == tab && o.item.as_deref() == Some(item.as_str()))
+            };
+            let renamed = kubeconfig::tab_qualified(&tab, &name);
+            if ours(&name) {
+                Some(name)
+            } else if ours(&renamed) {
+                Some(renamed)
+            } else {
+                None
+            }
+        });
+        Ok((summary, open))
+    }
+
+    /// Set (or with `None` forget) the password for tab `tab`'s `command`
+    /// for this session; it wins over one saved in settings.
+    pub async fn set_session_secret(
+        &self,
+        tab: String,
+        command: TabCommand,
+        secret: Option<String>,
+    ) {
+        let mut tabs = self.tabs.lock().await;
+        match secret {
+            Some(s) => tabs.secrets.insert((tab, command), s),
+            None => tabs.secrets.remove(&(tab, command)),
+        };
     }
 
     /// Run command tab `tab`'s fetch command again for every item fetched
@@ -516,7 +572,9 @@ impl ClientPool {
     /// whose fetch failed, with why.
     ///
     /// # Errors
-    /// If there is no such tab, or the state cannot be saved.
+    /// If there is no such tab, or the state cannot be saved;
+    /// [`context_tabs::SecretRequired`] if the fetch command wants a
+    /// password, which is then asked for once, not per item.
     pub async fn refetch_tab(
         &self,
         tab: String,
@@ -528,25 +586,35 @@ impl ClientPool {
                 .get(&tab)
                 .map_or_default(|s| s.fetched.keys().cloned().collect())
         };
-        let failed: Vec<(String, String)> = stream::iter(items)
+        let failed: Vec<(String, anyhow::Error)> = stream::iter(items)
             .map(|item| async {
                 let res = self.fetch_one(&tab, &item).await;
-                res.err().map(|e| (item, format!("{e:#}")))
+                res.err().map(|e| (item, e))
             })
             .buffer_unordered(REFETCH_CONCURRENCY)
             .filter_map(future::ready)
             .collect()
             .await;
         self.save_tab_state(tab).await?;
+        if let Some(req) = failed
+            .iter()
+            .find_map(|(_, e)| context_tabs::secret_request(e))
+        {
+            return Err(req.into());
+        }
+        let failed = failed
+            .into_iter()
+            .map(|(item, e)| (item, format!("{e:#}")))
+            .collect();
         Ok((self.load_kubeconfig().await?, failed))
     }
 
     /// Run command tab `tab`'s fetch command for `item` and remember the
     /// kubeconfig's path, without saving the tab's state or reloading.
     async fn fetch_one(&self, tab: &str, item: &str) -> Result<PathBuf> {
-        let settings = self.tabs.lock().await.get(tab)?;
+        let (settings, secret) = self.tabs.lock().await.with_secret(tab, TabCommand::Fetch)?;
         let dir = context_tabs::tab_dir(&self.tabs_dir(), tab);
-        let path = context_tabs::fetch(&settings, item, &dir).await?;
+        let path = context_tabs::fetch(&settings, item, &dir, secret.as_deref()).await?;
         let mut tabs = self.tabs.lock().await;
         tabs.fetched_at
             .insert((tab.to_owned(), item.to_owned()), Instant::now());

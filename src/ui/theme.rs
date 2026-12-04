@@ -169,6 +169,12 @@ pub fn zoom(cx: &App) -> f32 {
     f32::from(Theme::global(cx).font_size) / f32::from(BASE_FONT)
 }
 
+/// `n` pixels at 100% zoom as pixels (for APIs that take `Pixels`, e.g. a
+/// dialog's width), capped to the window so a zoomed dialog never outgrows it.
+pub fn dpx(n: f32, window: &Window, cx: &App) -> Pixels {
+    (px(n) * zoom(cx)).min(window.viewport_size().width * 0.95)
+}
+
 /// Scale the UI to `zoom`: gpui-component's root sets the window's rem
 /// size from the theme's font size, so text and rem-based sizes follow.
 pub fn apply_zoom(zoom: f32, cx: &mut App) {
@@ -176,12 +182,6 @@ pub fn apply_zoom(zoom: f32, cx: &mut App) {
     theme.font_size = BASE_FONT * zoom;
     theme.mono_font_size = BASE_FONT * zoom;
     cx.refresh_windows();
-}
-
-/// `n` pixels at 100% zoom as pixels (for APIs that take `Pixels`, e.g. a
-/// dialog's width), capped to the window so a zoomed dialog never outgrows it.
-pub fn dpx(n: f32, window: &Window, cx: &App) -> Pixels {
-    (px(n) * zoom(cx)).min(window.viewport_size().width * 0.95)
 }
 
 /// Dark or light for `pref`, with `System` following `appearance`.

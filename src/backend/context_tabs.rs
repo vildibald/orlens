@@ -6,17 +6,16 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use kube::config::Kubeconfig;
-use tokio::io::AsyncReadExt as _;
 
 use super::kubeconfig::{self, TabSource, TabSourceKind};
 use super::kubeconfig_store::write_atomic;
 use super::node_command;
-use crate::settings::ContextTab;
+use super::tty_command::{self, Prompted};
+use crate::settings::{ContextTab, TabCommand};
 
 /// Longest a list or fetch command may run.
 const TIMEOUT: Duration = Duration::from_secs(120);
@@ -34,7 +33,9 @@ pub const CONTRACT: &str = "Both run on this machine with /bin/sh -c, values she
      The fetch command prints the path of a kubeconfig file (its last line), or \
      kubeconfig YAML. Fetched names are scoped to the item: users and clusters become \
      item/name; a context keeps its name if it contains the item, else becomes the \
-     item (or item/name when there are several).";
+     item (or item/name when there are several). A context also loaded elsewhere \
+     becomes tab/name. A password asked for on the command's terminal is asked of you \
+     and typed in.";
 
 /// A command tab's items and the kubeconfig fetched for each.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -143,17 +144,59 @@ pub fn validate(list: &str, fetch: &str) -> Result<()> {
     Ok(())
 }
 
-/// Run tab `tab`'s list command: its items, in order, without duplicates.
+/// A tab's command asked for a password: none was given, or the one given
+/// was not accepted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SecretRequired {
+    pub tab: String,
+    pub command: TabCommand,
+    /// What it asked, e.g. `user@host's password:`.
+    pub prompt: String,
+    pub rejected: bool,
+}
+
+impl std::fmt::Display for SecretRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let what = if self.rejected {
+            "did not accept the password"
+        } else {
+            "asks for a password"
+        };
+        write!(
+            f,
+            "the {} command of tab {} {what} ({})",
+            self.command.label(),
+            self.tab,
+            self.prompt
+        )
+    }
+}
+
+impl std::error::Error for SecretRequired {}
+
+/// The password `err` (or what caused it) asks for, if that is why it
+/// failed.
+pub fn secret_request(err: &anyhow::Error) -> Option<SecretRequired> {
+    err.chain()
+        .find_map(|e| e.downcast_ref::<SecretRequired>())
+        .cloned()
+}
+
+/// Run tab `tab`'s list command, answering a password prompt with `secret`:
+/// its items, in order, without duplicates.
 ///
 /// # Errors
-/// If the tab has no list command, or it fails or times out.
-pub async fn list(tab: &ContextTab) -> Result<Vec<String>> {
+/// If the tab has no list command, or it fails or times out;
+/// [`SecretRequired`] if it wants a password.
+pub async fn list(tab: &ContextTab, secret: Option<&str>) -> Result<Vec<String>> {
     let cmd = tab
         .list_command
         .as_deref()
         .with_context(|| format!("tab {} has no list command", tab.name))?;
     let line = node_command::expand_with(cmd, &["tab"], |_| Some(tab.name.as_str()))?;
-    let out = run(&line).await.context("list command")?;
+    let out = run(&line, &tab.name, TabCommand::List, secret)
+        .await
+        .context("list command")?;
     let mut items: Vec<String> = Vec::new();
     for item in out.lines().map(str::trim) {
         if !item.is_empty() && !item.starts_with('#') && !items.iter().any(|i| i == item) {
@@ -163,13 +206,20 @@ pub async fn list(tab: &ContextTab) -> Result<Vec<String>> {
     Ok(items)
 }
 
-/// Run tab `tab`'s fetch command for `item`: the kubeconfig it printed
-/// the path of, or the YAML it printed, saved owner-only under `tab_dir`.
+/// Run tab `tab`'s fetch command for `item`, answering a password prompt
+/// with `secret`: the kubeconfig it printed the path of, or the YAML it
+/// printed, saved owner-only under `tab_dir`.
 ///
 /// # Errors
 /// If the tab has no fetch command, it fails or times out, or it printed
-/// neither an existing file nor a kubeconfig with contexts.
-pub async fn fetch(tab: &ContextTab, item: &str, tab_dir: &Path) -> Result<PathBuf> {
+/// neither an existing file nor a kubeconfig with contexts;
+/// [`SecretRequired`] if it wants a password.
+pub async fn fetch(
+    tab: &ContextTab,
+    item: &str,
+    tab_dir: &Path,
+    secret: Option<&str>,
+) -> Result<PathBuf> {
     let cmd = tab
         .fetch_command
         .as_deref()
@@ -178,7 +228,7 @@ pub async fn fetch(tab: &ContextTab, item: &str, tab_dir: &Path) -> Result<PathB
         "name" => Some(item),
         _ => Some(tab.name.as_str()),
     })?;
-    let out = run(&line)
+    let out = run(&line, &tab.name, TabCommand::Fetch, secret)
         .await
         .with_context(|| format!("fetching {item}"))?;
     if let Some(last) = out.lines().map(str::trim).rfind(|l| !l.is_empty()) {
@@ -225,54 +275,27 @@ fn expand_home(p: &str) -> PathBuf {
     }
 }
 
-/// Run `line` with `/bin/sh -c`: its standard output.
+/// Run `line` for tab `tab`'s `command`, answering a password prompt with
+/// `secret`: its standard output.
 ///
 /// # Errors
-/// If it cannot start, exits unsuccessfully (with its last line of
-/// standard error), or runs longer than [`TIMEOUT`].
-async fn run(line: &str) -> Result<String> {
+/// [`SecretRequired`] if it asks for a password there is none of (or
+/// that was not accepted); else if it fails or times out.
+async fn run(line: &str, tab: &str, command: TabCommand, secret: Option<&str>) -> Result<String> {
     let path = std::env::join_paths(kubeconfig::search_path())
         .unwrap_or_else(|_| std::env::var_os("PATH").unwrap_or_default());
-    let mut child = tokio::process::Command::new("/bin/sh")
-        .arg("-c")
-        .arg(line)
-        .env("PATH", path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .context("starting /bin/sh")?;
-    let (mut out, mut err) = (child.stdout.take(), child.stderr.take());
-    let work = async {
-        let (mut o, mut e) = (Vec::new(), Vec::new());
-        let read_out = async {
-            if let Some(s) = out.as_mut() {
-                let _ = s.read_to_end(&mut o).await;
+    tty_command::run(line, path, secret, TIMEOUT)
+        .await
+        .map_err(|e| match e.downcast::<Prompted>() {
+            Ok(p) => SecretRequired {
+                tab: tab.to_owned(),
+                command,
+                prompt: p.prompt,
+                rejected: p.rejected,
             }
-        };
-        let read_err = async {
-            if let Some(s) = err.as_mut() {
-                let _ = s.read_to_end(&mut e).await;
-            }
-        };
-        tokio::join!(read_out, read_err);
-        let status = child.wait().await;
-        (status, o, e)
-    };
-    let Ok((status, out, err)) = tokio::time::timeout(TIMEOUT, work).await else {
-        bail!("timed out after {}s", TIMEOUT.as_secs());
-    };
-    let status = status.context("waiting for the command")?;
-    if !status.success() {
-        let err = String::from_utf8_lossy(&err);
-        let why = err.lines().map(str::trim).rfind(|l| !l.is_empty());
-        match why {
-            Some(why) => bail!("{status}: {why}"),
-            None => bail!("{status}"),
-        }
-    }
-    String::from_utf8(out).context("the command printed invalid UTF-8")
+            .into(),
+            Err(e) => e,
+        })
 }
 
 #[cfg(test)]
@@ -304,13 +327,13 @@ mod tests {
             "printf '# items of %s\\n\\none\\n two \\none\\n' {tab}",
             "true",
         );
-        assert_eq!(list(&t).await.unwrap(), ["one", "two"]);
+        assert_eq!(list(&t, None).await.unwrap(), ["one", "two"]);
     }
 
     #[tokio::test]
     async fn failures_say_why() {
         let t = tab("echo partial; echo 'no such region' >&2; exit 3", "true");
-        let e = format!("{:#}", list(&t).await.unwrap_err());
+        let e = format!("{:#}", list(&t, None).await.unwrap_err());
         assert!(e.contains("no such region"), "{e}");
     }
 
@@ -320,10 +343,10 @@ mod tests {
         let file = dir.join("given.kubeconfig");
         std::fs::write(&file, KC).unwrap();
         let by_path = tab("true", &format!("echo noise; echo {}", file.display()));
-        assert_eq!(fetch(&by_path, "x", &dir).await.unwrap(), file);
+        assert_eq!(fetch(&by_path, "x", &dir, None).await.unwrap(), file);
 
         let by_yaml = tab("true", &format!("printf '%s' '{KC}'"));
-        let saved = fetch(&by_yaml, "prod/api", &dir).await.unwrap();
+        let saved = fetch(&by_yaml, "prod/api", &dir, None).await.unwrap();
         assert_eq!(saved, dir.join("prod_api.yaml"));
         assert_eq!(std::fs::read_to_string(&saved).unwrap(), KC);
         assert_eq!(
@@ -332,7 +355,7 @@ mod tests {
         );
 
         let neither = tab("true", "echo {name}");
-        assert!(fetch(&neither, "x", &dir).await.is_err());
+        assert!(fetch(&neither, "x", &dir, None).await.is_err());
     }
 
     #[test]
@@ -448,5 +471,50 @@ mod tests {
 
         // Gone from settings, its contexts go too.
         assert_eq!(pool.set_tabs(Vec::new()).await.unwrap().contexts.len(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_password_is_asked_for_then_used() {
+        use crate::backend::ClientPool;
+        use crate::settings::Secret;
+        let dir = tmp_dir("secret");
+        let kc = dir.join("locked.kubeconfig");
+        std::fs::write(&kc, KC).unwrap();
+        // Hands out the kubeconfig only to who types `s3cret` on its terminal.
+        let fetch = format!(
+            "printf 'Password: ' >/dev/tty; stty -echo </dev/tty; read p </dev/tty; \
+             stty echo </dev/tty; echo >/dev/tty; [ \"$p\" = s3cret ] || \
+             {{ echo 'Permission denied' >&2; exit 1; }}; echo {}",
+            kc.display()
+        );
+        let mut t = tab("echo locked", &fetch);
+        t.name = format!("secret-{}", std::process::id());
+        let pool = ClientPool::isolated();
+        pool.set_tabs(vec![t.clone()]).await.unwrap();
+        let e = pool
+            .fetch_tab_item(t.name.clone(), "locked".into())
+            .await
+            .unwrap_err();
+        let req = secret_request(&e).expect("asks for a password");
+        assert_eq!(
+            (req.command, req.prompt.as_str()),
+            (TabCommand::Fetch, "Password:")
+        );
+        assert!(!req.rejected);
+
+        // Typed for this session.
+        pool.set_session_secret(t.name.clone(), TabCommand::Fetch, Some("s3cret".into()))
+            .await;
+        let (summary, _) = pool
+            .fetch_tab_item(t.name.clone(), "locked".into())
+            .await
+            .unwrap();
+        assert_eq!(summary.contexts.len(), 1);
+
+        // A different password saved in settings replaces the typed one.
+        t.fetch_password = Some(Secret("wrong".into()));
+        pool.set_tabs(vec![t.clone()]).await.unwrap();
+        let e = pool.refetch_tab(t.name.clone()).await.unwrap_err();
+        assert!(secret_request(&e).is_some_and(|r| r.rejected), "{e:#}");
     }
 }
