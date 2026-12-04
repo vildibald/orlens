@@ -1,4 +1,4 @@
-# orlens
+# <img src="assets/icons/orlens.svg" alt="" width="40" height="40" align="center"> orlens
 
 ![orlens screenshot](docs/picture.png)
 
@@ -34,9 +34,33 @@ brew upgrade --cask orlens
 brew uninstall --cask --zap orlens
 ```
 
+### Debian, Ubuntu (DEB, x86_64)
+
+```sh
+# Install or update to the latest release
+VERSION=$(curl -fsSL https://api.github.com/repos/vildibald/orlens/releases/latest | sed -n 's/.*"tag_name": *"v\(.*\)".*/\1/p')
+curl -fLO "https://github.com/vildibald/orlens/releases/download/v$VERSION/orlens_${VERSION}_amd64.deb"
+sudo apt install "./orlens_${VERSION}_amd64.deb"
+
+# Uninstall
+sudo apt remove orlens
+```
+
+### Fedora, RHEL, openSUSE (RPM, x86_64)
+
+```sh
+# Install or update to the latest release
+VERSION=$(curl -fsSL https://api.github.com/repos/vildibald/orlens/releases/latest | sed -n 's/.*"tag_name": *"v\(.*\)".*/\1/p')
+sudo dnf install "https://github.com/vildibald/orlens/releases/download/v$VERSION/orlens-$VERSION-1.x86_64.rpm"
+# (openSUSE: sudo zypper install <the same URL>)
+
+# Uninstall
+sudo dnf remove orlens
+```
+
 ### Release downloads
 
-[GitHub releases](https://github.com/vildibald/orlens/releases) carry a macOS `.dmg` (Apple Silicon), and for Linux x86_64 a `.deb`, an `.rpm`, a tarball and an AppImage. The app is not notarized: after copying it from the `.dmg`, clear the download quarantine once with `xattr -dr com.apple.quarantine /Applications/orlens.app`. The Homebrew cask does this for you. Install the `.deb` with `sudo apt install ./orlens_*_amd64.deb`, or the `.rpm` with `sudo dnf install ./orlens-*.x86_64.rpm`. Or extract the Linux tarball into `~/.local` with `tar -xzf orlens-*-linux-*.tar.gz --strip-components=1 -C ~/.local`.
+[GitHub releases](https://github.com/vildibald/orlens/releases) carry a macOS `.dmg` (Apple Silicon), and for Linux x86_64 a `.deb`, an `.rpm`, a tarball and an AppImage. The app is not notarized: after copying it from the `.dmg`, clear the download quarantine once with `xattr -dr com.apple.quarantine /Applications/orlens.app`. The Homebrew cask does this for you. Extract the Linux tarball into `~/.local` with `tar -xzf orlens-*-linux-*.tar.gz --strip-components=1 -C ~/.local`.
 
 To build from source instead, see below.
 
@@ -46,46 +70,21 @@ Linux and macOS are supported; Windows support is a TODO.
 
 ### Prerequisites
 
-- A C toolchain — and on Linux `pkg-config` plus the development libraries listed below. `freetype` is compiled from source.
-
-`make install` also checks for `cargo` (Rust 1.85 or newer; the crate uses edition 2024), [`kubectl`](https://kubernetes.io/docs/tasks/tools/) and [`kubelogin`](https://github.com/int128/kubelogin) (`kubectl oidc-login`, only needed for OIDC exec auth). Anything missing is downloaded (checksum-verified) into the git-ignored `.bin/` folder — Rust via rustup into `.bin/cargo`, `kubectl` and `kubelogin` as plain binaries. The downloaded `kubectl`/`kubelogin` are copied next to the installed app (`orlens.app/Contents/Resources/bin` on macOS, `~/.local/libexec/orlens/bin` on Linux) and used as a fallback when they are not on your `PATH`, including in the dock's terminal tabs. Run `make tools` to do just that step, `SKIP_TOOLS=1 make ...` to skip it, and `make distclean` to remove `.bin/`.
-
-To install them yourself instead:
-
-```sh
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-# macOS
-brew install kubectl int128/kubelogin/kubelogin
-# Linux: kubectl via your distro or the official docs, kubelogin via krew or a release binary
-kubectl krew install oidc-login
-```
-
-#### Linux
-
-Install the C toolchain and the development libraries for the GPUI windowing backends:
+The `make` targets download Rust, `kubectl` and `kubelogin` into `.bin/` when they are missing. Install the rest yourself:
 
 ```sh
 # Debian / Ubuntu
-sudo apt install build-essential pkg-config \
+sudo apt install build-essential pkg-config curl unzip \
     libx11-dev libxcb1-dev libxcb-xkb-dev libxkbcommon-dev libxkbcommon-x11-dev \
     libfreetype-dev libfontconfig-dev libwayland-dev
-```
 
-```sh
 # Fedora
-sudo dnf install gcc pkgconf-pkg-config \
+sudo dnf install gcc make pkgconf-pkg-config curl unzip \
     libX11-devel libxcb-devel libxkbcommon-devel libxkbcommon-x11-devel \
     freetype-devel fontconfig-devel wayland-devel
-```
 
-Rendering picks EGL or Vulkan from your GPU drivers at runtime, and Wayland sessions additionally need `libwayland-client` (pulled in by any desktop session).
-
-#### macOS
-
-Assuming [Homebrew](https://brew.sh) is installed:
-
-```sh
-xcode-select --install          # C toolchain (clang, make) and the macOS SDK
+# macOS (with Homebrew)
+xcode-select --install
 brew install pkg-config
 ```
 
