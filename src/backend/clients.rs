@@ -503,8 +503,9 @@ impl ClientPool {
         item: String,
     ) -> Result<(KubeconfigSummary, Option<String>)> {
         let path = self.fetch_one(&tab, &item).await?;
-        self.save_tab_state(tab).await?;
-        let open = tokio::task::spawn_blocking(move || context_tabs::context_to_open(&path, &item))
+        self.save_tab_state(tab.clone()).await?;
+        let i = item.clone();
+        let open = tokio::task::spawn_blocking(move || context_tabs::context_to_open(&path, &i))
             .await
             .context("kubeconfig reader panicked")?;
         Ok((self.load_kubeconfig().await?, open))
