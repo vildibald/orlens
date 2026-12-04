@@ -1,0 +1,55 @@
+# .deb and .rpm of orlens, built by `make package-deb-rpm` with nFPM
+# (https://nfpm.goreleaser.com). The Makefile stages the files under
+# PKG_ROOT and sets VERSION and PKG_ARCH (amd64, arm64).
+name: orlens
+arch: ${PKG_ARCH}
+platform: linux
+version: ${VERSION}
+version_schema: semver
+section: devel
+priority: optional
+maintainer: Viliam Kačala <viliam.kacala.ml@gmail.com>
+description: Native Kubernetes desktop client built on GPUI
+homepage: https://github.com/vildibald/orlens
+license: MIT
+
+contents:
+  - src: ${PKG_ROOT}/bin/orlens
+    dst: /usr/bin/orlens
+    file_info:
+      mode: 0755
+  # kubelogin and friends; found next to the binary as ../libexec/orlens/bin.
+  - src: ${PKG_ROOT}/libexec/orlens/bin
+    dst: /usr/libexec/orlens/bin
+    type: tree
+  - src: packaging/orlens.desktop
+    dst: /usr/share/applications/orlens.desktop
+  - src: assets/icons/orlens.svg
+    dst: /usr/share/icons/hicolor/scalable/apps/orlens.svg
+  - src: LICENSE
+    dst: /usr/share/doc/orlens/LICENSE
+    type: doc
+
+# The binary links libxcb and libxkbcommon(-x11); GPUI loads Vulkan, Wayland
+# and fontconfig at run time.
+overrides:
+  deb:
+    depends:
+      - libc6
+      - libxcb1
+      - libxkbcommon0
+      - libxkbcommon-x11-0
+      - libvulkan1
+    recommends:
+      - libwayland-client0
+      - libfontconfig1
+  rpm:
+    # By soname, so the names of Fedora's and openSUSE's packages don't matter.
+    depends:
+      - libxcb.so.1()(64bit)
+      - libxkbcommon.so.0()(64bit)
+      - libxkbcommon-x11.so.0()(64bit)
+      - libvulkan.so.1()(64bit)
+    recommends:
+      - libwayland-client.so.0()(64bit)
+      - libfontconfig.so.1()(64bit)

@@ -62,13 +62,15 @@ jobs:
             libfreetype-dev libfontconfig-dev libwayland-dev
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: make package-linux package-appimage
+      - run: make package-linux package-appimage package-deb-rpm
       - uses: actions/upload-artifact@v4
         with:
           name: linux
           path: |
             target/dist/orlens-*.tar.gz
             target/dist/orlens-*.AppImage
+            target/dist/orlens*.deb
+            target/dist/orlens*.rpm
 
   build-macos:
     needs: prepare

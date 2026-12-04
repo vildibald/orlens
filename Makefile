@@ -9,7 +9,7 @@ CARGO ?= cargo
 # Strict lint levels (clippy all + pedantic + nursery) are configured in Cargo.toml [lints].
 CLIPPY_FLAGS := -D warnings
 
-.PHONY: tools distclean all lint fmt test coverage build release run run-release clean install-desktop package-mac install-mac package-linux package-appimage install-linux uninstall-linux uninstall-mac uninstall
+.PHONY: tools distclean all lint fmt test coverage build release run run-release clean install-desktop package-mac install-mac package-linux package-appimage package-deb-rpm install-linux uninstall-linux uninstall-mac uninstall
 
 all: lint test build
 
@@ -149,6 +149,34 @@ package-appimage: tools
 	ARCH=$$(uname -m) APPIMAGE_EXTRACT_AND_RUN=1 $(APPIMAGETOOL) $(APPDIR) $(APPIMAGE)
 	rm -rf $(APPDIR)
 	@echo "Built $(APPIMAGE)"
+
+# Linux: a .deb and an .rpm built with nFPM from packaging/nfpm.yaml (nFPM is
+# downloaded into target/dist on first use and checked against its checksum).
+NFPM_VERSION := 2.49.0
+NFPM_ARCH := $(subst aarch64,arm64,$(shell uname -m))
+NFPM_SHA256_x86_64 := 2afaa5ffb5e3493402e31e7c67a5a1fb42133e3f66fc315ca0051934125561c7
+NFPM_SHA256_arm64 := d4eee71839e92c68cbd3b101640bad32d2856fc551acae0635be9118e48c9d9c
+NFPM := $(DIST)/nfpm-$(NFPM_VERSION)/nfpm
+NFPM_URL := https://github.com/goreleaser/nfpm/releases/download/v$(NFPM_VERSION)/nfpm_$(NFPM_VERSION)_Linux_$(NFPM_ARCH).tar.gz
+PKG_ROOT := $(DIST)/pkgroot
+
+package-deb-rpm: tools
+	$(MAKE) release
+	@[ "$$(uname)" = Linux ] || { echo "package-deb-rpm only runs on Linux"; exit 1; }
+	rm -rf $(PKG_ROOT)
+	install -Dm755 target/release/$(APP_NAME) $(PKG_ROOT)/bin/$(APP_NAME)
+	$(call bundle_tools,$(PKG_ROOT)/libexec/$(APP_NAME)/bin)
+	[ -x $(NFPM) ] || { \
+		mkdir -p $(dir $(NFPM)) && \
+		curl -fsSL -o $(NFPM).tar.gz $(NFPM_URL) && \
+		echo "$(NFPM_SHA256_$(NFPM_ARCH))  $(NFPM).tar.gz" | sha256sum -c - && \
+		tar -xzf $(NFPM).tar.gz -C $(dir $(NFPM)) nfpm && rm $(NFPM).tar.gz; }
+	for p in deb rpm; do \
+		VERSION=$(VERSION) PKG_ARCH=$(subst x86_64,amd64,$(NFPM_ARCH)) PKG_ROOT=$(PKG_ROOT) \
+			$(NFPM) package -f packaging/nfpm.yaml -p $$p -t $(DIST)/ || exit 1; \
+	done
+	rm -rf $(PKG_ROOT)
+	@echo "Built the .deb and .rpm in $(DIST)"
 
 # Install the release binary plus desktop entry and icon into PREFIX (default ~/.local;
 # PREFIX/bin must be on PATH for the desktop entry's Exec=orlens).
