@@ -11,6 +11,7 @@ use super::{
     theme::{tokens, zpx},
 };
 use crate::app::{AppShell, ConnState, Contexts};
+use crate::ui::clusters::INSECURE_TLS_TIP;
 use crate::ui::guard;
 
 pub fn render(shell: &AppShell, cx: &Context<AppShell>) -> Div {
@@ -45,6 +46,12 @@ pub fn render(shell: &AppShell, cx: &Context<AppShell>) -> Div {
         label = label.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx));
     }
     let read_only = guard::is_read_only(shell.active_context.as_deref(), cx);
+    let insecure_tls = match (&shell.contexts, &shell.active_context) {
+        (Contexts::Loaded(list), Some(name)) => {
+            list.iter().any(|c| &c.name == name && c.insecure_tls)
+        }
+        _ => false,
+    };
     let mem = shell
         .status
         .resident_bytes
@@ -64,26 +71,23 @@ pub fn render(shell: &AppShell, cx: &Context<AppShell>) -> Div {
                 .child(div().size(px(7.)).flex_shrink_0().rounded_full().bg(dot))
                 .child(label)
                 .when(read_only, |r| {
-                    r.child(
-                        h_flex()
-                            .id("status-read-only")
-                            .flex_shrink_0()
-                            .gap_1()
-                            .px_1p5()
-                            .rounded(px(4.))
-                            .bg(t.warning.opacity(0.15))
-                            .text_color(t.warning)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(Icon::new(IconName::Lock).size(px(11.)))
-                            .child("READ-ONLY")
-                            .tooltip(|window, cx| {
-                                Tooltip::new(
-                                    "Nothing can be changed in this context: no delete, \
-                                     edit, scale, restart, drain, port-forward or shell.",
-                                )
-                                .build(window, cx)
-                            }),
-                    )
+                    r.child(badge(
+                        "status-read-only",
+                        IconName::Lock,
+                        "READ-ONLY",
+                        "Nothing can be changed in this context: no delete, \
+                         edit, scale, restart, drain, port-forward or shell.",
+                        cx,
+                    ))
+                })
+                .when(insecure_tls, |r| {
+                    r.child(badge(
+                        "status-insecure-tls",
+                        IconName::TriangleAlert,
+                        "INSECURE TLS",
+                        INSECURE_TLS_TIP,
+                        cx,
+                    ))
                 }),
         )
         .child(div().flex_1())
@@ -93,4 +97,27 @@ pub fn render(shell: &AppShell, cx: &Context<AppShell>) -> Div {
                 .child(format!("watches: {}", shell.status.watches)),
         )
         .child(div().flex_shrink_0().child(format!("mem: {mem} MB")))
+}
+
+/// A warning pill after the connection label, explained by `tip`.
+fn badge(
+    id: &'static str,
+    icon: IconName,
+    label: &'static str,
+    tip: &'static str,
+    cx: &Context<AppShell>,
+) -> Stateful<Div> {
+    let t = tokens(cx);
+    h_flex()
+        .id(id)
+        .flex_shrink_0()
+        .gap_1()
+        .px_1p5()
+        .rounded(px(4.))
+        .bg(t.warning.opacity(0.15))
+        .text_color(t.warning)
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(Icon::new(icon).size(px(11.)))
+        .child(label)
+        .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
 }

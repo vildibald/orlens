@@ -23,6 +23,10 @@ use crate::backend::kubeconfig::ContextInfo;
 use crate::settings::AppSettings;
 use crate::ui::guard;
 
+/// Tooltip of the insecure-TLS warning, here and in the status bar.
+pub const INSECURE_TLS_TIP: &str = "TLS verification is off (insecure-skip-tls-verify): \
+                                    the API server's certificate is not checked.";
+
 /// State of the contexts list.
 pub struct ContextsList {
     /// The main pane shows the list instead of the selected view.
@@ -172,6 +176,22 @@ fn row(i: usize, c: &ContextInfo, shell: &AppShell, cx: &Context<AppShell>) -> i
                                 Icon::new(IconName::Lock)
                                     .size(px(12.))
                                     .text_color(t.warning),
+                            )
+                        })
+                        .when(c.insecure_tls, |d| {
+                            d.child(
+                                div()
+                                    .id(("context-insecure", i))
+                                    .flex_shrink_0()
+                                    .child(
+                                        Icon::new(IconName::TriangleAlert)
+                                            .size(px(12.))
+                                            .text_color(t.warning),
+                                    )
+                                    .tooltip(|window, cx| {
+                                        gpui_kit::component::tooltip::Tooltip::new(INSECURE_TLS_TIP)
+                                            .build(window, cx)
+                                    }),
                             )
                         }),
                 )

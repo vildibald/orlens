@@ -23,6 +23,9 @@ pub struct ContextInfo {
     pub server: Option<String>,
     /// Exec auth plugin command as written in the kubeconfig.
     pub exec_command: Option<String>,
+    /// The cluster sets `insecure-skip-tls-verify: true`: kube does not
+    /// check the API server's certificate.
+    pub insecure_tls: bool,
 }
 
 pub struct LoadedKubeconfig {
@@ -287,12 +290,14 @@ fn context_infos(kc: &Kubeconfig) -> Vec<ContextInfo> {
             let ctx = nc.context.as_ref();
             let cluster = ctx.map_or_default(|c| c.cluster.clone());
             let user = ctx.and_then(|c| c.user.clone());
-            let server = kc
+            let entry = kc
                 .clusters
                 .iter()
                 .find(|c| c.name == cluster)
-                .and_then(|c| c.cluster.as_ref())
-                .and_then(|c| c.server.clone());
+                .and_then(|c| c.cluster.as_ref());
+            let server = entry.and_then(|c| c.server.clone());
+            // kube's own default when the key is absent.
+            let insecure_tls = entry.is_some_and(|c| c.insecure_skip_tls_verify.unwrap_or(false));
             let exec_command = user.as_ref().and_then(|u| {
                 kc.auth_infos
                     .iter()
@@ -308,6 +313,7 @@ fn context_infos(kc: &Kubeconfig) -> Vec<ContextInfo> {
                 user,
                 server,
                 exec_command,
+                insecure_tls,
             }
         })
         .collect()
@@ -757,7 +763,43 @@ contexts:
                 namespace: Some("team".into()),
                 server: Some("https://a.example:6443".into()),
                 exec_command: Some("fake-plugin".into()),
+                insecure_tls: false,
             }
+        );
+    }
+
+    #[test]
+    fn context_info_flags_insecure_tls() {
+        let kc = Kubeconfig::from_yaml(
+            r"
+apiVersion: v1
+kind: Config
+clusters:
+- name: insecure
+  cluster: { server: https://i.example, insecure-skip-tls-verify: true }
+- name: secure
+  cluster: { server: https://s.example, insecure-skip-tls-verify: false }
+contexts:
+- name: i
+  context: { cluster: insecure }
+- name: s
+  context: { cluster: secure }
+- name: missing
+  context: { cluster: gone }
+",
+        )
+        .unwrap();
+        let flags: Vec<_> = context_infos(&kc)
+            .iter()
+            .map(|c| (c.name.clone(), c.insecure_tls))
+            .collect();
+        assert_eq!(
+            flags,
+            [
+                ("i".to_owned(), true),
+                ("s".to_owned(), false),
+                ("missing".to_owned(), false)
+            ]
         );
     }
 

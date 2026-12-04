@@ -45,6 +45,9 @@ pub fn tooltip_text(c: &ContextInfo, conn: Option<&ConnState>, read_only: bool) 
     if read_only {
         s.push_str("\nRead-only");
     }
+    if c.insecure_tls {
+        s.push_str("\nTLS verification off");
+    }
     match conn {
         Some(ConnState::Connected(v)) => {
             let _ = write!(s, "\nConnected · {v}");
