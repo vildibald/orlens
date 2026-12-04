@@ -1,11 +1,11 @@
 use gpui_kit::assets::IconName;
+use gpui_kit::base::SelectableText;
 use gpui_kit::component::Icon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::chart::AreaChart;
 #[allow(unused_imports)]
 use gpui_kit::component::{Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::base::SelectableText;
 use gpui_kit::*;
 use k8s_openapi::jiff::Timestamp;
 
@@ -692,11 +692,7 @@ fn condition(t: &Tokens, c: &Condition, now: i64) -> Div {
             s.child(div().text_color(t.text_muted).child(sel(c.reason.clone())))
         })
         .when(!c.message.is_empty(), |s| {
-            s.child(
-                div()
-                    .text_size(zpx(12.))
-                    .child(sel(c.message.clone())),
-            )
+            s.child(div().text_size(zpx(12.)).child(sel(c.message.clone())))
         })
 }
 
@@ -801,11 +797,7 @@ fn events(t: &Tokens, events: &Result<Vec<EventInfo>, String>, now: i64) -> Div 
                         .when(e.count > 1, |r| r.child(muted(t, format!("×{}", e.count))))
                         .child(muted(t, age(now, e.last_seen))),
                 )
-                .child(
-                    div()
-                        .text_size(zpx(12.))
-                        .child(sel(e.message.clone())),
-                )
+                .child(div().text_size(zpx(12.)).child(sel(e.message.clone())))
         })),
     }
 }

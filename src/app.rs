@@ -5,11 +5,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
+use gpui_kit::base::TextSelectionLayer;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::dialog::{DialogAction, DialogClose, DialogFooter};
 use gpui_kit::component::input::{InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::notification::Notification;
-use gpui_kit::base::TextSelectionLayer;
 use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::searchable_list::SearchableVec;
 use gpui_kit::component::select::{SelectEvent, SelectState};
@@ -1998,7 +1998,11 @@ impl AppShell {
                         .child(div().size_full().pl(t.gap / 2.).child(drawer.size_full())),
                 )
                 .into_any_element(),
-            None => h_flex().size_full().min_w_0().child(main).into_any_element(),
+            None => h_flex()
+                .size_full()
+                .min_w_0()
+                .child(main)
+                .into_any_element(),
         };
         let work_area = div().size_full().min_w_0().child(work_area);
 
