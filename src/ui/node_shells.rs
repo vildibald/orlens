@@ -457,7 +457,7 @@ impl NodeShellsEditor {
         let icon = match at {
             Entry::Builtin => Some(IconName::Lock),
             Entry::Command(_) => Some(IconName::SquareTerminal),
-            Entry::Pod(_) => None,
+            Entry::Pod(_) => Some(IconName::Container),
         };
         h_flex()
             .id(("node-shell-entry", at.id()))
@@ -528,7 +528,7 @@ impl NodeShellsEditor {
                         Button::new("node-shell-add")
                             .small()
                             .outline()
-                            .icon(IconName::Plus)
+                            .icon(IconName::Container)
                             .tooltip("New pod, from the built-in manifest")
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.add(false, window, cx)),
@@ -558,7 +558,7 @@ impl NodeShellsEditor {
                         Button::new("node-shell-delete")
                             .small()
                             .outline()
-                            .icon(IconName::Delete)
+                            .icon(IconName::Trash)
                             .tooltip("Delete the selected pod or command")
                             .disabled(!custom)
                             .on_click(cx.listener(|this, _, _, cx| this.delete(cx))),
