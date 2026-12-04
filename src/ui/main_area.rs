@@ -1,4 +1,5 @@
 use gpui_kit::assets::IconName;
+use gpui_kit::base::SelectableText;
 use gpui_kit::component::Icon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
@@ -374,6 +375,21 @@ fn needs_trust(req: &TrustRequest, cx: &Context<AppShell>) -> Div {
                             })),
                     )
                 })
+                .when_some(req.folder_label.clone(), |d, label| {
+                    d.child(
+                        Button::new("trust-folder")
+                            .small()
+                            .outline()
+                            .label(format!("Always trust {label}"))
+                            .tooltip(
+                                "Run auth programs from every kubeconfig in this folder \
+                                 without asking, also files added later",
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.trust_and_connect(TrustScope::Folder, window, cx);
+                            })),
+                    )
+                })
                 .child(
                     Button::new("trust-cancel")
                         .small()
@@ -442,11 +458,15 @@ fn url_host(url: &str) -> Option<&str> {
 
 /// Shown while the active context's exec plugin waits for an interactive
 /// login: the URL it printed, if any, and a way to give up.
+///
+/// The URL comes from the plugin's output, so it is only shown and copied,
+/// never opened: a replaced plugin binary must not get a one-click link to a
+/// page of its choosing.
 fn waiting_for_login(shell: &AppShell, url: Option<&str>, cx: &Context<AppShell>) -> Div {
     let t = tokens(cx);
     let name = shell.active_context.clone().unwrap_or_default();
     let hint = if url.is_some() {
-        "Open the login page to sign in."
+        "Copy the login URL into your browser to sign in."
     } else {
         "Finish signing in in the browser window that opened."
     };
@@ -469,7 +489,7 @@ fn waiting_for_login(shell: &AppShell, url: Option<&str>, cx: &Context<AppShell>
                     .text_color(t.text_muted)
                     .font_family(t.font_mono)
                     .text_size(zpx(12.))
-                    .child(url.to_owned()),
+                    .child(SelectableText::new("login-url", url.to_owned())),
             )
         })
         .child(
@@ -478,11 +498,14 @@ fn waiting_for_login(shell: &AppShell, url: Option<&str>, cx: &Context<AppShell>
                 .when_some(url, |d, url| {
                     let url = url.to_owned();
                     d.child(
-                        Button::new("open-login")
+                        Button::new("copy-login-url")
                             .small()
                             .primary()
-                            .label("Open login page")
-                            .on_click(move |_, _, cx| cx.open_url(&url)),
+                            .icon(Icon::new(IconName::Copy))
+                            .label("Copy login URL")
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
+                            }),
                     )
                 })
                 .child(

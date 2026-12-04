@@ -208,8 +208,10 @@ impl ClientPool {
                     let contexts = kubeconfig::read_source(&src)
                         .map(|kc| kc.contexts.into_iter().map(|c| c.name).collect())
                         .map_err(|e| format!("{e:#}"));
-                    let trusted = source_ref(&source)
-                        .is_some_and(|r| lock(&trusted).contains(&trust::source_ref_key(&r)));
+                    let trusted = source_ref(&source).is_some_and(|r| {
+                        let t = lock(&trusted);
+                        trust::covering_keys(&r).iter().any(|k| t.contains(k))
+                    });
                     SourceInfo {
                         source,
                         contexts,
@@ -528,23 +530,27 @@ impl ClientPool {
         if gate.origin == Origin::Default {
             return true;
         }
-        let trusted = lock(&self.trusted);
-        trusted.contains(&gate.pin) || gate.source.as_ref().is_some_and(|s| trusted.contains(s))
+        gate.trusted_by(&lock(&self.trusted))
     }
 
-    /// Let `req`'s auth program run: this exact one ([`TrustScope::Pin`]) or
-    /// anything from its source ([`TrustScope::Source`]). Remembered in the
-    /// store.
+    /// Let `req`'s auth program run: this exact one ([`TrustScope::Pin`]),
+    /// anything from its source ([`TrustScope::Source`]) or, for a single
+    /// kubeconfig file, anything in its folder ([`TrustScope::Folder`]).
+    /// Remembered in the store.
     ///
     /// # Errors
-    /// If `scope` is `Source` for pasted YAML kept in memory, or the choice
-    /// cannot be saved.
+    /// If `scope` is `Source` for pasted YAML kept in memory, `Folder` for a
+    /// kubeconfig not loaded as a single file, or the choice cannot be saved.
     pub async fn trust(&self, req: &TrustRequest, scope: TrustScope) -> Result<()> {
         let key = match scope {
             TrustScope::Pin => req.pin.clone(),
             TrustScope::Source => req.source.clone().context(
                 "this pasted kubeconfig is not saved, so only this plugin can be trusted",
             )?,
+            TrustScope::Folder => req
+                .folder
+                .clone()
+                .context("only a kubeconfig loaded as a file can have its folder trusted")?,
         };
         let keys = {
             let mut trusted = lock(&self.trusted);
@@ -1195,6 +1201,80 @@ contexts:
             .unwrap();
         assert!(lock(&pool.trusted).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn always_trusted_folder_of_a_file_covers_its_neighbours() {
+        let dir =
+            std::env::temp_dir().join(format!("orlens-trust-file-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let kube = dir.join("kube");
+        std::fs::create_dir_all(&kube).unwrap();
+        let marker = dir.join("ran");
+        let plugin = marking_plugin("trust-file-dir", &marker);
+        std::fs::write(kube.join("a.yaml"), plugin_yaml(&plugin, "a")).unwrap();
+        std::fs::write(
+            kube.join("b.yaml"),
+            plugin_yaml(&plugin, "b")
+                .replace("name: ctx", "name: ctx2")
+                .replace("name: u\n", "name: u2\n")
+                .replace("user: u }", "user: u2 }"),
+        )
+        .unwrap();
+        let pool = ClientPool {
+            isolated: true,
+            ..ClientPool::with_store(Store::new(dir.join("store")))
+        };
+        let rt = rt();
+        rt.block_on(pool.add_sources(vec![Source::File(kube.join("a.yaml"))]))
+            .unwrap();
+        let err = rt
+            .block_on(pool.client(Some("ctx")))
+            .err()
+            .expect("connected");
+        let req = trust_request(&err);
+        let label = req.folder_label.clone().expect("folder offered");
+        assert!(label.ends_with(&*kube.to_string_lossy()), "{label}");
+        rt.block_on(pool.trust(&req, TrustScope::Folder)).unwrap();
+        rt.block_on(pool.client(Some("ctx"))).unwrap();
+
+        // Another file from the same folder, loaded later, runs without asking.
+        rt.block_on(pool.add_sources(vec![Source::File(kube.join("b.yaml"))]))
+            .unwrap();
+        rt.block_on(pool.client(Some("ctx2"))).unwrap();
+        let rows = rt.block_on(pool.list_sources()).unwrap();
+        assert!(rows.iter().all(|r| r.trusted), "{rows:?}");
+
+        // Stopping trust on one of them forgets the folder's.
+        rt.block_on(pool.untrust_source(rows[0].source.clone()))
+            .unwrap();
+        assert!(lock(&pool.trusted).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn folder_trust_is_not_offered_for_pasted_or_folder_sources() {
+        let info: kube::config::AuthInfo =
+            serde_yaml_ng::from_str("exec: { command: x, apiVersion: v1 }").unwrap();
+        let file = PathBuf::from("/k/a.yaml");
+        let pasted = Origin::File {
+            file: file.clone(),
+            source: SourceRef::Pasted(file.clone()),
+        };
+        let folder = Origin::File {
+            file: file.clone(),
+            source: SourceRef::Folder("/k".into()),
+        };
+        let single = Origin::File {
+            file: file.clone(),
+            source: SourceRef::File(file),
+        };
+        let gate = |o: Origin| Gate::new(o, "u", Some(&info)).unwrap();
+        assert!(gate(pasted).folder.is_none());
+        assert!(gate(folder.clone()).folder.is_none());
+        // A single file's folder key is that folder's source key.
+        assert_eq!(gate(single).folder, gate(folder).source);
     }
 
     #[test]

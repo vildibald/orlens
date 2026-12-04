@@ -5525,6 +5525,7 @@ dependencies = [
  "k8s-openapi",
  "kube",
  "regex",
+ "rustix",
  "serde",
  "serde_json",
  "serde_yaml_ng",

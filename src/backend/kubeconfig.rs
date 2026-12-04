@@ -6,9 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::hash::{Hash as _, Hasher as _};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
 use kube::config::{ExecConfig, Kubeconfig, KubeconfigError};
@@ -53,8 +51,8 @@ pub enum Source {
 
 /// Read and merge the default kubeconfig (`KUBECONFIG` or `~/.kube/config`),
 /// `extra`, then the kubeconfigs in `pasted_dir`, and prepare exec plugins.
-/// Earlier entries win on name clashes. Blocking (file IO, possibly a
-/// login-shell spawn); run off the async workers.
+/// Earlier entries win on name clashes. Blocking (file IO); run off the
+/// async workers.
 ///
 /// Nothing here is fatal: a missing default kubeconfig is fine, and a source
 /// that fails to load is skipped with a warning, so one moved file cannot
@@ -129,7 +127,7 @@ fn assemble(
         }
     }
     let contexts = context_infos(&raw);
-    prepare_exec(&mut raw, search_path());
+    warnings.extend(prepare_exec(&mut raw, search_path()));
     trust::resolve(&mut gates, &raw);
     LoadedKubeconfig {
         raw,
@@ -317,15 +315,89 @@ fn context_infos(kc: &Kubeconfig) -> Vec<ContextInfo> {
 
 /// Resolve bare exec commands against `path` and pass `path` on as the
 /// plugin's `PATH`, so plugins work when the app was started from a launcher.
-fn prepare_exec(kc: &mut Kubeconfig, path: &[PathBuf]) {
+///
+/// Returns a warning for each auth program (exec command or gcp
+/// `cmd-path`) that other users could replace. Nothing is blocked: the
+/// warning tells the user to pin an absolute path somewhere safe.
+fn prepare_exec(kc: &mut Kubeconfig, path: &[PathBuf]) -> Vec<String> {
     let joined = std::env::join_paths(path).ok();
-    for exec in kc
-        .auth_infos
-        .iter_mut()
-        .filter_map(|a| a.auth_info.as_mut())
-        .filter_map(|a| a.exec.as_mut())
+    let (mut warnings, mut warned) = (Vec::new(), HashSet::new());
+    for a in &mut kc.auth_infos {
+        let Some(info) = a.auth_info.as_mut() else {
+            continue;
+        };
+        if let Some(exec) = info.exec.as_mut() {
+            prepare_one(exec, path, joined.as_ref());
+        }
+        let Some(run) = trust::auth_run(Some(info)) else {
+            continue;
+        };
+        let program = if is_bare(&run.command) {
+            which(&run.command, path)
+        } else {
+            Some(PathBuf::from(&run.command))
+        };
+        if let Some(program) = program
+            && let Some(why) = risk(&program)
+            && warned.insert(program.clone())
+        {
+            warnings.push(format!(
+                "auth program of kubeconfig user `{}` is {}, but {why}, so other users can \
+                 replace it — set an absolute `command:` in a folder only you can write",
+                a.name,
+                program.display()
+            ));
+        }
+    }
+    warnings
+}
+
+/// Why other users could replace the program at `p`, if they could: it, or
+/// the folder holding it (or holding its symlink target), is writable by
+/// others or owned by someone other than the current user or root.
+#[cfg(unix)]
+fn risk(p: &Path) -> Option<String> {
+    let file = std::fs::metadata(p).ok()?;
+    if let Some(why) = foreign(&file, false) {
+        return Some(format!("it {why}"));
+    }
+    let mut dirs: Vec<PathBuf> = p.parent().map(Path::to_path_buf).into_iter().collect();
+    if let Some(dir) = std::fs::canonicalize(p)
+        .ok()
+        .and_then(|c| c.parent().map(Path::to_path_buf))
+        && !dirs.contains(&dir)
     {
-        prepare_one(exec, path, joined.as_ref());
+        dirs.push(dir);
+    }
+    dirs.iter().find_map(|d| {
+        let m = std::fs::metadata(d).ok()?;
+        foreign(&m, true).map(|why| format!("its folder {} {why}", d.display()))
+    })
+}
+
+#[cfg(not(unix))]
+fn risk(_: &Path) -> Option<String> {
+    None
+}
+
+/// Whether someone other than the current user (or root) could change the
+/// file or folder `m` describes. A world- or group-writable folder with the
+/// sticky bit (like `/tmp`) is fine: others cannot replace files they do not
+/// own there. Group write by the user's own group is fine too.
+#[cfg(unix)]
+fn foreign(m: &std::fs::Metadata, dir: bool) -> Option<&'static str> {
+    use std::os::unix::fs::MetadataExt as _;
+    let uid = rustix::process::geteuid().as_raw();
+    let gid = rustix::process::getegid().as_raw();
+    let sticky = dir && m.mode() & 0o1000 != 0;
+    if m.uid() != uid && m.uid() != 0 {
+        Some("is owned by another user")
+    } else if m.mode() & 0o002 != 0 && !sticky {
+        Some("is world-writable")
+    } else if m.mode() & 0o020 != 0 && m.gid() != gid && !sticky {
+        Some("is writable by its group")
+    } else {
+        None
     }
 }
 
@@ -396,74 +468,54 @@ fn bundled_tool_dirs_in(exe_dir: &Path) -> Vec<PathBuf> {
     .collect()
 }
 
-/// Inherited `PATH`, then the login shell's, then well-known plugin dirs, then
-/// the bundled tools; deduplicated.
+/// Inherited `PATH`, then well-known plugin dirs, then the bundled tools.
+///
+/// The user's login shell is deliberately not asked for its `PATH`: that
+/// would run their shell profile just to load a kubeconfig. Version-manager
+/// shims and the usual install folders cover launcher-started apps instead.
 fn search_path() -> &'static [PathBuf] {
     static PATH: OnceLock<Vec<PathBuf>> = OnceLock::new();
     PATH.get_or_init(|| {
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let inherited = std::env::var_os("PATH").unwrap_or_default();
-        let login = login_shell_path().unwrap_or_default();
         let fallback = [
             ".local/bin",
             ".krew/bin",
             "google-cloud-sdk/bin",
             "bin",
             ".cargo/bin",
+            ".asdf/shims",
+            ".local/share/mise/shims",
+            ".nix-profile/bin",
         ]
         .iter()
         .filter_map(|rel| home.as_ref().map(|h| h.join(rel)))
         .chain(
-            ["/usr/local/bin", "/opt/homebrew/bin", "/snap/bin"]
-                .iter()
-                .map(PathBuf::from),
+            [
+                "/usr/local/bin",
+                "/opt/homebrew/bin",
+                "/snap/bin",
+                "/usr/local/google-cloud-sdk/bin",
+            ]
+            .iter()
+            .map(PathBuf::from),
         )
         .chain(bundled_tool_dirs());
-        let mut out: Vec<PathBuf> = Vec::new();
-        for dir in std::env::split_paths(&inherited)
-            .chain(std::env::split_paths(&login))
-            .chain(fallback)
-        {
-            if !dir.as_os_str().is_empty() && !out.contains(&dir) {
-                out.push(dir);
-            }
-        }
-        out
+        search_dirs(std::env::split_paths(&inherited).chain(fallback))
     })
 }
 
-const LOGIN_SHELL_TIMEOUT: Duration = Duration::from_secs(3);
-
-/// `PATH` as the user's login shell sets it (profile files); `None` on any failure.
-fn login_shell_path() -> Option<OsString> {
-    if cfg!(not(unix)) {
-        return None;
-    }
-    let shell = std::env::var_os("SHELL")?;
-    let mut child = Command::new(shell)
-        .args(["-lc", "printf %s \"$PATH\""])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let deadline = Instant::now() + LOGIN_SHELL_TIMEOUT;
-    loop {
-        match child.try_wait().ok()? {
-            Some(status) if status.success() => break,
-            Some(_) => return None,
-            None if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-            None => std::thread::sleep(Duration::from_millis(20)),
+/// `dirs` deduplicated, without empty or relative entries: those resolve
+/// against whatever the current folder is, as Go's `exec.LookPath` (and so
+/// kubectl) refuses too.
+fn search_dirs(dirs: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for dir in dirs {
+        if dir.is_absolute() && !out.contains(&dir) {
+            out.push(dir);
         }
     }
-    let out = child.wait_with_output().ok()?;
-    let s = String::from_utf8(out.stdout).ok()?;
-    let s = s.trim();
-    (!s.is_empty()).then(|| s.into())
+    out
 }
 
 /// How a context's user authenticates, for error messages.
@@ -531,7 +583,8 @@ pub fn explain(err: anyhow::Error, auth: &AuthKind) -> anyhow::Error {
             _ => "",
         };
         return err.context(format!(
-            "auth plugin `{name}` not found on PATH{hint} — install it or set an absolute path in kubeconfig"
+            "auth plugin `{name}` not found on PATH{hint} — install it or set an absolute \
+             `command:` path in the kubeconfig"
         ));
     }
     for e in err.chain() {
@@ -725,6 +778,91 @@ contexts:
             .unwrap();
         assert!(path.ends_with(dir.to_str().unwrap()), "{path}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    fn chmod(p: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn own_program_in_private_folder_is_not_flagged() {
+        let dir = tmp_dir("risk-own");
+        chmod(&dir, 0o755);
+        let exe = make_exe(&dir, "fake-plugin");
+        let mut kc = Kubeconfig::from_yaml(A).unwrap();
+        assert_eq!(
+            prepare_exec(&mut kc, std::slice::from_ref(&dir)),
+            Vec::<String>::new()
+        );
+        assert_eq!(exec_of(&kc, "ua").command.as_deref(), exe.to_str());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn program_in_world_writable_folder_is_flagged_but_resolved() {
+        let dir = tmp_dir("risk-world");
+        chmod(&dir, 0o777);
+        let exe = make_exe(&dir, "fake-plugin");
+        let mut kc = Kubeconfig::from_yaml(A).unwrap();
+        let warnings = prepare_exec(&mut kc, std::slice::from_ref(&dir));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains(exe.to_str().unwrap()), "{warnings:?}");
+        assert!(warnings[0].contains("world-writable"), "{warnings:?}");
+        assert!(warnings[0].contains("`ua`"), "{warnings:?}");
+        // Only a warning: the plugin still resolves.
+        assert_eq!(exec_of(&kc, "ua").command.as_deref(), exe.to_str());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn own_program_in_sticky_shared_folder_is_not_flagged() {
+        let dir = tmp_dir("risk-sticky");
+        chmod(&dir, 0o1777);
+        make_exe(&dir, "fake-plugin");
+        let mut kc = Kubeconfig::from_yaml(A).unwrap();
+        assert_eq!(
+            prepare_exec(&mut kc, std::slice::from_ref(&dir)),
+            Vec::<String>::new()
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn world_writable_program_is_flagged() {
+        let dir = tmp_dir("risk-file");
+        chmod(&dir, 0o755);
+        let exe = make_exe(&dir, "fake-plugin");
+        chmod(&exe, 0o777);
+        let mut kc = Kubeconfig::from_yaml(A).unwrap();
+        let warnings = prepare_exec(&mut kc, std::slice::from_ref(&dir));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("it is world-writable"), "{warnings:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn absolute_command_is_checked_too() {
+        let dir = tmp_dir("risk-abs");
+        chmod(&dir, 0o777);
+        let exe = make_exe(&dir, "plugin");
+        let yaml = A.replace("fake-plugin", exe.to_str().unwrap());
+        let mut kc = Kubeconfig::from_yaml(&yaml).unwrap();
+        assert_eq!(prepare_exec(&mut kc, &[]).len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn search_dirs_drop_relative_and_duplicate_entries() {
+        let dirs = ["/a", "", ".", "bin", "/b", "/a"].map(PathBuf::from);
+        assert_eq!(search_dirs(dirs), ["/a", "/b"].map(PathBuf::from));
     }
 
     #[test]

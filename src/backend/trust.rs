@@ -145,6 +145,9 @@ pub struct Gate {
     pub pin: String,
     /// Trust key of the whole source; `None` for in-memory pasted YAML.
     pub source: Option<String>,
+    /// Trust key of the folder holding the file, for a kubeconfig loaded
+    /// as a single file; `None` otherwise.
+    pub folder: Option<String>,
 }
 
 /// Users whose auth runs a program, by user name.
@@ -156,11 +159,13 @@ impl Gate {
         let run = auth_run(info)?;
         let pin = pin_key(&origin, user, &run);
         let source = source_key(&origin);
+        let folder = folder_key(&origin);
         Some(Self {
             origin,
             run,
             pin,
             source,
+            folder,
         })
     }
 
@@ -174,7 +179,17 @@ impl Gate {
             run: self.run.clone(),
             pin: self.pin.clone(),
             source: self.source.clone(),
+            folder_label: folder_label(&self.origin),
+            folder: self.folder.clone(),
         }
+    }
+
+    /// Whether any of this gate's keys is in `trusted`.
+    pub fn trusted_by(&self, trusted: &HashSet<String>) -> bool {
+        [Some(&self.pin), self.source.as_ref(), self.folder.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|k| trusted.contains(k))
     }
 }
 
@@ -227,6 +242,9 @@ pub enum TrustScope {
     Pin,
     /// Everything in the source the file came from.
     Source,
+    /// Every kubeconfig in the folder holding the file, for a kubeconfig
+    /// loaded as a single file.
+    Folder,
 }
 
 /// Asking the user whether `context` may run its auth program.
@@ -242,6 +260,10 @@ pub struct TrustRequest {
     pub run: AuthRun,
     pub pin: String,
     pub source: Option<String>,
+    /// The folder "always trust the folder" covers, for its button; `None`
+    /// when not offered.
+    pub folder_label: Option<String>,
+    pub folder: Option<String>,
 }
 
 /// A context's auth would run a program the user has not trusted yet.
@@ -322,6 +344,40 @@ fn source_key(origin: &Origin) -> Option<String> {
     Some(source_ref_key(source))
 }
 
+/// For a kubeconfig loaded as a single file, the trust key of the folder
+/// holding it. It is the key a folder source of that folder has, so
+/// trusting either covers both. Not offered for pasted kubeconfigs: that
+/// would trust every later paste.
+fn folder_key(origin: &Origin) -> Option<String> {
+    let Origin::File {
+        source: SourceRef::File(p),
+        ..
+    } = origin
+    else {
+        return None;
+    };
+    file_folder_key(p)
+}
+
+/// The trust key of the folder holding kubeconfig file `file`.
+fn file_folder_key(file: &Path) -> Option<String> {
+    // The folder the user sees the file in, even if it is a symlink.
+    let dir = std::path::absolute(file).ok()?.parent()?.to_path_buf();
+    Some(source_ref_key(&SourceRef::Folder(dir)))
+}
+
+/// Every trust key that covers all of `source`: its own and, for a single
+/// file, its folder's.
+pub fn covering_keys(source: &SourceRef) -> Vec<String> {
+    let folder = match source {
+        SourceRef::File(p) => file_folder_key(p),
+        SourceRef::Folder(_) | SourceRef::Pasted(_) => None,
+    };
+    std::iter::once(source_ref_key(source))
+        .chain(folder)
+        .collect()
+}
+
 /// The trust key that covers all of `source`.
 pub fn source_ref_key(source: &SourceRef) -> String {
     let source = match source {
@@ -332,10 +388,10 @@ pub fn source_ref_key(source: &SourceRef) -> String {
     serde_json::to_string(&SourceKey { source }).unwrap_or_default()
 }
 
-/// Whether trust key `key` belongs to `source`: its source key, or a pin
-/// on a file it holds.
+/// Whether trust key `key` belongs to `source`: a key covering it (for a
+/// single file, its folder's too), or a pin on a file it holds.
 pub fn key_belongs_to(key: &str, source: &SourceRef) -> bool {
-    if key == source_ref_key(source) {
+    if covering_keys(source).iter().any(|k| k == key) {
         return true;
     }
     let Some(origin) = serde_json::from_str::<serde_json::Value>(key)
@@ -367,6 +423,18 @@ fn describe(origin: &Origin) -> String {
         },
         Origin::Raw { .. } => "a pasted kubeconfig".to_owned(),
     }
+}
+
+fn folder_label(origin: &Origin) -> Option<String> {
+    let Origin::File {
+        source: SourceRef::File(p),
+        ..
+    } = origin
+    else {
+        return None;
+    };
+    let file = std::path::absolute(p).ok()?;
+    Some(format!("folder {}", file.parent()?.display()))
 }
 
 fn source_label(origin: &Origin) -> Option<String> {
