@@ -38,6 +38,9 @@ pub struct Settings {
     pub zoom: f32,
     /// Light or dark colors, or whichever the system uses.
     pub theme: ThemePref,
+    /// Accent color of selections, focus and primary buttons.
+    #[serde(skip_serializing_if = "AccentPref::is_default")]
+    pub accent: AccentPref,
     pub layout: Layout,
     /// Keystroke (e.g. `"ctrl-shift-a"`) to action name (e.g.
     /// `"FindAction"`); an empty name removes that default binding.
@@ -308,6 +311,79 @@ pub struct PrometheusOverride {
     pub provider: Option<String>,
     /// `namespace/service:port`; found by the provider if unset.
     #[serde(skip_serializing_if = "Option::is_none")]
+/// The accent color: one of Ubuntu's (Yaru) accents, Orange by default, or
+/// Orlens' own blue.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AccentPref {
+    Orlens,
+    #[default]
+    Orange,
+    Bark,
+    Sage,
+    Olive,
+    Viridian,
+    PrussianGreen,
+    Blue,
+    Purple,
+    Magenta,
+    Red,
+}
+
+impl AccentPref {
+    /// All accents, in the order they are shown.
+    pub const ALL: [Self; 11] = [
+        Self::Orange,
+        Self::Bark,
+        Self::Sage,
+        Self::Olive,
+        Self::Viridian,
+        Self::PrussianGreen,
+        Self::Blue,
+        Self::Purple,
+        Self::Magenta,
+        Self::Red,
+        Self::Orlens,
+    ];
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Orlens => "Orlens",
+            Self::Orange => "Orange",
+            Self::Bark => "Bark",
+            Self::Sage => "Sage",
+            Self::Olive => "Olive",
+            Self::Viridian => "Viridian",
+            Self::PrussianGreen => "Prussian Green",
+            Self::Blue => "Blue",
+            Self::Purple => "Purple",
+            Self::Magenta => "Magenta",
+            Self::Red => "Red",
+        }
+    }
+
+    /// The accent as 0xRRGGBB.
+    pub fn rgb(self) -> u32 {
+        match self {
+            Self::Orlens => 0x3574f0,
+            Self::Orange => 0xe95420,
+            Self::Bark => 0x787859,
+            Self::Sage => 0x657b69,
+            Self::Olive => 0x4b8501,
+            Self::Viridian => 0x03875b,
+            Self::PrussianGreen => 0x308280,
+            Self::Blue => 0x0073e5,
+            Self::Purple => 0x7764d8,
+            Self::Magenta => 0xb34cb3,
+            Self::Red => 0xda3450,
+        }
+    }
+}
+
     pub service: Option<String>,
     /// Path prefix of the Prometheus API behind the service (e.g. `/prometheus`).
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -411,6 +487,7 @@ impl WindowGeometry {
             y: r.origin.y.into(),
             width: r.size.width.into(),
             height: r.size.height.into(),
+            accent: AccentPref::default(),
             maximized,
         }
     }
@@ -1051,4 +1128,17 @@ mod tests {
         };
         assert!(g.to_bounds(min).is_some());
     }
+    #[test]
+    fn accent_round_trips() {
+        assert_eq!(Settings::parse("").unwrap().accent, AccentPref::Orange);
+        for a in AccentPref::ALL {
+            let s = Settings { accent: a, ..Settings::default() };
+            let text = toml::to_string(&s).unwrap();
+            assert_eq!(Settings::parse(&text).unwrap().accent, a);
+        }
+        let s = Settings::parse("accent = \"prussiangreen\"").unwrap();
+        assert_eq!(s.accent, AccentPref::PrussianGreen);
+        assert!(Settings::parse("accent = \"pink\"").is_err());
+    }
+
 }
