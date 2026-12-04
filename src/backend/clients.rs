@@ -20,6 +20,7 @@ use super::kubeconfig::{self, AuthKind, ContextInfo, Source};
 use super::kubeconfig_edit;
 use super::kubeconfig_store::Store;
 use super::login::{self, LOGIN_TIMEOUT, LoginError};
+use super::trust::{self, Gate, Gates, Origin, SourceRef, TrustRequest, TrustRequired, TrustScope};
 
 /// Cache key for the kubeconfig's `current-context`.
 const CURRENT: &str = "";
@@ -60,6 +61,8 @@ pub struct SourceInfo {
     pub source: LoadedSource,
     /// Context names it provides, or why it cannot be read.
     pub contexts: Result<Vec<String>, String>,
+    /// Whether the user chose to always trust its auth programs.
+    pub trusted: bool,
 }
 
 /// What deleting a context changes, for the confirm dialog.
@@ -98,6 +101,10 @@ pub struct ClientPool {
     /// (browser prompt) until [`Self::invalidate`] asks for one.
     blocked: Arc<std::sync::Mutex<HashSet<String>>>,
     kubeconfig: Arc<RwLock<Option<Arc<Kubeconfig>>>>,
+    /// The loaded kubeconfig's users whose auth runs a program.
+    gates: Arc<std::sync::Mutex<Arc<Gates>>>,
+    /// Trust keys of the auth programs the user agreed to run.
+    trusted: Arc<std::sync::Mutex<HashSet<String>>>,
     /// Kubeconfigs the user loaded, merged after the default one.
     sources: Arc<Mutex<Vec<Source>>>,
     /// Where loaded sources persist; `None` keeps them in memory only.
@@ -122,6 +129,7 @@ impl ClientPool {
     pub fn with_store(store: Store) -> Self {
         Self {
             sources: Arc::new(Mutex::new(store.read_sources())),
+            trusted: Arc::new(std::sync::Mutex::new(store.read_trusted())),
             store: Some(Arc::new(store)),
             ..Self::default()
         }
@@ -185,6 +193,7 @@ impl ClientPool {
     pub async fn list_sources(&self) -> Result<Vec<SourceInfo>> {
         let sources = self.sources.lock().await.clone();
         let store = self.store.clone();
+        let trusted = self.trusted.clone();
         tokio::task::spawn_blocking(move || {
             let pasted = store.as_ref().map_or_default(|s| s.pasted_files());
             sources
@@ -199,7 +208,13 @@ impl ClientPool {
                     let contexts = kubeconfig::read_source(&src)
                         .map(|kc| kc.contexts.into_iter().map(|c| c.name).collect())
                         .map_err(|e| format!("{e:#}"));
-                    SourceInfo { source, contexts }
+                    let trusted = source_ref(&source)
+                        .is_some_and(|r| lock(&trusted).contains(&trust::source_ref_key(&r)));
+                    SourceInfo {
+                        source,
+                        contexts,
+                        trusted,
+                    }
                 })
                 .collect()
         })
@@ -216,7 +231,11 @@ impl ClientPool {
         let mut sources = self.sources.lock().await;
         let store = self.store.clone();
         let mut next = sources.clone();
+        let trusted = self.trusted.clone();
         let next = tokio::task::spawn_blocking(move || -> Result<Vec<Source>> {
+            if let Some(r) = source_ref(&source) {
+                forget_trust(&trusted, store.as_deref(), &r)?;
+            }
             match (source, store.as_deref()) {
                 (LoadedSource::Pasted(path), Some(store)) => store.remove_pasted(&path)?,
                 (LoadedSource::Pasted(path), None) => {
@@ -359,6 +378,7 @@ impl ClientPool {
         })
         .await
         .context("kubeconfig loader panicked")?;
+        *lock(&self.gates) = Arc::new(loaded.gates);
         *self.kubeconfig.write().await = Some(Arc::new(loaded.raw));
         self.invalidate_all().await;
         Ok(KubeconfigSummary {
@@ -380,6 +400,18 @@ impl ClientPool {
         namespace: Option<String>,
     ) -> Result<Kubeconfig> {
         let mut kc = Kubeconfig::clone(&*self.kubeconfig().await?);
+        self.check_trust(&kc, Some(context))?;
+        // `kubectl --context other` must not run untrusted programs either.
+        let gates = lock(&self.gates).clone();
+        for a in &mut kc.auth_infos {
+            if let Some(info) = a.auth_info.as_mut()
+                && trust::auth_run(Some(info)).is_some()
+                && !gates.get(&a.name).is_some_and(|g| self.is_trusted(g))
+            {
+                info.exec = None;
+                info.auth_provider = None;
+            }
+        }
         let ctx = kc
             .contexts
             .iter_mut()
@@ -437,6 +469,7 @@ impl ClientPool {
             return Ok(e.clone());
         }
         let kc = self.kubeconfig().await?;
+        self.check_trust(&kc, context)?;
         let options = KubeConfigOptions {
             context: context.map(str::to_owned),
             ..Default::default()
@@ -463,6 +496,83 @@ impl ClientPool {
             .await
             .insert(key.to_owned(), entry.clone());
         Ok(entry)
+    }
+
+    /// Fail with [`TrustRequired`] if `context`'s auth would run a program
+    /// from a loaded kubeconfig that the user has not trusted. Users whose
+    /// origin is unknown are never run.
+    fn check_trust(&self, kc: &Kubeconfig, context: Option<&str>) -> Result<()> {
+        let Some(name) = context
+            .map(str::to_owned)
+            .or_else(|| kc.current_context.clone())
+        else {
+            return Ok(());
+        };
+        let Some(user) = trust::context_user(kc, &name) else {
+            return Ok(());
+        };
+        if trust::auth_run(trust::user_info(kc, user)).is_none() {
+            return Ok(());
+        }
+        let gates = lock(&self.gates).clone();
+        let gate = gates.get(user).with_context(|| {
+            format!("context {name}: cannot tell which kubeconfig defines user {user}, so its auth program is not run")
+        })?;
+        if self.is_trusted(gate) {
+            return Ok(());
+        }
+        Err(TrustRequired(Arc::new(gate.request(&name, user))).into())
+    }
+
+    fn is_trusted(&self, gate: &Gate) -> bool {
+        if gate.origin == Origin::Default {
+            return true;
+        }
+        let trusted = lock(&self.trusted);
+        trusted.contains(&gate.pin) || gate.source.as_ref().is_some_and(|s| trusted.contains(s))
+    }
+
+    /// Let `req`'s auth program run: this exact one ([`TrustScope::Pin`]) or
+    /// anything from its source ([`TrustScope::Source`]). Remembered in the
+    /// store.
+    ///
+    /// # Errors
+    /// If `scope` is `Source` for pasted YAML kept in memory, or the choice
+    /// cannot be saved.
+    pub async fn trust(&self, req: &TrustRequest, scope: TrustScope) -> Result<()> {
+        let key = match scope {
+            TrustScope::Pin => req.pin.clone(),
+            TrustScope::Source => req.source.clone().context(
+                "this pasted kubeconfig is not saved, so only this plugin can be trusted",
+            )?,
+        };
+        let keys = {
+            let mut trusted = lock(&self.trusted);
+            trusted.insert(key);
+            trusted.clone()
+        };
+        let Some(store) = self.store.clone() else {
+            return Ok(());
+        };
+        tokio::task::spawn_blocking(move || store.write_trusted(&keys))
+            .await
+            .context("trust writer panicked")?
+    }
+
+    /// Stop trusting anything from `source`; its contexts ask again.
+    ///
+    /// # Errors
+    /// If the change cannot be saved.
+    pub async fn untrust_source(&self, source: LoadedSource) -> Result<()> {
+        let Some(r) = source_ref(&source) else {
+            return Ok(());
+        };
+        let (trusted, store) = (self.trusted.clone(), self.store.clone());
+        tokio::task::spawn_blocking(move || forget_trust(&trusted, store.as_deref(), &r))
+            .await
+            .context("trust writer panicked")??;
+        self.invalidate_all().await;
+        Ok(())
     }
 
     /// Run `exec` through [`login::prelogin`], publishing its waiting state.
@@ -728,6 +838,35 @@ where
     })
 }
 
+/// The source a manage-dialog row stands for, as trust keys name it;
+/// `None` for pasted YAML kept in memory.
+fn source_ref(source: &LoadedSource) -> Option<SourceRef> {
+    match source {
+        LoadedSource::Source(Source::File(p)) => Some(SourceRef::File(p.clone())),
+        LoadedSource::Source(Source::Folder(d)) => Some(SourceRef::Folder(d.clone())),
+        LoadedSource::Source(Source::Raw(_)) => None,
+        LoadedSource::Pasted(p) => Some(SourceRef::Pasted(p.clone())),
+    }
+}
+
+/// Drop every trust key of `source` and save the rest. Blocking.
+fn forget_trust(
+    trusted: &std::sync::Mutex<HashSet<String>>,
+    store: Option<&Store>,
+    source: &SourceRef,
+) -> Result<()> {
+    let keys = {
+        let mut t = lock(trusted);
+        let before = t.len();
+        t.retain(|k| !trust::key_belongs_to(k, source));
+        if t.len() == before {
+            return Ok(());
+        }
+        t.clone()
+    };
+    store.map_or(Ok(()), |s| s.write_trusted(&keys))
+}
+
 /// Add `src` unless it is already loaded, directly or by a folder holding it;
 /// a new folder replaces the files it covers.
 fn add_source(next: &mut Vec<Source>, src: Source) {
@@ -909,8 +1048,165 @@ contexts:
         let yaml = MISSING_PLUGIN
             .replace("orlens-test-no-such-plugin", &plugin.to_string_lossy())
             .replace("      interactiveMode: Never\n", "");
-        *pool.kubeconfig.write().await = Some(Arc::new(Kubeconfig::from_yaml(&yaml).unwrap()));
+        install_default(&pool, Kubeconfig::from_yaml(&yaml).unwrap()).await;
         pool
+    }
+
+    /// Load `kc` into `pool` as if it were the default kubeconfig.
+    async fn install_default(pool: &ClientPool, kc: Kubeconfig) {
+        let (mut gates, mut seen) = (Gates::new(), HashSet::new());
+        trust::note(&mut gates, &mut seen, &kc, &Origin::Default);
+        *lock(&pool.gates) = Arc::new(gates);
+        *pool.kubeconfig.write().await = Some(Arc::new(kc));
+    }
+
+    /// A plugin script that records each run in `marker`.
+    #[cfg(unix)]
+    fn marking_plugin(name: &str, marker: &std::path::Path) -> std::path::PathBuf {
+        use crate::backend::login::tests::{CRED, script};
+        script(name, &format!("echo run >> {}\n{CRED}", marker.display()))
+    }
+
+    fn plugin_yaml(plugin: &std::path::Path, arg: &str) -> String {
+        MISSING_PLUGIN
+            .replace("orlens-test-no-such-plugin", &plugin.to_string_lossy())
+            .replace(
+                "      interactiveMode: Never\n",
+                &format!("      interactiveMode: Never\n      args: [{arg}]\n"),
+            )
+    }
+
+    fn trust_request(err: &anyhow::Error) -> Arc<TrustRequest> {
+        trust::trust_request(err).unwrap_or_else(|| panic!("not a trust request: {err:#}"))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pasted_plugin_runs_only_once_trusted() {
+        let dir = std::env::temp_dir().join(format!("orlens-trust-pin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("ran");
+        let plugin = marking_plugin("trust-pin", &marker);
+        let pool = |dir: &std::path::Path| ClientPool {
+            isolated: true,
+            ..ClientPool::with_store(Store::new(dir.join("store")))
+        };
+        let rt = rt();
+        let first = pool(&dir);
+        rt.block_on(first.add_sources(vec![Source::Raw(plugin_yaml(&plugin, "a"))]))
+            .unwrap();
+        let err = rt
+            .block_on(first.client(Some("ctx")))
+            .err()
+            .expect("connected");
+        let req = trust_request(&err);
+        assert!(!marker.exists(), "untrusted plugin ran");
+        assert!(
+            req.location.starts_with("pasted kubeconfig"),
+            "{}",
+            req.location
+        );
+        assert!(req.source_label.is_some());
+        // kubeconfig_for refuses too, so a local kubectl cannot run it.
+        assert!(
+            trust::trust_request(&rt.block_on(first.kubeconfig_for("ctx", None)).unwrap_err())
+                .is_some()
+        );
+
+        rt.block_on(first.trust(&req, TrustScope::Pin)).unwrap();
+        rt.block_on(first.client(Some("ctx"))).unwrap();
+        assert!(marker.exists());
+
+        // Remembered across restarts.
+        let second = pool(&dir);
+        rt.block_on(second.load_kubeconfig()).unwrap();
+        rt.block_on(second.client(Some("ctx"))).unwrap();
+
+        // Changing the arguments asks again.
+        let pasted = Store::new(dir.join("store")).pasted_files();
+        std::fs::write(&pasted[0], plugin_yaml(&plugin, "b")).unwrap();
+        rt.block_on(second.load_kubeconfig()).unwrap();
+        let err = rt
+            .block_on(second.client(Some("ctx")))
+            .err()
+            .expect("connected");
+        let req = trust_request(&err);
+
+        // Always trusting the pasted file covers later edits.
+        rt.block_on(second.trust(&req, TrustScope::Source)).unwrap();
+        std::fs::write(&pasted[0], plugin_yaml(&plugin, "c")).unwrap();
+        rt.block_on(second.load_kubeconfig()).unwrap();
+        rt.block_on(second.client(Some("ctx"))).unwrap();
+        let rows = rt.block_on(second.list_sources()).unwrap();
+        assert!(rows[0].trusted);
+
+        // Until the user stops trusting it.
+        rt.block_on(second.untrust_source(rows[0].source.clone()))
+            .unwrap();
+        let err = rt
+            .block_on(second.client(Some("ctx")))
+            .err()
+            .expect("connected");
+        trust_request(&err);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn always_trusted_folder_covers_new_files() {
+        let dir = std::env::temp_dir().join(format!("orlens-trust-folder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let kube = dir.join("kube");
+        std::fs::create_dir_all(&kube).unwrap();
+        let marker = dir.join("ran");
+        let plugin = marking_plugin("trust-folder", &marker);
+        std::fs::write(kube.join("a.yaml"), plugin_yaml(&plugin, "a")).unwrap();
+        let pool = ClientPool {
+            isolated: true,
+            ..ClientPool::with_store(Store::new(dir.join("store")))
+        };
+        let rt = rt();
+        rt.block_on(pool.add_sources(vec![Source::Folder(kube.clone())]))
+            .unwrap();
+        let err = rt
+            .block_on(pool.client(Some("ctx")))
+            .err()
+            .expect("connected");
+        let req = trust_request(&err);
+        assert!(req.location.contains("a.yaml"), "{}", req.location);
+        rt.block_on(pool.trust(&req, TrustScope::Source)).unwrap();
+        rt.block_on(pool.client(Some("ctx"))).unwrap();
+
+        // A file added later, with its own plugin, runs without asking.
+        std::fs::write(
+            kube.join("b.yaml"),
+            plugin_yaml(&plugin, "b")
+                .replace("name: ctx", "name: ctx2")
+                .replace("name: u\n", "name: u2\n")
+                .replace("user: u }", "user: u2 }"),
+        )
+        .unwrap();
+        rt.block_on(pool.load_kubeconfig()).unwrap();
+        rt.block_on(pool.client(Some("ctx2"))).unwrap();
+
+        // Removing the folder forgets its trust.
+        rt.block_on(pool.remove_source(LoadedSource::Source(Source::Folder(kube))))
+            .unwrap();
+        assert!(lock(&pool.trusted).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_kubeconfig_users_shadow_loaded_ones() {
+        let default =
+            Kubeconfig::from_yaml(&MISSING_PLUGIN.replace("name: ctx", "name: d")).unwrap();
+        let pasted = Kubeconfig::from_yaml(MISSING_PLUGIN).unwrap();
+        let (mut gates, mut seen) = (Gates::new(), HashSet::new());
+        trust::note(&mut gates, &mut seen, &default, &Origin::Default);
+        let origin = Origin::Raw { hash: 1 };
+        trust::note(&mut gates, &mut seen, &pasted, &origin);
+        assert_eq!(gates["u"].origin, Origin::Default);
     }
 
     fn runs(counter: &std::path::Path) -> usize {
@@ -1051,7 +1347,7 @@ contexts:
 ";
         let pool = ClientPool::default();
         let err = rt().block_on(async {
-            *pool.kubeconfig.write().await = Some(Arc::new(Kubeconfig::from_yaml(yaml).unwrap()));
+            install_default(&pool, Kubeconfig::from_yaml(yaml).unwrap()).await;
             pool.probe("ctx").await.unwrap_err()
         });
         let msg = format!("{err:#}");
@@ -1070,7 +1366,7 @@ contexts:
         let pool = ClientPool::default();
         let kc = Kubeconfig::from_yaml(MISSING_PLUGIN).unwrap();
         let err = rt.block_on(async {
-            *pool.kubeconfig.write().await = Some(Arc::new(kc));
+            install_default(&pool, kc).await;
             pool.probe("ctx").await.unwrap_err()
         });
         let msg = format!("{err:#}");
@@ -1084,8 +1380,7 @@ contexts:
     fn kubeconfig_for_picks_context_and_namespace() {
         rt().block_on(async {
             let pool = ClientPool::default();
-            *pool.kubeconfig.write().await =
-                Some(Arc::new(Kubeconfig::from_yaml(MISSING_PLUGIN).unwrap()));
+            install_default(&pool, Kubeconfig::from_yaml(MISSING_PLUGIN).unwrap()).await;
             let kc = pool
                 .kubeconfig_for("ctx", Some("team".into()))
                 .await

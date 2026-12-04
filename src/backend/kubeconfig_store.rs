@@ -1,7 +1,9 @@
 //! Kubeconfigs the user loaded, kept across restarts under `~/.orlens`:
 //! paths of loaded files and folders in `sources` (one `file\t<path>` or
-//! `folder\t<path>` per line), pasted YAML as files in `kubeconfigs/`.
+//! `folder\t<path>` per line), pasted YAML as files in `kubeconfigs/`, and
+//! the auth programs the user trusted in `trusted-auth`.
 
+use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
@@ -12,6 +14,7 @@ use super::kubeconfig::{self, Source};
 
 const SOURCES: &str = "sources";
 const PASTED: &str = "kubeconfigs";
+const TRUSTED: &str = "trusted-auth";
 
 pub struct Store {
     root: PathBuf,
@@ -85,6 +88,34 @@ impl Store {
 }
 
 impl Store {
+    /// Trust keys of auth programs the user agreed to run (see
+    /// [`super::trust`]); empty if none were saved or the file cannot be read.
+    pub fn read_trusted(&self) -> HashSet<String> {
+        fs::read_to_string(self.root.join(TRUSTED)).map_or_default(|t| {
+            t.lines()
+                .filter(|l| l.starts_with('{'))
+                .map(str::to_owned)
+                .collect()
+        })
+    }
+
+    /// Replace the saved trust keys.
+    ///
+    /// # Errors
+    /// If the file cannot be written.
+    pub fn write_trusted(&self, keys: &HashSet<String>) -> Result<()> {
+        let mut sorted: Vec<&String> = keys.iter().filter(|k| !k.contains('\n')).collect();
+        sorted.sort();
+        let mut out = String::from(
+            "# Auth programs from loaded kubeconfigs that orlens may run; one JSON key per line.\n",
+        );
+        for k in sorted {
+            out.push_str(k);
+            out.push('\n');
+        }
+        write_atomic(&self.root, TRUSTED, out.as_bytes())
+    }
+
     /// Saved pasted kubeconfigs, sorted by name.
     pub fn pasted_files(&self) -> Vec<PathBuf> {
         kubeconfig::folder_files(&self.pasted_dir()).unwrap_or_default()
@@ -279,6 +310,15 @@ mod tests {
         assert_eq!(store.pasted_files(), Vec::<PathBuf>::new());
         // Already gone is fine.
         store.remove_pasted(&a).unwrap();
+    }
+
+    #[test]
+    fn trusted_keys_round_trip() {
+        let store = tmp_store("trusted");
+        assert_eq!(store.read_trusted(), HashSet::new());
+        let keys: HashSet<String> = ["{\"b\":1}", "{\"a\":2}"].map(str::to_owned).into();
+        store.write_trusted(&keys).unwrap();
+        assert_eq!(store.read_trusted(), keys);
     }
 
     #[test]

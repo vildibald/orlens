@@ -59,6 +59,7 @@ fn conn_label(conn: Option<&ConnState>) -> Option<String> {
     Some(match conn? {
         ConnState::Connecting => "Connecting…".to_owned(),
         ConnState::WaitingForLogin(_) => "Waiting for login".to_owned(),
+        ConnState::NeedsTrust(_) => "Not trusted".to_owned(),
         ConnState::Connected(v) => format!("Connected · {v}"),
         ConnState::Error(_) => "Error".to_owned(),
     })

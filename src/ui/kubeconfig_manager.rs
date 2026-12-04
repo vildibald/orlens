@@ -1,5 +1,6 @@
 //! "Loaded kubeconfigs" dialog body: every kubeconfig loaded in the app, the
-//! contexts it provides, and a remove action.
+//! contexts it provides, whether its auth programs are always trusted, and
+//! remove and stop-trusting actions.
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 #[allow(unused_imports)]
@@ -46,6 +47,19 @@ impl KubeconfigManager {
                 Ok(list) => Rows::Loaded(list),
                 Err(e) => Rows::Error(format!("{e:#}")),
             };
+        });
+    }
+
+    /// Stop always trusting `source`'s auth programs.
+    fn untrust(&mut self, source: LoadedSource, cx: &Context<Self>) {
+        let untrust =
+            Backend::global(cx).request(async move |pool| pool.untrust_source(source).await);
+        self.error = None;
+        self.task = bridge::spawn_request(cx, untrust, |this: &mut Self, res, cx| {
+            if let Err(e) = res {
+                this.error = Some(format!("{e:#}"));
+            }
+            this.refresh(cx);
         });
     }
 
@@ -102,60 +116,7 @@ impl Render for KubeconfigManager {
                 .id("kubeconfig-sources")
                 .max_h(px(420.))
                 .overflow_y_scroll()
-                .children(list.iter().enumerate().map(|(i, info)| {
-                    let (kind, path) = describe(&info.source);
-                    let (detail, failed) = match &info.contexts {
-                        Ok(names) => (names.join(", "), false),
-                        Err(e) => (e.clone(), true),
-                    };
-                    let source = info.source.clone();
-                    h_flex()
-                        .py_2()
-                        .gap_3()
-                        .when(i > 0, |d| d.border_t_1().border_color(t.separator))
-                        .child(
-                            div()
-                                .w(px(52.))
-                                .flex_shrink_0()
-                                .text_size(zpx(11.))
-                                .text_color(t.text_muted)
-                                .child(kind),
-                        )
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .font_family(t.font_mono)
-                                        .text_size(zpx(12.))
-                                        .child(path),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(zpx(12.))
-                                        .text_color(if failed { t.danger } else { t.text_muted })
-                                        .child(detail),
-                                ),
-                        )
-                        .child(
-                            Button::new(("remove-kubeconfig", i))
-                                .small()
-                                .ghost()
-                                .label("Remove")
-                                .tooltip(match &info.source {
-                                    LoadedSource::Pasted(_) => "Delete orlens's saved copy",
-                                    LoadedSource::Source(_) => {
-                                        "Stop loading it (the file is not deleted)"
-                                    }
-                                })
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.remove(source.clone(), window, cx);
-                                })),
-                        )
-                }))
+                .children(list.iter().enumerate().map(|(i, info)| row(i, info, cx)))
                 .into_any_element(),
         };
         v_flex()
@@ -165,4 +126,86 @@ impl Render for KubeconfigManager {
             })
             .child(body)
     }
+}
+
+/// One loaded kubeconfig: kind, path, contexts and actions.
+fn row(i: usize, info: &SourceInfo, cx: &Context<KubeconfigManager>) -> Div {
+    let t = tokens(cx);
+    let (kind, path) = describe(&info.source);
+    let (detail, failed) = match &info.contexts {
+        Ok(names) => (names.join(", "), false),
+        Err(e) => (e.clone(), true),
+    };
+    let source = info.source.clone();
+    let untrust = info.source.clone();
+    h_flex()
+        .py_2()
+        .gap_3()
+        .when(i > 0, |d| d.border_t_1().border_color(t.separator))
+        .child(
+            div()
+                .w(px(52.))
+                .flex_shrink_0()
+                .text_size(zpx(11.))
+                .text_color(t.text_muted)
+                .child(kind),
+        )
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_1()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .truncate()
+                                .font_family(t.font_mono)
+                                .text_size(zpx(12.))
+                                .child(path),
+                        )
+                        .when(info.trusted, |d| {
+                            d.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(zpx(11.))
+                                    .text_color(t.warning)
+                                    .child("Trusted"),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .text_size(zpx(12.))
+                        .text_color(if failed { t.danger } else { t.text_muted })
+                        .child(detail),
+                ),
+        )
+        .when(info.trusted, |d| {
+            d.child(
+                Button::new(("untrust-kubeconfig", i))
+                    .small()
+                    .ghost()
+                    .label("Stop trusting")
+                    .tooltip("Ask again before running its auth programs")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.untrust(untrust.clone(), cx);
+                    })),
+            )
+        })
+        .child(
+            Button::new(("remove-kubeconfig", i))
+                .small()
+                .ghost()
+                .label("Remove")
+                .tooltip(match &info.source {
+                    LoadedSource::Pasted(_) => "Delete orlens's saved copy",
+                    LoadedSource::Source(_) => "Stop loading it (the file is not deleted)",
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.remove(source.clone(), window, cx);
+                })),
+        )
 }

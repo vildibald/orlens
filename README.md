@@ -10,7 +10,7 @@ Unlike Electron-based tools, orlens never keeps full API objects in memory. Watc
 
 ## Features
 
-- **All your contexts**, read from your kubeconfig, with OIDC / `kubelogin` exec auth and refresh-token logins.
+- **All your contexts**, read from your kubeconfig, with OIDC / `kubelogin` exec auth and refresh-token logins. Auth programs (exec plugins, gcp `cmd-path`) from kubeconfigs pasted or loaded in orlens run only after you trust them, once per file or always for a whole source; the default kubeconfig is trusted as kubectl trusts it. Trust choices are kept in `~/.orlens/trusted-auth`.
 - **Resource views** for workloads, network, config, storage and cluster kinds, backed by watches: filter, sort, group, and a details drawer with metadata, labels, owners, conditions, events and YAML (with or without `managedFields`).
 - **YAML editing** with a diff against the server's dry-run result, and ConfigMap / Secret editors that mask secret values until you ask.
 - **Pod logs** in their own dock tabs: timestamps, follow with reconnect, ring-buffered and downloadable without a size limit.

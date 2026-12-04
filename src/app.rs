@@ -1,6 +1,7 @@
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
@@ -28,6 +29,7 @@ use crate::backend::overview::WarningTarget;
 use crate::backend::sections::CompiledSection;
 use crate::backend::store::rows::PrinterColumn;
 use crate::backend::store::{Uid, demo};
+use crate::backend::trust::{self, TrustRequest, TrustScope};
 use crate::backend::volumes::{VolumeTarget, poll_volumes, volume_history};
 use crate::backend::{Backend, StreamGuard, bridge, stats};
 use crate::settings::{AppSettings, WindowGeometry};
@@ -60,6 +62,9 @@ pub enum ConnState {
     /// The exec auth plugin waits for an interactive login; holds the URL
     /// it printed, if any.
     WaitingForLogin(Option<String>),
+    /// The context's auth would run a program from a loaded kubeconfig
+    /// that the user has not trusted yet.
+    NeedsTrust(Arc<TrustRequest>),
     /// Connected; holds the API server's git version.
     Connected(String),
     Error(String),
@@ -833,6 +838,27 @@ impl AppShell {
         cx.notify();
     }
 
+    /// Trust the active context's auth program with `scope` and connect.
+    pub fn trust_and_connect(&mut self, scope: TrustScope, window: &Window, cx: &Context<Self>) {
+        let Some(name) = self.active_context.clone() else {
+            return;
+        };
+        let Some(ConnState::NeedsTrust(req)) = self.conn.get(&name).cloned() else {
+            return;
+        };
+        let trust = Backend::global(cx).request(async move |pool| pool.trust(&req, scope).await);
+        self.conn_task = cx.spawn_in(window, async move |this, cx| {
+            let res = trust.await;
+            let _ = this.update_in(cx, |this, window, cx| match res {
+                Ok(()) => this.retry(window, cx),
+                Err(e) => window.push_notification(
+                    Notification::error(format!("{e:#}")).title("Cannot trust auth program"),
+                    cx,
+                ),
+            });
+        });
+    }
+
     /// Stop connecting to, or disconnect from, context `name`: kill its
     /// login, drop its client, close its tabs and port forwards and forget
     /// its status. The active context is left for the contexts list.
@@ -991,7 +1017,8 @@ impl AppShell {
     fn set_conn(&mut self, name: &SharedString, res: Result<String>) {
         let state = match res {
             Ok(version) => ConnState::Connected(version),
-            Err(e) => ConnState::Error(format!("{e:#}")),
+            Err(e) => trust::trust_request(&e)
+                .map_or_else(|| ConnState::Error(format!("{e:#}")), ConnState::NeedsTrust),
         };
         // Shown once the login ends.
         if self.logins.contains_key(name.as_ref()) {

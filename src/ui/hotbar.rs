@@ -30,7 +30,7 @@ pub fn initials(name: &str) -> String {
 pub fn conn_color(t: &Tokens, conn: Option<&ConnState>) -> Option<Hsla> {
     match conn? {
         ConnState::Connecting => Some(t.text_muted),
-        ConnState::WaitingForLogin(_) => Some(t.warning),
+        ConnState::WaitingForLogin(_) | ConnState::NeedsTrust(_) => Some(t.warning),
         ConnState::Connected(_) => Some(t.success),
         ConnState::Error(_) => Some(t.danger),
     }
@@ -54,6 +54,7 @@ pub fn tooltip_text(c: &ContextInfo, conn: Option<&ConnState>, read_only: bool) 
         }
         Some(ConnState::Connecting) => s.push_str("\nConnecting…"),
         Some(ConnState::WaitingForLogin(_)) => s.push_str("\nWaiting for login in browser…"),
+        Some(ConnState::NeedsTrust(_)) => s.push_str("\nAuth program not trusted yet"),
         None => {}
     }
     s
@@ -201,7 +202,9 @@ pub fn context_menu_items(
         .upgrade()
         .and_then(|s| match s.read(cx).conn.get(context)? {
             ConnState::Connecting | ConnState::WaitingForLogin(_) => Some("Stop connecting"),
-            ConnState::Connected(_) | ConnState::Error(_) => Some("Disconnect"),
+            ConnState::Connected(_) | ConnState::Error(_) | ConnState::NeedsTrust(_) => {
+                Some("Disconnect")
+            }
         });
     let menu = match conn_label {
         Some(label) => {

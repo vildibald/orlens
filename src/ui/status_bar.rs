@@ -29,6 +29,11 @@ pub fn render(shell: &AppShell, cx: &Context<AppShell>) -> Div {
             Some(ConnState::WaitingForLogin(_)) => {
                 (t.warning, format!("{name} · waiting for login…"), None)
             }
+            Some(ConnState::NeedsTrust(_)) => (
+                t.warning,
+                format!("{name} · auth program not trusted"),
+                None,
+            ),
             Some(ConnState::Connecting) | None => {
                 (t.warning, format!("{name} · connecting…"), None)
             }
