@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::searchable_list::SearchableVec;
@@ -408,6 +409,18 @@ impl LogsView {
         (lo <= hi).then(|| s.buffer.index_of(lo).unwrap_or(0)..=s.buffer.index_of(hi).unwrap_or(0))
     }
 
+    /// Select every line still held.
+    fn select_all(&mut self, cx: &mut Context<Self>) {
+        let Some(s) = &self.session else {
+            return;
+        };
+        if s.buffer.len() > 0 {
+            let first = s.buffer.seq(0);
+            self.selection = Some((first, first + s.buffer.len() as u64 - 1));
+            cx.notify();
+        }
+    }
+
     /// Put the selected lines on the clipboard.
     fn copy_selection(&self, cx: &App) {
         let (Some(s), Some(range)) = (&self.session, self.selected()) else {
@@ -775,9 +788,15 @@ impl LogsView {
                 .horizontal_scrollbar(&self.scroll)
                 .into_any_element()
         };
+        let view = cx.entity().downgrade();
+        let has_selection = self.selected().is_some();
         div()
             .id("log-body")
             .track_focus(&self.focus)
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, window, cx| this.focus.focus(window, cx)),
+            )
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                 let k = &ev.keystroke;
                 if k.key == "c" && (k.modifiers.platform || k.modifiers.control) {
@@ -792,6 +811,22 @@ impl LogsView {
             .py_1()
             .font_family(t.font_mono)
             .text_size(zpx(12.))
+            .context_menu(move |menu, _, _| {
+                let (select_view, copy_view) = (view.clone(), view.clone());
+                menu.item(PopupMenuItem::new("Select All").on_click(move |_, _, cx| {
+                    select_view.update(cx, Self::select_all).ok();
+                }))
+                .separator()
+                .item(
+                    PopupMenuItem::new("Copy")
+                        .disabled(!has_selection)
+                        .on_click(move |_, _, cx| {
+                            copy_view
+                                .update(cx, |this, cx| this.copy_selection(cx))
+                                .ok();
+                        }),
+                )
+            })
             .child(rows)
             .into_any_element()
     }
