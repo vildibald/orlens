@@ -8,6 +8,7 @@ use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::dialog::{DialogAction, DialogClose, DialogFooter};
 use gpui_kit::component::input::{InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::notification::Notification;
+use gpui_kit::base::TextSelectionLayer;
 use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::searchable_list::SearchableVec;
 use gpui_kit::component::select::{SelectEvent, SelectState};
@@ -207,6 +208,8 @@ pub struct AppShell {
     /// Divider states, kept so their sizes can be saved.
     pub sidebar_split: Entity<ResizableState>,
     pub dock_split: Entity<ResizableState>,
+    /// The divider between the main area and the details drawer.
+    pub drawer_split: Entity<ResizableState>,
     /// The divider between the dock's two panes.
     pub dock_panes: Entity<ResizableState>,
     /// Saves the window geometry once it stops changing.
@@ -377,6 +380,7 @@ impl AppShell {
             dock_bar_width: [Rc::new(Cell::new(px(0.))), Rc::new(Cell::new(px(0.)))],
             sidebar_split: cx.new(|_| ResizableState::default()),
             dock_split: cx.new(|_| ResizableState::default()),
+            drawer_split: cx.new(|_| ResizableState::default()),
             dock_panes: cx.new(|_| ResizableState::default()),
             bounds_save: Task::ready(()),
             focus: cx.focus_handle(),
@@ -1938,22 +1942,38 @@ impl AppShell {
     fn right_column(&self, cx: &Context<Self>) -> AnyElement {
         let t = tokens(cx);
         let layout = &AppSettings::get(cx).layout;
-        let drawer_width = px(layout.drawer_width.clamp(240., 800.));
+        let drawer_width = px(layout.drawer_width.clamp(240., 1000.));
         let dock_height = px(layout.dock_height);
         let drawer = self
             .selected_row
             .as_ref()
             .and_then(|uid| details::render(self, uid, cx));
 
-        // Main island, plus the details drawer to its right when a row is selected.
-        let work_area = h_flex()
-            .size_full()
-            .min_w_0()
-            .gap(t.gap)
-            .child(main_area::render(self, cx).flex_1().min_w_0().h_full())
-            .when_some(drawer, |this, drawer| {
-                this.child(drawer.w(drawer_width).flex_shrink_0().h_full())
-            });
+        // Main island, plus the resizable details drawer to its right when a row is selected.
+        let main = main_area::render(self, cx).flex_1().min_w_0().h_full();
+        let work_area = match drawer {
+            Some(drawer) => h_resizable("main-drawer")
+                .with_state(&self.drawer_split)
+                .on_resize(|state, _, cx| {
+                    if let Some(&w) = state.read(cx).sizes().get(1) {
+                        AppSettings::update(cx, |s| s.layout.drawer_width = w.into());
+                    }
+                })
+                .child(
+                    resizable_panel()
+                        .size_range(px(200.)..Pixels::MAX)
+                        .child(div().size_full().min_w_0().pr(t.gap / 2.).child(main)),
+                )
+                .child(
+                    resizable_panel()
+                        .size(drawer_width)
+                        .size_range(px(240.)..px(1000.))
+                        .child(div().size_full().pl(t.gap / 2.).child(drawer.size_full())),
+                )
+                .into_any_element(),
+            None => h_flex().size_full().min_w_0().child(main).into_any_element(),
+        };
+        let work_area = div().size_full().min_w_0().child(work_area);
 
         if self.contexts_view_shown() {
             work_area.into_any_element()
@@ -2054,6 +2074,7 @@ impl Render for AppShell {
 
         let root = v_flex()
             .size_full()
+            .child(TextSelectionLayer)
             // Lets app shortcuts work while nothing inside is focused.
             .track_focus(&self.focus);
         commands::bind(root, cx)

@@ -233,6 +233,7 @@ impl AppShell {
             };
         resize(&self.sidebar_split, 0, s.layout.sidebar_width, window, cx);
         resize(&self.dock_split, 1, s.layout.dock_height, window, cx);
+        resize(&self.drawer_split, 1, s.layout.drawer_width, window, cx);
         if let Some(w) = s.layout.dock_right_width {
             resize(&self.dock_panes, 1, w, window, cx);
         }

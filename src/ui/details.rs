@@ -5,6 +5,7 @@ use gpui_kit::component::chart::AreaChart;
 #[allow(unused_imports)]
 use gpui_kit::component::{Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::base::SelectableText;
 use gpui_kit::*;
 use k8s_openapi::jiff::Timestamp;
 
@@ -34,8 +35,25 @@ const fn shown_value<'a>(data: &Data, value: &'a str, reveal: bool) -> &'a str {
     if data.secret && !reveal { MASK } else { value }
 }
 
+thread_local! {
+    /// Ids handed to selectable runs during the current render.
+    static TEXT_IDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Text the user can select and copy. Ids count up in render order, so they
+/// are the same from frame to frame.
+fn sel(s: impl Into<SharedString>) -> SelectableText {
+    let n = TEXT_IDS.with(|c| {
+        let n = c.get();
+        c.set(n + 1);
+        n
+    });
+    SelectableText::new(("details-text", n), s)
+}
+
 /// Details drawer for the selected row; `None` if the row is gone.
 pub fn render(shell: &AppShell, uid: &Uid, cx: &Context<AppShell>) -> Option<Div> {
+    TEXT_IDS.with(|c| c.set(0));
     let t = tokens(cx);
     let (name, fields) = shell.view.details(uid, cx)?;
     let is_pod = matches!(shell.view, ResourceView::Pods(_));
@@ -47,7 +65,7 @@ pub fn render(shell: &AppShell, uid: &Uid, cx: &Context<AppShell>) -> Option<Div
                 .cursor_pointer()
                 .text_color(t.accent)
                 .hover(Styled::underline)
-                .child(v)
+                .child(sel(v))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.reveal_node(&node, window, cx);
                 }))
@@ -55,16 +73,12 @@ pub fn render(shell: &AppShell, uid: &Uid, cx: &Context<AppShell>) -> Option<Div
         } else if k == "Status" || k == "Type" {
             div()
                 .text_color(status_color(&t, &v))
-                .child(v)
+                .child(sel(v))
                 .into_any_element()
         } else {
-            v.into_any_element()
+            sel(v).into_any_element()
         };
-        if k == "Node" {
-            kv_wrap(&t, k, el)
-        } else {
-            kv(&t, k, el)
-        }
+        kv(&t, k, el)
     };
     let usage = shell.view.usage(uid, cx).map(|u| usage_section(&t, &u));
     let writable = !guard::is_read_only(shell.active_context.as_deref(), cx);
@@ -259,8 +273,8 @@ fn loaded(uid: &Uid, e: &Extra, reveal: bool, writable: bool, cx: &Context<AppSh
                 v_flex().children(d.owners.iter().map(|o| {
                     h_flex()
                         .gap_1()
-                        .child(div().text_color(t.text_muted).child(o.kind.clone()))
-                        .child(div().flex_1().min_w_0().truncate().child(o.name.clone()))
+                        .child(div().text_color(t.text_muted).child(sel(o.kind.clone())))
+                        .child(div().flex_1().min_w_0().child(sel(o.name.clone())))
                         .when(o.controller, |r| r.child(muted(&t, "controller")))
                 })),
             ))
@@ -310,8 +324,7 @@ fn usage_section(t: &Tokens, u: &UsageView) -> Div {
             div()
                 .text_size(zpx(12.))
                 .text_color(t.warning)
-                .line_clamp(2)
-                .child(format!("Last poll failed: {e}")),
+                .child(sel(format!("Last poll failed: {e}"))),
         )
     });
     section(t, "Usage", body)
@@ -433,8 +446,7 @@ fn volume_section(
                 div()
                     .text_size(zpx(12.))
                     .text_color(t.warning)
-                    .line_clamp(2)
-                    .child(format!("Last poll failed: {e}")),
+                    .child(sel(format!("Last poll failed: {e}"))),
             )
         });
     section(t, "Volume usage", body)
@@ -482,11 +494,10 @@ fn volume_claim(
             .id(("pvc-link", ix))
             .flex_1()
             .min_w_0()
-            .truncate()
             .cursor_pointer()
             .text_color(t.accent)
             .hover(Styled::underline)
-            .child(claim.to_owned())
+            .child(sel(claim.to_owned()))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.reveal_pvc(&ns, &c, window, cx);
             }))
@@ -555,36 +566,26 @@ fn muted(t: &Tokens, s: impl Into<SharedString>) -> Div {
     div().text_color(t.text_muted).child(s.into())
 }
 
-/// One key/value line with a fixed key column.
+/// One key/value line with a fixed key column; a long value wraps.
 fn kv(t: &Tokens, k: impl Into<SharedString>, v: impl IntoElement) -> Div {
     h_flex()
         .py_1()
         .border_b_1()
         .border_color(t.separator)
+        .items_start()
         .child(
             div()
                 .w(px(110.))
                 .flex_shrink_0()
                 .text_color(t.text_muted)
-                .child(k.into()),
-        )
-        .child(div().flex_1().min_w_0().truncate().child(v))
-}
-
-/// Like `kv`, but a long value wraps instead of being cut off.
-fn kv_wrap(t: &Tokens, k: impl Into<SharedString>, v: impl IntoElement) -> Div {
-    h_flex()
-        .py_1()
-        .border_b_1()
-        .border_color(t.separator)
-        .child(
-            div()
-                .w(px(110.))
-                .flex_shrink_0()
-                .text_color(t.text_muted)
-                .child(k.into()),
+                .child(sel(k)),
         )
         .child(div().flex_1().min_w_0().child(v))
+}
+
+/// `kv` with a plain text value.
+fn kv_text(t: &Tokens, k: impl Into<SharedString>, v: impl Into<SharedString>) -> Div {
+    kv(t, k, sel(v))
 }
 
 /// `3d (2026-11-14T10:00:00Z)`; `-` if unknown.
@@ -597,14 +598,14 @@ fn when(now: i64, secs: i64) -> String {
 
 fn metadata(t: &Tokens, d: &ObjectDetails, now: i64) -> Div {
     v_flex()
-        .child(kv(t, "Created", when(now, d.created)))
-        .child(kv(t, "UID", d.uid.clone()))
-        .child(kv(t, "Resource ver.", d.resource_version.clone()))
+        .child(kv_text(t, "Created", when(now, d.created)))
+        .child(kv_text(t, "UID", d.uid.clone()))
+        .child(kv_text(t, "Resource ver.", d.resource_version.clone()))
         .when_some(d.generation, |s, g| {
-            s.child(kv(t, "Generation", g.to_string()))
+            s.child(kv_text(t, "Generation", g.to_string()))
         })
         .when(!d.finalizers.is_empty(), |s| {
-            s.child(kv(t, "Finalizers", d.finalizers.join(", ")))
+            s.child(kv_text(t, "Finalizers", d.finalizers.join(", ")))
         })
 }
 
@@ -619,7 +620,7 @@ fn pairs(t: &Tokens, pairs: &[(String, String)], sep: &str) -> Div {
         .children(
             pairs
                 .iter()
-                .map(|(k, v)| div().truncate().child(format!("{k}{sep}{v}"))),
+                .map(|(k, v)| div().child(sel(format!("{k}{sep}{v}")))),
         )
 }
 
@@ -633,12 +634,11 @@ fn rows(t: &Tokens, rows: &[(String, String)]) -> Div {
             v_flex()
                 .child(
                     div()
-                        .truncate()
                         .font_family(t.font_mono)
                         .text_color(t.text_muted)
-                        .child(k.clone()),
+                        .child(sel(k.clone())),
                 )
-                .child(div().pl_2().line_clamp(3).child(v.clone()))
+                .child(div().pl_2().child(sel(v.clone())))
         }))
 }
 
@@ -649,8 +649,8 @@ fn annotations(t: &Tokens, d: &ObjectDetails) -> Div {
         .text_size(zpx(12.))
         .children(d.annotations.iter().map(|(k, v)| {
             v_flex()
-                .child(div().truncate().text_color(t.text_muted).child(k.clone()))
-                .child(div().pl_2().line_clamp(3).child(v.clone()))
+                .child(div().text_color(t.text_muted).child(sel(k.clone())))
+                .child(div().pl_2().child(sel(v.clone())))
         }))
 }
 
@@ -682,21 +682,20 @@ fn condition(t: &Tokens, c: &Condition, now: i64) -> Div {
         .child(
             h_flex()
                 .gap_2()
-                .child(div().flex_1().min_w_0().truncate().child(c.kind.clone()))
-                .child(div().text_color(color).child(c.status.clone()))
+                .child(div().flex_1().min_w_0().child(sel(c.kind.clone())))
+                .child(div().text_color(color).child(sel(c.status.clone())))
                 .when(c.last_transition != 0, |r| {
                     r.child(muted(t, age(now, c.last_transition)))
                 }),
         )
         .when(!c.reason.is_empty(), |s| {
-            s.child(muted(t, c.reason.clone()))
+            s.child(div().text_color(t.text_muted).child(sel(c.reason.clone())))
         })
         .when(!c.message.is_empty(), |s| {
             s.child(
                 div()
                     .text_size(zpx(12.))
-                    .line_clamp(3)
-                    .child(c.message.clone()),
+                    .child(sel(c.message.clone())),
             )
         })
 }
@@ -752,9 +751,8 @@ fn container(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .truncate()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(c.name.clone()),
+                        .child(sel(c.name.clone())),
                 )
                 .when(c.init, |r| r.child(muted(t, "init")))
                 .when(c.restarts > 0, |r| {
@@ -775,10 +773,10 @@ fn container(
                 .font_family(t.font_mono)
                 .text_size(zpx(12.))
                 .text_color(t.text_muted)
-                .child(c.image.clone()),
+                .child(sel(c.image.clone())),
         )
         .when(!c.state.is_empty(), |s| {
-            s.child(div().pl_4().truncate().child(c.state.clone()))
+            s.child(div().pl_4().child(sel(c.state.clone())))
         })
 }
 
@@ -799,15 +797,14 @@ fn events(t: &Tokens, events: &Result<Vec<EventInfo>, String>, now: i64) -> Div 
                                 .text_color(status_color(t, &e.kind))
                                 .child(e.kind.clone()),
                         )
-                        .child(div().flex_1().min_w_0().truncate().child(e.reason.clone()))
+                        .child(div().flex_1().min_w_0().child(sel(e.reason.clone())))
                         .when(e.count > 1, |r| r.child(muted(t, format!("×{}", e.count))))
                         .child(muted(t, age(now, e.last_seen))),
                 )
                 .child(
                     div()
                         .text_size(zpx(12.))
-                        .line_clamp(3)
-                        .child(e.message.clone()),
+                        .child(sel(e.message.clone())),
                 )
         })),
     }
@@ -847,12 +844,11 @@ fn data_section(data: &Data, reveal: bool, cx: &Context<AppShell>) -> Div {
             .text_size(zpx(12.))
             .children(data.entries.iter().map(|(k, v)| {
                 v_flex()
-                    .child(div().truncate().text_color(t.text_muted).child(k.clone()))
+                    .child(div().text_color(t.text_muted).child(sel(k.clone())))
                     .child(
                         div()
                             .pl_2()
-                            .line_clamp(6)
-                            .child(shown_value(data, v, reveal).to_owned()),
+                            .child(sel(shown_value(data, v, reveal).to_owned())),
                     )
             }))
     };
