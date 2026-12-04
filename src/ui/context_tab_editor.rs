@@ -18,7 +18,7 @@ use gpui_kit::*;
 
 use super::clusters::KUBECONFIGS_TAB;
 use super::node_shells;
-use super::theme::tokens;
+use super::theme::{dpx, tokens, zpx};
 use crate::app::AppShell;
 use crate::backend::context_tabs;
 use crate::settings::{AppSettings, ContextTab};
@@ -279,7 +279,7 @@ fn command_help(cx: &App) -> impl IntoElement {
         .id("context-tab-help")
         .child(
             Icon::new(IconName::CircleQuestionMark)
-                .size(px(14.))
+                .size(zpx(14.))
                 .text_color(t.text_muted),
         )
         .tooltip(move |window, cx| {
@@ -296,8 +296,8 @@ impl Render for ContextTabEditor {
                 .gap_2()
                 .items_center()
                 .child(
-                    div()
-                        .w(px(110.))
+                    h_flex()
+                        .w(zpx(140.))
                         .flex_shrink_0()
                         .text_color(t.text_muted)
                         .child(label),
@@ -407,7 +407,7 @@ impl AppShell {
         window.close_dialog(cx);
         let shell = cx.entity().downgrade();
         let editor = cx.new(|cx| ContextTabEditor::new(shell, index, window, cx));
-        window.open_dialog(cx, move |dialog, _, _| {
+        window.open_dialog(cx, move |dialog, window, cx| {
             let (on_ok, on_delete) = (editor.clone(), editor.clone());
             let footer = DialogFooter::new()
                 .when(index.is_some(), |f| {
@@ -430,7 +430,7 @@ impl AppShell {
                 } else {
                     "New Context Tab"
                 })
-                .w(px(640.))
+                .w(dpx(640., window, cx))
                 .child(editor.clone())
                 .footer(footer)
                 .on_ok(move |_, window, cx| on_ok.update(cx, |e, cx| e.save(window, cx)))

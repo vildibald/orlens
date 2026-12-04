@@ -47,7 +47,8 @@ use crate::ui::terminal::ShellTab;
 use crate::ui::volume_usage::VolumeUsageState;
 use crate::ui::yaml_edit::{YamlEditTab, YamlTab};
 use crate::ui::{
-    actions, bottom_dock, commands, details, hotbar, main_area, sidebar, status_bar, theme::tokens,
+    actions, bottom_dock, commands, details, hotbar, main_area, sidebar, status_bar,
+    theme::{dpx, tokens},
 };
 
 /// How often the active context is re-probed to notice lost connections.
@@ -560,10 +561,10 @@ impl AppShell {
     pub fn manage_kubeconfigs(window: &mut Window, cx: &mut Context<Self>) {
         let shell = cx.entity().downgrade();
         let manager = cx.new(|cx| KubeconfigManager::new(shell, cx));
-        window.open_dialog(cx, move |dialog, _, _| {
+        window.open_dialog(cx, move |dialog, window, cx| {
             dialog
                 .title("Loaded kubeconfigs")
-                .w(px(640.))
+                .w(dpx(640., window, cx))
                 .child(manager.clone())
         });
     }
@@ -584,7 +585,7 @@ impl AppShell {
             let (on_ok_text, on_ok_shell) = (text.clone(), shell.clone());
             dialog
                 .title("Paste kubeconfig")
-                .w(px(640.))
+                .w(dpx(640., window, cx))
                 .child(Textarea::new(&text).font_family(tokens(cx).font_mono))
                 .footer(
                     DialogFooter::new()

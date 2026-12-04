@@ -169,6 +169,12 @@ pub fn apply_zoom(zoom: f32, cx: &mut App) {
     cx.refresh_windows();
 }
 
+/// `n` pixels at 100% zoom as pixels (for APIs that take `Pixels`, e.g. a
+/// dialog's width), capped to the window so a zoomed dialog never outgrows it.
+pub fn dpx(n: f32, window: &Window, cx: &App) -> Pixels {
+    (px(n) * zoom(cx)).min(window.viewport_size().width * 0.95)
+}
+
 /// Dark or light for `pref`, with `System` following `appearance`.
 pub fn mode_for(pref: ThemePref, appearance: WindowAppearance) -> ThemeMode {
     match pref {

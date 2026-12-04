@@ -18,7 +18,7 @@ use crate::ui::theme::ICON_BUTTON;
 use super::commands::{open_settings_file, set_zoom, step_zoom};
 use super::node_shells::{self, NodeShellChoice};
 use super::sections_editor::Start;
-use super::theme::{self, tokens, zpx};
+use super::theme::{self, dpx, tokens, zpx};
 use crate::app::AppShell;
 use crate::settings::{AppSettings, ThemePref};
 
@@ -32,10 +32,10 @@ const THEMES: [(ThemePref, &str, Option<IconName>); 3] = [
 impl AppShell {
     pub fn open_settings(window: &mut Window, cx: &mut Context<Self>) {
         let shell = cx.entity().downgrade();
-        window.open_dialog(cx, move |dialog, _, cx| {
+        window.open_dialog(cx, move |dialog, window, cx| {
             dialog
                 .title("Settings")
-                .w(px(560.))
+                .w(dpx(560., window, cx))
                 .child(body(&shell, cx))
                 .footer(
                     DialogFooter::new().child(

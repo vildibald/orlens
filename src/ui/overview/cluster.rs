@@ -38,7 +38,7 @@ use crate::backend::store::{RowStore, Uid};
 use crate::backend::{Backend, StreamGuard, bridge};
 use crate::settings::{AppSettings, MetricKind, MetricsRange, NodeRole, OverviewStyle};
 use crate::ui::resource_table::{age, now};
-use crate::ui::theme::{tokens, zpx};
+use crate::ui::theme::{dpx, tokens, zpx};
 
 /// The preset ranges, as Freelens offers them: (label, seconds).
 const RANGES: [(&str, u32); 6] = [
@@ -385,18 +385,18 @@ impl ClusterOverview {
         };
         let (start_in, end_in) = (input(start, window, cx), input(end, window, cx));
         let weak = cx.entity().downgrade();
-        window.open_dialog(cx, move |dialog, _, cx| {
+        window.open_dialog(cx, move |dialog, window, cx| {
             let t = tokens(cx);
             let (s, e, weak) = (start_in.clone(), end_in.clone(), weak.clone());
             let field = |label: &'static str, input: &Entity<InputState>| {
                 h_flex()
                     .gap_2()
-                    .child(div().w(px(48.)).child(label))
-                    .child(div().w(px(200.)).child(Input::new(input).small()))
+                    .child(div().w(zpx(48.)).child(label))
+                    .child(div().w(zpx(200.)).child(Input::new(input).small()))
             };
             dialog
                 .title("Custom Time Range")
-                .w(px(360.))
+                .w(dpx(360., window, cx))
                 .child(
                     v_flex()
                         .gap_3()

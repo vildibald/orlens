@@ -26,7 +26,7 @@ use crate::backend::store::rows::qualified;
 use crate::backend::{Backend, bridge};
 use crate::ui::guard;
 use crate::ui::resource_table::TargetRequest;
-use crate::ui::theme::tokens;
+use crate::ui::theme::{dpx, tokens, zpx};
 
 /// How many targets a confirmation lists before "…and N more".
 const SHOWN: usize = 8;
@@ -197,7 +197,7 @@ impl AppShell {
             let t = tokens(cx);
             dialog
                 .title(title.clone())
-                .w(px(420.))
+                .w(dpx(420., window, cx))
                 .child(
                     v_flex()
                         .gap_3()
@@ -206,7 +206,7 @@ impl AppShell {
                             h_flex()
                                 .gap_2()
                                 .child("Replicas")
-                                .child(div().w(px(120.)).child(Input::new(&input).small())),
+                                .child(div().w(zpx(120.)).child(Input::new(&input).small())),
                         ),
                 )
                 .footer(footer("Scale", ButtonVariant::Primary))
@@ -279,13 +279,13 @@ impl AppShell {
              disruption budgets). DaemonSet and static pods stay.",
             describe_targets(&req, &context)
         );
-        window.open_dialog(cx, move |dialog, _, cx| {
+        window.open_dialog(cx, move |dialog, window, cx| {
             let (req, context) = (req.clone(), context.clone());
             let (ok_emptydir, ok_force) = (emptydir.clone(), force.clone());
             let t = tokens(cx);
             dialog
                 .title(title.clone())
-                .w(px(480.))
+                .w(dpx(480., window, cx))
                 .child(
                     v_flex()
                         .gap_3()
@@ -451,7 +451,7 @@ fn port_forward_dialog(
     let shell = cx.entity().downgrade();
     let title = format!("Port forward {}", spec.target);
     let subtitle = format!("in {} · context {}", spec.namespace, spec.context);
-    window.open_dialog(cx, move |dialog, _, cx| {
+    window.open_dialog(cx, move |dialog, window, cx| {
         let t = tokens(cx);
         let chips = ports.iter().enumerate().map(|(i, p)| {
             let (remote, local, port) = (remote.clone(), local.clone(), p.port);
@@ -478,7 +478,7 @@ fn port_forward_dialog(
         );
         dialog
             .title(title.clone())
-            .w(px(460.))
+            .w(dpx(460., window, cx))
             .child(
                 v_flex()
                     .gap_3()
@@ -496,14 +496,14 @@ fn port_forward_dialog(
                     .child(
                         h_flex()
                             .gap_2()
-                            .child(div().w(px(90.)).child("Remote port"))
-                            .child(div().w(px(140.)).child(Input::new(&remote).small())),
+                            .child(div().w(zpx(90.)).child("Remote port"))
+                            .child(div().w(zpx(140.)).child(Input::new(&remote).small())),
                     )
                     .child(
                         h_flex()
                             .gap_2()
-                            .child(div().w(px(90.)).child("Local port"))
-                            .child(div().w(px(140.)).child(Input::new(&local).small())),
+                            .child(div().w(zpx(90.)).child("Local port"))
+                            .child(div().w(zpx(140.)).child(Input::new(&local).small())),
                     )
                     .child(check("pf-open", "Open in browser", &open)),
             )

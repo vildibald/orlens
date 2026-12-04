@@ -16,7 +16,7 @@ use gpui_kit::*;
 
 use crate::ui::theme::ICON_BUTTON;
 
-use super::theme::tokens;
+use super::theme::{dpx, tokens, zpx};
 use crate::app::{ApiResources, AppShell};
 use crate::backend::discovery::group_label;
 use crate::backend::sections::{self, CompiledMatcher};
@@ -268,7 +268,7 @@ impl SectionsEditor {
                 h_flex()
                     .gap_1()
                     .child(field(&row.group))
-                    .child(div().w(px(90.)).child(Input::new(&row.version).small()))
+                    .child(div().w(zpx(90.)).child(Input::new(&row.version).small()))
                     .child(field(&row.kind))
                     .child(
                         Button::new(("remove-matcher", si * 1000 + mi))
@@ -415,7 +415,7 @@ impl Render for SectionsEditor {
             .child(
                 v_flex()
                     .id("sections-editor")
-                    .max_h(px(480.))
+                    .max_h(zpx(480.))
                     .overflow_y_scroll()
                     .gap_2()
                     .children(
@@ -552,11 +552,11 @@ impl AppShell {
         let shell = cx.entity().downgrade();
         let context = self.active_context.clone();
         let editor = cx.new(|cx| SectionsEditor::new(shell, context, start, window, cx));
-        window.open_dialog(cx, move |dialog, _, _| {
+        window.open_dialog(cx, move |dialog, window, cx| {
             let on_ok = editor.clone();
             dialog
                 .title("Sidebar Sections")
-                .w(px(720.))
+                .w(dpx(720., window, cx))
                 .child(editor.clone())
                 .footer(
                     DialogFooter::new()

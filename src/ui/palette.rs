@@ -13,7 +13,7 @@ use gpui_kit::*;
 
 use super::keymap::{self, ACTIONS, ActionInfo};
 use super::sidebar;
-use super::theme::{Tokens, tokens, zpx};
+use super::theme::{Tokens, dpx, tokens, zpx};
 use crate::app::{ApiResources, AppShell, Contexts};
 use crate::backend::store::Uid;
 use crate::settings::AppSettings;
@@ -186,13 +186,13 @@ pub fn open(shell: &AppShell, mode: Mode, window: &mut Window, cx: &mut Context<
     let shell = cx.entity().downgrade();
     let t = tokens(cx);
     let first = Rc::new(std::cell::Cell::new(true));
-    window.open_dialog(cx, move |dialog, _, _| {
+    window.open_dialog(cx, move |dialog, window, cx| {
         let (model, state, shell, first) =
             (model.clone(), state.clone(), shell.clone(), first.clone());
         dialog
             .close_button(false)
             .p_0()
-            .w(px(680.))
+            .w(dpx(680., window, cx))
             .content(move |content, window, cx| {
                 if first.replace(false) {
                     let state = state.clone();
@@ -219,7 +219,7 @@ fn palette(
     let mut command = Command::new(state)
         .bordered(false)
         .filterable(false)
-        .max_h(px(440.))
+        .max_h(zpx(440.))
         .placeholder(m.mode.placeholder())
         .header({
             let model = model.clone();
