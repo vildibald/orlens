@@ -16,6 +16,7 @@ pub mod kubeconfig_manager;
 pub mod logo;
 pub mod logs;
 pub mod main_area;
+pub mod node_shells;
 pub mod overview;
 pub mod palette;
 pub mod port_forwards;

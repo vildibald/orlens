@@ -5,6 +5,8 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
 use gpui_kit::component::dialog::{DialogClose, DialogFooter};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::notification::Notification;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Icon, Selectable as _, WindowExt as _};
 #[allow(unused_imports)]
@@ -14,6 +16,7 @@ use gpui_kit::*;
 use crate::ui::theme::ICON_BUTTON;
 
 use super::commands::{open_settings_file, set_zoom, step_zoom};
+use super::node_shells::{self, NodeShellChoice};
 use super::sections_editor::Start;
 use super::theme::{self, tokens, zpx};
 use crate::app::AppShell;
@@ -71,6 +74,7 @@ fn body(shell: &WeakEntity<AppShell>, cx: &App) -> impl IntoElement {
     let t = tokens(cx);
 
     let sections_shell = shell.clone();
+    let node_shells_shell = shell.clone();
     let reload_shell = shell.clone();
     v_flex()
         .gap_5()
@@ -107,6 +111,22 @@ fn body(shell: &WeakEntity<AppShell>, cx: &App) -> impl IntoElement {
                             .ok();
                     }),
             )),
+        )
+        .child(
+            group("Node Shell", cx)
+                .child(row("Pod a node's Shell starts", default_node_shell(cx)))
+                .child(row(
+                    "Pods besides the built-in one",
+                    Button::new("settings-node-shells")
+                        .outline()
+                        .small()
+                        .label("Edit Node Shell Pods…")
+                        .on_click(move |_, window, cx| {
+                            node_shells_shell
+                                .update(cx, |_, cx| AppShell::open_node_shells_editor(window, cx))
+                                .ok();
+                        }),
+                )),
         )
         .child(
             group("Settings file", cx)
@@ -157,6 +177,41 @@ fn theme_picker(cx: &App) -> ButtonGroup {
             if let Some((p, ..)) = picked.first().and_then(|&i| THEMES.get(i)) {
                 theme::set_theme(*p, window, cx);
             }
+        })
+}
+
+/// The default node-shell pod, picked from a dropdown.
+fn default_node_shell(cx: &App) -> impl IntoElement {
+    let current = node_shells::choices(cx)
+        .into_iter()
+        .find_map(|(_, label, default)| default.then_some(label))
+        .unwrap_or_else(|| node_shells::BUILTIN.into());
+    Button::new("settings-node-shell-default")
+        .outline()
+        .small()
+        .label(current)
+        .dropdown_caret(true)
+        .dropdown_menu_with_anchor(Anchor::TopRight, |mut menu, _, cx| {
+            for (choice, label, default) in node_shells::choices(cx) {
+                menu = menu.item(PopupMenuItem::new(label).checked(default).on_click(
+                    move |_, window, cx| {
+                        let mut settings = AppSettings::get(cx).node_shell.clone();
+                        settings.default = match &choice {
+                            NodeShellChoice::Builtin => None,
+                            NodeShellChoice::Custom(name) => Some(name.clone()),
+                        };
+                        if let Err(e) = AppSettings::set_node_shell(cx, settings) {
+                            window.push_notification(
+                                Notification::error(format!("{e:#}"))
+                                    .title("Default node shell not saved"),
+                                cx,
+                            );
+                        }
+                        window.refresh();
+                    },
+                ));
+            }
+            menu
         })
 }
 

@@ -3,6 +3,7 @@ use gpui_kit::base::SelectableText;
 use gpui_kit::component::Icon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::chart::AreaChart;
+use gpui_kit::component::menu::ContextMenuExt as _;
 #[allow(unused_imports)]
 use gpui_kit::component::{Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -26,6 +27,7 @@ use crate::backend::store::details::{Condition, Container, EventInfo, ObjectDeta
 use crate::backend::store::{Uid, demo};
 use crate::backend::volumes::VolumeUsage;
 use crate::ui::guard;
+use crate::ui::node_shells;
 
 /// What a masked Secret value shows.
 const MASK: &str = "••••••";
@@ -141,6 +143,53 @@ pub fn render(shell: &AppShell, uid: &Uid, cx: &Context<AppShell>) -> Option<Div
     )
 }
 
+/// Shell for pod or node `uid`; a node's opens its default pod, and has a
+/// right-click menu picking another.
+fn shell_button(pod: bool, uid: &Uid, cx: &Context<AppShell>) -> AnyElement {
+    let shell_uid = uid.clone();
+    let button = Button::new("open-shell")
+        .small()
+        .ghost()
+        .icon(Icon::new(IconName::SquareTerminal))
+        .label("Shell")
+        .tooltip(if pod {
+            "Open a shell in the pod in a new tab"
+        } else {
+            "Open a shell on the node in a new tab (starts a pod); \
+             right-click to pick the pod"
+        })
+        .on_click(cx.listener(move |this, _, window, cx| {
+            if pod {
+                this.open_shell(&shell_uid, None, window, cx);
+            } else {
+                this.open_node_shell(&shell_uid, None, window, cx);
+            }
+        }));
+    if pod {
+        return button.into_any_element();
+    }
+    let (weak, uid) = (cx.entity().downgrade(), uid.clone());
+    div()
+        .id("open-shell-menu")
+        .context_menu(move |menu, _, cx| {
+            let (pick_shell, uid) = (weak.clone(), uid.clone());
+            node_shells::menu_items(
+                menu,
+                &weak,
+                move |choice, window, cx| {
+                    pick_shell
+                        .update(cx, |this, cx| {
+                            this.open_node_shell(&uid, Some(choice), window, cx);
+                        })
+                        .ok();
+                },
+                cx,
+            )
+        })
+        .child(button)
+        .into_any_element()
+}
+
 /// Actions on the drawer's object: Logs for a pod, Shell for a pod or node,
 /// then Edit and Copy YAML once the full object is loaded, and always Copy
 /// name (and Copy namespace/name for namespaced kinds). Shell and Edit only
@@ -160,7 +209,7 @@ fn actions(
     let logs = pod;
     let open_shell = (pod || node) && writable;
     let edit = loaded && writable;
-    let (logs_uid, shell_uid) = (uid.clone(), uid.clone());
+    let logs_uid = uid.clone();
     let copy_name = name.to_string();
     let copy_qualified = (!namespace.is_empty()).then(|| format!("{namespace}/{name}"));
     h_flex()
@@ -184,27 +233,7 @@ fn actions(
                     })),
             )
         })
-        .when(open_shell, |r| {
-            r.child(
-                Button::new("open-shell")
-                    .small()
-                    .ghost()
-                    .icon(Icon::new(IconName::SquareTerminal))
-                    .label("Shell")
-                    .tooltip(if pod {
-                        "Open a shell in the pod in a new tab"
-                    } else {
-                        "Open a shell on the node in a new tab (starts a privileged pod)"
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if pod {
-                            this.open_shell(&shell_uid, None, window, cx);
-                        } else {
-                            this.open_node_shell(&shell_uid, window, cx);
-                        }
-                    })),
-            )
-        })
+        .when(open_shell, |r| r.child(shell_button(pod, uid, cx)))
         .when(edit, |r| {
             r.child(
                 Button::new("edit-yaml")

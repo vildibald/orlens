@@ -1,7 +1,8 @@
 //! User settings kept across restarts in `~/.orlens/settings.toml`: window
 //! geometry, island sizes, dock state, collapsed nav groups, keymap
 //! overrides, read-only contexts, contexts pinned to the hotbar, custom
-//! sidebar sections (global, or for one context), the overview pages' choices and Prometheus overrides.
+//! sidebar sections (global, or for one context), the overview pages' choices, Prometheus overrides
+//! and custom node-shell pods.
 //! Every field has a default, so old or partial files load.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -59,6 +60,54 @@ pub struct Settings {
     /// be used; keyed by context name.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub prometheus: BTreeMap<String, PrometheusOverride>,
+    /// Node-shell pods besides the built-in one, and which one Shell uses.
+    #[serde(skip_serializing_if = "NodeShellSettings::is_empty")]
+    pub node_shell: NodeShellSettings,
+}
+
+/// The user's node-shell pods and the one a node's Shell button starts.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NodeShellSettings {
+    /// Name of the pod Shell starts; `None` (or a name no longer listed)
+    /// is the built-in pod.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
+    pub pods: Vec<NodeShellPod>,
+}
+
+/// A node-shell pod of the user's: a Pod manifest that orlens pins to the
+/// node (it sets `spec.nodeName`, its labels and a `generateName`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NodeShellPod {
+    pub name: String,
+    /// The Pod manifest, in YAML.
+    pub manifest: String,
+    /// Command run in the pod; the built-in host shell if unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<Vec<String>>,
+    /// Container to exec into; the first one if unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub container: Option<String>,
+}
+
+impl NodeShellSettings {
+    pub const fn is_empty(&self) -> bool {
+        self.default.is_none() && self.pods.is_empty()
+    }
+
+    /// The custom pod named `name`; `None` for the built-in one (also when
+    /// `name` is not listed).
+    pub fn pod(&self, name: Option<&str>) -> Option<&NodeShellPod> {
+        let name = name?;
+        self.pods.iter().find(|p| p.name == name)
+    }
+
+    /// The custom pod Shell starts; `None` for the built-in one.
+    pub fn default_pod(&self) -> Option<&NodeShellPod> {
+        self.pod(self.default.as_deref())
+    }
 }
 
 /// The color theme the user picked.
@@ -183,6 +232,7 @@ impl Default for Settings {
             context_sections: BTreeMap::new(),
             overview: OverviewSettings::default(),
             prometheus: BTreeMap::new(),
+            node_shell: NodeShellSettings::default(),
         }
     }
 }
@@ -498,6 +548,17 @@ impl AppSettings {
         Self::save_reporting(cx)
     }
 
+    /// Replace the node-shell pods and the default, and save at once.
+    ///
+    /// # Errors
+    /// As for [`Self::set_read_only`].
+    pub fn set_node_shell(cx: &mut App, node_shell: NodeShellSettings) -> Result<()> {
+        if !Self::set(cx, |s| s.node_shell = node_shell) {
+            return Ok(());
+        }
+        Self::save_reporting(cx)
+    }
+
     /// Save after a change the user should hear about if it is lost.
     fn save_reporting(cx: &App) -> Result<()> {
         let this = cx.global::<Self>();
@@ -586,8 +647,44 @@ mod tests {
                 https: true,
             },
         );
+        s.node_shell = NodeShellSettings {
+            default: Some("alpine".into()),
+            pods: vec![
+                NodeShellPod {
+                    name: "alpine".into(),
+                    manifest: "spec:\n  containers:\n  - name: shell\n    image: alpine\n".into(),
+                    command: Some(vec!["sh".into()]),
+                    container: Some("shell".into()),
+                },
+                NodeShellPod {
+                    name: "plain".into(),
+                    manifest: "spec: {}\n".into(),
+                    ..NodeShellPod::default()
+                },
+            ],
+        };
         let text = s.to_toml().unwrap();
         assert_eq!(Settings::parse(&text).unwrap(), s);
+    }
+
+    #[test]
+    fn node_shell_default_falls_back_to_builtin() {
+        let mut s = Settings::default();
+        assert!(s.node_shell.is_empty());
+        assert!(!s.to_toml().unwrap().contains("node_shell"));
+        assert!(s.node_shell.default_pod().is_none());
+        s.node_shell.pods.push(NodeShellPod {
+            name: "a".into(),
+            ..NodeShellPod::default()
+        });
+        s.node_shell.default = Some("gone".into());
+        assert!(s.node_shell.default_pod().is_none());
+        s.node_shell.default = Some("a".into());
+        assert_eq!(
+            s.node_shell.default_pod().map(|p| p.name.as_str()),
+            Some("a")
+        );
+        assert!(s.node_shell.pod(None).is_none());
     }
 
     #[test]

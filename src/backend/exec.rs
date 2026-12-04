@@ -201,23 +201,65 @@ fn exit_message(status: Option<Status>) -> Option<String> {
         .or_else(|| Some("the shell failed".into()))
 }
 
-/// Start a node-shell pod on `node` and wait until it runs. Returns the
-/// target to exec [`node_shell`] in.
+/// Which pod a node shell starts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum NodeShellSpec {
+    /// The built-in privileged busybox pod.
+    #[default]
+    Builtin,
+    /// A pod of the user's, see [`custom_node_shell_pod`].
+    Custom {
+        manifest: String,
+        /// Run instead of [`node_shell`].
+        command: Option<Vec<String>>,
+        /// Exec'd into instead of the first container.
+        container: Option<String>,
+    },
+}
+
+/// A running node-shell pod: where to exec, and what.
+#[derive(Clone, Debug)]
+pub struct NodeShell {
+    pub target: ExecTarget,
+    pub command: Vec<String>,
+}
+
+/// Start a node-shell pod as `spec` says on `node` and wait until it runs.
 ///
 /// # Errors
-/// If the pod cannot be created or does not start in time; it is deleted
-/// then.
+/// If the manifest is invalid, or the pod cannot be created or does not
+/// start in time; it is deleted then.
 pub async fn create_node_shell(
     pool: ClientPool,
     context: String,
     node: String,
-) -> Result<ExecTarget> {
+    spec: NodeShellSpec,
+) -> Result<NodeShell> {
+    let (pod, command, container) = match spec {
+        NodeShellSpec::Builtin => (node_shell_pod(&node), None, None),
+        NodeShellSpec::Custom {
+            manifest,
+            command,
+            container,
+        } => (custom_node_shell_pod(&manifest, &node)?, command, container),
+    };
+    let namespace = pod
+        .metadata
+        .namespace
+        .clone()
+        .unwrap_or_else(|| NODE_SHELL_NAMESPACE.into());
+    let container = container.or_else(|| {
+        pod.spec
+            .as_ref()
+            .and_then(|s| s.containers.first())
+            .map(|c| c.name.clone())
+    });
     let client = pool.client(Some(&context)).await?;
-    let api: Api<Pod> = Api::namespaced(client, NODE_SHELL_NAMESPACE);
+    let api: Api<Pod> = Api::namespaced(client, &namespace);
     let pod = api
-        .create(&PostParams::default(), &node_shell_pod(&node))
+        .create(&PostParams::default(), &pod)
         .await
-        .with_context(|| format!("creating a node-shell pod in {NODE_SHELL_NAMESPACE}"))?;
+        .with_context(|| format!("creating a node-shell pod in {namespace}"))?;
     let name = pod.metadata.name.context("created pod has no name")?;
     let running = tokio::time::timeout(
         NODE_SHELL_START,
@@ -242,11 +284,14 @@ pub async fn create_node_shell(
             .await;
         return Err(e);
     }
-    Ok(ExecTarget {
-        context,
-        namespace: NODE_SHELL_NAMESPACE.into(),
-        pod: name,
-        container: Some("shell".into()),
+    Ok(NodeShell {
+        target: ExecTarget {
+            context,
+            namespace,
+            pod: name,
+            container,
+        },
+        command: command.unwrap_or_else(node_shell),
     })
 }
 
@@ -261,13 +306,19 @@ fn waiting_reason(pod: &Pod) -> Option<String> {
         .or_else(|| status.reason.clone())
 }
 
-/// Delete node-shell pod `name` right away; one already gone is fine.
+/// Delete node-shell pod `name` in `namespace` right away; one already
+/// gone is fine.
 ///
 /// # Errors
 /// If the delete fails for another reason.
-pub async fn delete_node_shell(pool: ClientPool, context: String, name: String) -> Result<()> {
+pub async fn delete_node_shell(
+    pool: ClientPool,
+    context: String,
+    namespace: String,
+    name: String,
+) -> Result<()> {
     let client = pool.client(Some(&context)).await?;
-    let api: Api<Pod> = Api::namespaced(client, NODE_SHELL_NAMESPACE);
+    let api: Api<Pod> = Api::namespaced(client, &namespace);
     match api
         .delete(&name, &DeleteParams::default().grace_period(0))
         .await
@@ -278,17 +329,74 @@ pub async fn delete_node_shell(pool: ClientPool, context: String, name: String) 
     }
 }
 
+/// Prefix of the names of node-shell pods whose manifest names none.
+const NODE_SHELL_PREFIX: &str = "orlens-node-shell-";
+
+/// The labels every node-shell pod gets.
+fn node_shell_labels() -> [(String, String); 2] {
+    [
+        ("app.kubernetes.io/managed-by".into(), "orlens".into()),
+        (NODE_SHELL_LABEL.into(), "true".into()),
+    ]
+}
+
+/// The built-in node-shell pod as YAML, without a node: what a custom
+/// pod's manifest starts from.
+pub fn builtin_node_shell_manifest() -> String {
+    let mut pod = node_shell_pod("");
+    if let Some(spec) = &mut pod.spec {
+        spec.node_name = None;
+    }
+    // generateName becomes the name: custom manifests give a name prefix.
+    pod.metadata.generate_name = None;
+    pod.metadata.name = Some(NODE_SHELL_PREFIX.trim_end_matches('-').into());
+    pod.metadata.labels = None;
+    let yaml = serde_yaml_ng::to_string(&pod).unwrap_or_default();
+    format!(
+        "# orlens sets spec.nodeName and its labels, and makes metadata.name a\n\
+         # generateName prefix; the namespace defaults to {NODE_SHELL_NAMESPACE}.\n{yaml}"
+    )
+}
+
+/// The pod of `manifest` (a Pod in YAML) pinned to `node`: with its
+/// `spec.nodeName`, the node-shell labels, a `generateName` from its name
+/// (so shells don't collide) and [`NODE_SHELL_NAMESPACE`] if it names none.
+///
+/// # Errors
+/// If `manifest` is not a Pod, or has no container.
+pub fn custom_node_shell_pod(manifest: &str, node: &str) -> Result<Pod> {
+    let mut pod: Pod = serde_yaml_ng::from_str(manifest).context("reading the pod manifest")?;
+    let spec = pod.spec.get_or_insert_default();
+    if spec.containers.is_empty() {
+        bail!("the pod manifest has no containers");
+    }
+    spec.node_name = Some(node.into());
+    let meta = &mut pod.metadata;
+    meta.generate_name = Some(match meta.name.take() {
+        Some(n) if !n.is_empty() => format!("{}-", n.trim_end_matches('-')),
+        _ => meta
+            .generate_name
+            .take()
+            .filter(|g| !g.is_empty())
+            .unwrap_or_else(|| NODE_SHELL_PREFIX.into()),
+    });
+    if meta.namespace.as_deref().is_none_or(str::is_empty) {
+        meta.namespace = Some(NODE_SHELL_NAMESPACE.into());
+    }
+    meta.labels
+        .get_or_insert_default()
+        .extend(node_shell_labels());
+    Ok(pod)
+}
+
 /// A privileged pod pinned to `node`, sharing the host's PID, network and
 /// IPC namespaces, that idles until a shell is exec'd into it.
 fn node_shell_pod(node: &str) -> Pod {
     Pod {
         metadata: ObjectMeta {
-            generate_name: Some("orlens-node-shell-".into()),
+            generate_name: Some(NODE_SHELL_PREFIX.into()),
             namespace: Some(NODE_SHELL_NAMESPACE.into()),
-            labels: Some(BTreeMap::from([
-                ("app.kubernetes.io/managed-by".into(), "orlens".into()),
-                (NODE_SHELL_LABEL.into(), "true".into()),
-            ])),
+            labels: Some(BTreeMap::from(node_shell_labels())),
             ..ObjectMeta::default()
         },
         spec: Some(PodSpec {
@@ -358,6 +466,47 @@ mod tests {
             pod.metadata.namespace.as_deref(),
             Some(NODE_SHELL_NAMESPACE)
         );
+    }
+
+    #[test]
+    fn custom_pod_is_pinned_and_labelled() {
+        let manifest = "metadata:\n  name: debug\n  labels:\n    team: ops\n\
+                        spec:\n  containers:\n  - name: tools\n    image: alpine\n";
+        let pod = custom_node_shell_pod(manifest, "worker-2").unwrap();
+        assert_eq!(pod.metadata.name, None);
+        assert_eq!(pod.metadata.generate_name.as_deref(), Some("debug-"));
+        assert_eq!(
+            pod.metadata.namespace.as_deref(),
+            Some(NODE_SHELL_NAMESPACE)
+        );
+        let labels = pod.metadata.labels.unwrap();
+        assert_eq!(labels.get("team").map(String::as_str), Some("ops"));
+        assert_eq!(
+            labels.get(NODE_SHELL_LABEL).map(String::as_str),
+            Some("true")
+        );
+        let spec = pod.spec.unwrap();
+        assert_eq!(spec.node_name.as_deref(), Some("worker-2"));
+        assert_eq!(spec.containers[0].name, "tools");
+
+        let ns = "metadata:\n  namespace: tools\nspec:\n  containers:\n  - name: c\n";
+        let pod = custom_node_shell_pod(ns, "n").unwrap();
+        assert_eq!(pod.metadata.namespace.as_deref(), Some("tools"));
+        assert_eq!(
+            pod.metadata.generate_name.as_deref(),
+            Some(NODE_SHELL_PREFIX)
+        );
+
+        assert!(custom_node_shell_pod("spec: {}\n", "n").is_err());
+        assert!(custom_node_shell_pod("metadata: [oops", "n").is_err());
+    }
+
+    #[test]
+    fn builtin_manifest_is_the_builtin_pod() {
+        let manifest = builtin_node_shell_manifest();
+        assert!(manifest.starts_with("# orlens sets"));
+        let pod = custom_node_shell_pod(&manifest, "worker-1").unwrap();
+        assert_eq!(pod, node_shell_pod("worker-1"));
     }
 
     #[test]
@@ -465,14 +614,40 @@ mod tests {
         };
         let client = pool.client(Some(testutil::CONTEXT)).await.unwrap();
         let node = testutil::server_node(&client).await;
-        let target = create_node_shell(pool.clone(), testutil::CONTEXT.into(), node)
-            .await
-            .unwrap();
-        delete_node_shell(pool.clone(), testutil::CONTEXT.into(), target.pod.clone())
-            .await
-            .unwrap();
-        delete_node_shell(pool, testutil::CONTEXT.into(), target.pod)
-            .await
-            .unwrap();
+        let custom = NodeShellSpec::Custom {
+            manifest: "metadata:\n  name: custom-shell\n  namespace: default\n\
+                       spec:\n  containers:\n  - name: tools\n    image: busybox:1.36\n    \
+                       command: [sleep, \"3600\"]\n"
+                .into(),
+            command: Some(pod_shell()),
+            container: None,
+        };
+        for (spec, namespace) in [
+            (NodeShellSpec::Builtin, NODE_SHELL_NAMESPACE),
+            (custom, "default"),
+        ] {
+            let builtin = spec == NodeShellSpec::Builtin;
+            let shell =
+                create_node_shell(pool.clone(), testutil::CONTEXT.into(), node.clone(), spec)
+                    .await
+                    .unwrap();
+            let t = shell.target;
+            assert_eq!(t.namespace, namespace);
+            assert_eq!(
+                t.container.as_deref(),
+                Some(if builtin { "shell" } else { "tools" })
+            );
+            assert_eq!(shell.command == node_shell(), builtin);
+            for _ in 0..2 {
+                delete_node_shell(
+                    pool.clone(),
+                    testutil::CONTEXT.into(),
+                    t.namespace.clone(),
+                    t.pod.clone(),
+                )
+                .await
+                .unwrap();
+            }
+        }
     }
 }

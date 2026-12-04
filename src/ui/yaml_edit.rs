@@ -55,7 +55,7 @@ impl YamlTab {
     }
 }
 
-fn yaml_editor(window: &mut Window, cx: &mut App) -> Entity<EditorState> {
+pub fn yaml_editor(window: &mut Window, cx: &mut App) -> Entity<EditorState> {
     cx.new(|cx| {
         EditorState::new(window, cx)
             .language("yaml")

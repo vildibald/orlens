@@ -243,7 +243,7 @@ async fn drain_and_shells(cx: &mut TestAppContext) {
 
     // A shell on the node, through a privileged pod.
     app.update_in(&mut vcx, |shell, window, cx| {
-        shell.open_node_shell(&node_uid, window, cx);
+        shell.open_node_shell(&node_uid, None, window, cx);
     });
     settle(&mut vcx, 15_000).await;
     let id = app.read_with(&vcx, |shell, _| shell.shells.last().map(|s| s.id).unwrap());

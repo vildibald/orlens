@@ -5,7 +5,7 @@
 //! model. After every change that can move rows, [`sync`] points the table's
 //! cursor back at the cursor uid's new index, without scrolling.
 
-use gpui_kit::component::menu::PopupMenu;
+use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::table::{Column, ColumnSort, TableDelegate, TableEvent, TableState};
 #[allow(unused_imports)]
 use gpui_kit::component::{Sizable as _, StyledExt as _, h_flex, v_flex};
@@ -20,6 +20,7 @@ use crate::backend::store::table::RowEvent;
 use crate::backend::store::{NodeRow, PodLimitsRow};
 use crate::backend::{StreamGuard, bridge};
 use crate::ui::guard;
+use crate::ui::node_shells::{self, NodeShellChoice};
 use crate::ui::theme::tokens;
 
 // The `actions!` macro derives `PartialEq` only.
@@ -48,6 +49,15 @@ pub use actions::{
     CopyName, CopyQualifiedName, Cordon, DeleteSelected, Drain, OpenShell, PortForward, Restart,
     Scale, SelectAll, ShowDetails, ShowLogs, Uncordon,
 };
+
+/// Open a shell on the cursor's node in the custom pod `pod`, or in the
+/// built-in one for `None`.
+#[allow(clippy::unsafe_derive_deserialize)]
+#[derive(Action, Clone, PartialEq, Eq, serde::Deserialize)]
+#[action(namespace = resource_table, no_json)]
+pub struct OpenNodeShellWith {
+    pub pod: Option<String>,
+}
 
 /// Key context gpui-component gives `DataTable`.
 const TABLE_CONTEXT: &str = "DataTable";
@@ -313,7 +323,7 @@ impl<R: TableRow> TableDelegate for ResourceTableDelegate<R> {
         &mut self,
         row_ix: usize,
         menu: PopupMenu,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> PopupMenu {
         if !self.model.is_selected(row_ix) {
@@ -340,7 +350,22 @@ impl<R: TableRow> TableDelegate for ResourceTableDelegate<R> {
                 m.menu("Open shell", Box::new(OpenShell))
             })
             .when(writable && kind == "Node" && n == 1, |m| {
+                let pods = PopupMenu::build(window, cx, |mut menu, _, cx| {
+                    for (choice, label, default) in node_shells::choices(cx) {
+                        let pod = match choice {
+                            NodeShellChoice::Builtin => None,
+                            NodeShellChoice::Custom(name) => Some(name),
+                        };
+                        menu = menu.menu_with_check(
+                            label,
+                            default,
+                            Box::new(OpenNodeShellWith { pod }),
+                        );
+                    }
+                    menu
+                });
                 m.menu("Open node shell", Box::new(OpenShell))
+                    .item(PopupMenuItem::submenu("Open node shell with", pods))
             })
             .when(
                 writable && matches!(kind, "Pod" | "Service") && n == 1,

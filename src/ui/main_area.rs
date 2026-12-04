@@ -14,8 +14,8 @@ use crate::ui::theme::ICON_BUTTON;
 
 use super::overview::OverviewPage;
 use super::resource_table::delegate::{
-    CopyName, CopyQualifiedName, Cordon, DeleteSelected, Drain, OpenShell, PortForward, Restart,
-    Scale, SelectAll, ShowDetails, ShowLogs, Uncordon,
+    CopyName, CopyQualifiedName, Cordon, DeleteSelected, Drain, OpenNodeShellWith, OpenShell,
+    PortForward, Restart, Scale, SelectAll, ShowDetails, ShowLogs, Uncordon,
 };
 use super::resource_table::{ResourceView, each_table};
 use super::{
@@ -157,9 +157,16 @@ fn on_actions(el: Div, cx: &Context<AppShell>) -> Div {
                 return;
             };
             if matches!(this.view, ResourceView::Nodes(_)) {
-                this.open_node_shell(&uid, window, cx);
+                this.open_node_shell(&uid, None, window, cx);
             } else {
                 this.open_shell(&uid, None, window, cx);
+            }
+        }),
+    )
+    .on_action(
+        cx.listener(|this: &mut AppShell, a: &OpenNodeShellWith, window, cx| {
+            if let Some(uid) = this.view.cursor(cx) {
+                this.open_node_shell(&uid, Some(a.pod.clone().into()), window, cx);
             }
         }),
     )

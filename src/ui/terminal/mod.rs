@@ -31,13 +31,15 @@ use tokio::sync::mpsc;
 use self::element::{Metrics, Palette};
 use super::guard;
 use super::logs::containers;
+use super::node_shells::NodeShellChoice;
 use super::resource_table::ResourceView;
 use super::theme::{Tokens, tokens, zpx};
 use crate::app::{AppShell, DockTab, FullObject};
-use crate::backend::exec::{self, ExecEvent, ExecTarget};
+use crate::backend::exec::{self, ExecEvent, ExecTarget, NodeShell, NodeShellSpec};
 use crate::backend::local_shell;
 use crate::backend::store::{Uid, demo};
 use crate::backend::{Backend, StreamGuard, bridge};
+use crate::settings::AppSettings;
 
 /// Font size at 100% zoom.
 const FONT_SIZE: Pixels = px(13.);
@@ -67,9 +69,12 @@ pub fn init(cx: &mut App) {
 /// Where the shell runs.
 pub enum ShellKind {
     Pod,
-    /// A shell on `node`, in a pod started for it.
+    /// A shell on `node`, in a pod started for it as `spec` says.
     Node {
         node: String,
+        spec: NodeShellSpec,
+        /// The tab's name: the node, and the custom pod's name if any.
+        label: String,
     },
     /// The user's own shell on this machine, with `KUBECONFIG` set to a
     /// copy of the loaded kubeconfig on the view's context (and
@@ -123,6 +128,8 @@ pub struct TerminalView {
     context: String,
     /// Where the shell runs; for a node shell, set once its pod runs.
     target: Option<ExecTarget>,
+    /// What a node shell runs, set with `target`.
+    node_command: Option<Vec<String>>,
     term: Term<Listener>,
     parser: Processor,
     term_events: std_mpsc::Receiver<TermEvent>,
@@ -161,6 +168,7 @@ impl TerminalView {
             kind,
             context,
             target: None,
+            node_command: None,
             term: Term::new(config, &GridSize(cols, rows), Listener(tx)),
             parser: Processor::new(),
             term_events: rx,
@@ -188,9 +196,18 @@ impl TerminalView {
         this
     }
 
-    /// A shell on `node` of `context`.
-    pub fn node(context: String, node: String, cx: &Context<Self>) -> Self {
-        let mut this = Self::new(ShellKind::Node { node }, context, cx);
+    /// A shell on `node` of `context`, in the pod `spec` says; `pod` names
+    /// a custom one.
+    pub fn node(
+        context: String,
+        node: String,
+        spec: NodeShellSpec,
+        pod: Option<&str>,
+        cx: &Context<Self>,
+    ) -> Self {
+        let label = pod.map_or_else(|| node.clone(), |pod| format!("{node} · {pod}"));
+        let kind = ShellKind::Node { node, spec, label };
+        let mut this = Self::new(kind, context, cx);
         this.start_node_pod(cx);
         this
     }
@@ -217,7 +234,7 @@ impl TerminalView {
     /// The tab label: prefix, short prefix, namespace, name.
     pub fn label(&self) -> (&'static str, &'static str, &str, &str) {
         match (&self.kind, &self.target) {
-            (ShellKind::Node { node }, _) => ("Node", "N", "", node),
+            (ShellKind::Node { label, .. }, _) => ("Node", "N", "", label),
             (ShellKind::Local { .. }, _) => ("Terminal", "T", "", &self.context),
             (ShellKind::Pod, Some(t)) => ("Shell", "S", &t.namespace, &t.pod),
             (ShellKind::Pod, None) => ("Shell", "S", "", ""),
@@ -231,7 +248,7 @@ impl TerminalView {
     /// Start the node-shell pod, then the shell in it. If the view is gone
     /// by the time the pod runs, the pod is deleted.
     fn start_node_pod(&mut self, cx: &Context<Self>) {
-        let ShellKind::Node { node } = &self.kind else {
+        let ShellKind::Node { node, spec, .. } = &self.kind else {
             return;
         };
         if let Some(why) = guard::mutation_blocked(&self.context, cx) {
@@ -239,16 +256,16 @@ impl TerminalView {
             return;
         }
         self.status = Status::Starting;
-        let (ctx, node) = (self.context.clone(), node.clone());
+        let (ctx, node, spec) = (self.context.clone(), node.clone(), spec.clone());
         let create =
-            Backend::global(cx).request(move |pool| exec::create_node_shell(pool, ctx, node));
+            Backend::global(cx).request(move |pool| exec::create_node_shell(pool, ctx, node, spec));
         cx.spawn(async move |this, cx| {
             let res = create.await;
-            let pod = res.as_ref().ok().cloned();
+            let pod = res.as_ref().ok().map(|s| s.target.clone());
             let alive = this
                 .update(cx, |v, cx| {
                     match res {
-                        Ok(target) => v.on_node_pod(target, cx),
+                        Ok(shell) => v.on_node_pod(shell, cx),
                         Err(e) => v.status = Status::Error(format!("{e:#}")),
                     }
                     cx.notify();
@@ -256,22 +273,27 @@ impl TerminalView {
                 .is_ok();
             if let (false, Some(t)) = (alive, pod) {
                 cx.update(|cx| {
-                    drop(
-                        Backend::global(cx)
-                            .request(move |pool| exec::delete_node_shell(pool, t.context, t.pod)),
-                    );
+                    drop(Backend::global(cx).request(move |pool| {
+                        exec::delete_node_shell(pool, t.context, t.namespace, t.pod)
+                    }));
                 });
             }
         })
         .detach();
     }
 
-    fn on_node_pod(&mut self, target: ExecTarget, cx: &Context<Self>) {
-        let (ctx, pod) = (target.context.clone(), target.pod.clone());
+    fn on_node_pod(&mut self, shell: NodeShell, cx: &Context<Self>) {
+        let NodeShell { target, command } = shell;
+        let (ctx, ns, pod) = (
+            target.context.clone(),
+            target.namespace.clone(),
+            target.pod.clone(),
+        );
         self.quit_cleanup = Some(Backend::global(cx).on_quit(move |pool| async move {
-            let _ = exec::delete_node_shell(pool, ctx, pod).await;
+            let _ = exec::delete_node_shell(pool, ctx, ns, pod).await;
         }));
         self.target = Some(target);
+        self.node_command = Some(command);
         self.start(cx);
     }
 
@@ -346,7 +368,7 @@ impl TerminalView {
         };
         let command = match self.kind {
             ShellKind::Pod => exec::pod_shell(),
-            ShellKind::Node { .. } => exec::node_shell(),
+            ShellKind::Node { .. } => self.node_command.clone().unwrap_or_else(exec::node_shell),
             ShellKind::Local { .. } => return,
         };
         let (in_tx, in_rx) = mpsc::unbounded_channel();
@@ -657,7 +679,9 @@ impl TerminalView {
         let ended = matches!(self.status, Status::Exited(_) | Status::Error(_))
             && demo::demo_pods().is_none();
         let detail = match (&self.kind, &self.target) {
-            (ShellKind::Node { .. }, Some(target)) => Some(format!("pod {}", target.pod)),
+            (ShellKind::Node { .. }, Some(target)) => {
+                Some(format!("pod {}/{}", target.namespace, target.pod))
+            }
             (ShellKind::Local { namespace, .. }, _) => Some(namespace.as_ref().map_or_else(
                 || format!("kubectl → {}", self.context),
                 |ns| format!("kubectl → {} / {ns}", self.context),
@@ -877,8 +901,16 @@ impl AppShell {
         self.push_shell_tab(view, window, cx);
     }
 
-    /// Open a shell on node `uid` (a row of the Nodes view) in a new tab.
-    pub fn open_node_shell(&mut self, uid: &Uid, window: &mut Window, cx: &mut Context<Self>) {
+    /// Open a shell on node `uid` (a row of the Nodes view) in a new tab,
+    /// in the custom pod named `pod` (the built-in one if not listed), or
+    /// in the user's default pod for `None`.
+    pub fn open_node_shell(
+        &mut self,
+        uid: &Uid,
+        pod: Option<NodeShellChoice>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !matches!(self.view, ResourceView::Nodes(_)) {
             return;
         }
@@ -890,7 +922,23 @@ impl AppShell {
         if guard::refuse(&context, window, cx) {
             return;
         }
-        let view = cx.new(|cx| TerminalView::node(context, node.name, cx));
+        let shells = &AppSettings::get(cx).node_shell;
+        let custom = match pod {
+            None => shells.default_pod(),
+            Some(NodeShellChoice::Builtin) => None,
+            Some(NodeShellChoice::Custom(name)) => shells.pod(Some(&name)),
+        };
+        let (spec, name) = custom.map_or((NodeShellSpec::Builtin, None), |p| {
+            (
+                NodeShellSpec::Custom {
+                    manifest: p.manifest.clone(),
+                    command: p.command.clone(),
+                    container: p.container.clone(),
+                },
+                Some(p.name.clone()),
+            )
+        });
+        let view = cx.new(|cx| TerminalView::node(context, node.name, spec, name.as_deref(), cx));
         self.push_shell_tab(view, window, cx);
     }
 
