@@ -2,6 +2,7 @@ pub mod actions;
 pub mod bottom_dock;
 pub mod clusters;
 pub mod commands;
+pub mod context_tab_editor;
 pub mod details;
 pub mod dock_layout;
 pub mod fonts;

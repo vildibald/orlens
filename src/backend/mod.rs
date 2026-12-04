@@ -5,6 +5,7 @@ pub mod actions;
 pub mod apply;
 pub mod bridge;
 pub mod clients;
+pub mod context_tabs;
 pub mod discovery;
 pub mod exec;
 pub mod freelens;

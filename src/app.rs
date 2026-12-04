@@ -427,11 +427,13 @@ impl AppShell {
         (select, sub)
     }
 
-    /// (Re)read the kubeconfig and loaded sources. Keeps the active context if
+    /// (Re)read the kubeconfig, loaded sources and the context tabs of
+    /// settings. Keeps the active context if
     /// it still exists, otherwise opens the default kubeconfig's current (or
     /// first) context; with no default kubeconfig nothing is opened.
     pub fn reload_kubeconfig(&mut self, window: &Window, cx: &Context<Self>) {
-        let load = Backend::global(cx).request(async |pool| pool.load_kubeconfig().await);
+        let tabs = AppSettings::get(cx).context_tabs.clone();
+        let load = Backend::global(cx).request(async move |pool| pool.set_tabs(tabs).await);
         self.kubeconfig_task = cx.spawn_in(window, async move |this, cx| {
             let res = load.await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -751,9 +753,32 @@ impl AppShell {
         // the probe's errors explain auth failures.
         self.discovery_task = Task::ready(());
         self.heartbeat = heartbeat(name.clone(), window, cx);
-        let probe = probe(&name, true, cx);
+        // A context of a command tab may want its kubeconfig fetched again
+        // (e.g. to renew credentials) before connecting.
+        let refetch = self.wants_refetch(&name, cx).then(|| {
+            let ctx = name.to_string();
+            Backend::global(cx).request(async move |pool| pool.refetch_for(ctx).await)
+        });
+        let mut probe_now = refetch.is_none().then(|| probe(&name, true, cx));
         self.conn_task = cx.spawn_in(window, async move |this, cx| {
-            let res = probe.await;
+            let res = match (refetch, probe_now.take()) {
+                (Some(fetch), _) => match fetch.await {
+                    Err(e) => Err(e.context("fetching the kubeconfig again")),
+                    Ok(summary) => {
+                        let Ok(probe) = this.update_in(cx, |this, window, cx| {
+                            if let Some(s) = summary {
+                                this.update_contexts(s, window, cx);
+                            }
+                            probe(&name, true, cx)
+                        }) else {
+                            return;
+                        };
+                        probe.await
+                    }
+                },
+                (None, Some(probe)) => probe.await,
+                (None, None) => return,
+            };
             let _ = this.update_in(cx, |this, window, cx| {
                 let ok = res.is_ok();
                 this.set_conn(&name, res);
@@ -770,6 +795,62 @@ impl AppShell {
             });
         });
         cx.notify();
+    }
+
+    /// Context `name`, if loaded.
+    pub fn context_info(&self, name: &str) -> Option<&ContextInfo> {
+        match &self.contexts {
+            Contexts::Loaded(list) => list.iter().find(|c| c.name == name),
+            _ => None,
+        }
+    }
+
+    /// The context tab of settings that context `name` came from.
+    pub fn context_tab(&self, name: &str, cx: &App) -> Option<crate::settings::ContextTab> {
+        let tab = self.context_info(name)?.tab.as_ref()?.tab.clone();
+        AppSettings::get(cx)
+            .context_tabs
+            .iter()
+            .find(|t| t.name == tab)
+            .cloned()
+    }
+
+    /// The node shell the active context's tab starts by default, if it
+    /// sets one.
+    pub fn active_tab_node_shell(&self, cx: &App) -> Option<String> {
+        self.context_tab(self.active_context.as_deref()?, cx)?
+            .node_shell
+    }
+
+    /// Whether connecting to `name` first fetches its kubeconfig again:
+    /// it came from a command tab's item and the tab asks for that.
+    fn wants_refetch(&self, name: &str, cx: &App) -> bool {
+        demo::demo_pods().is_none()
+            && self
+                .context_info(name)
+                .and_then(|c| c.tab.as_ref())
+                .is_some_and(|o| o.item.is_some())
+            && self
+                .context_tab(name, cx)
+                .is_some_and(|t| t.fetch_on_connect)
+    }
+
+    /// Show a reloaded context list without switching contexts (a fetch
+    /// before connecting reloaded it).
+    fn update_contexts(
+        &mut self,
+        summary: KubeconfigSummary,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let names: Vec<String> = summary.contexts.iter().map(|c| c.name.clone()).collect();
+        self.context_select.update(cx, |s, cx| {
+            s.set_items(SearchableVec::new(names), window, cx);
+            if let Some(active) = &self.active_context {
+                s.set_selected_value(&active.to_string(), window, cx);
+            }
+        });
+        self.contexts = Contexts::Loaded(summary.contexts);
     }
 
     /// The active context's view, to restore when it is shown again.
@@ -1961,8 +2042,10 @@ impl AppShell {
 
     /// Whether the main pane shows the contexts list, which has no
     /// resources nor dock to go with it.
-    pub const fn contexts_view_shown(&self) -> bool {
-        self.contexts_list.open && matches!(&self.contexts, Contexts::Loaded(l) if !l.is_empty())
+    pub fn contexts_view_shown(&self, cx: &App) -> bool {
+        self.contexts_list.open
+            && matches!(&self.contexts, Contexts::Loaded(l)
+                if !l.is_empty() || !AppSettings::get(cx).context_tabs.is_empty())
     }
 
     /// The main area, the details drawer to its right, and the dock below.
@@ -2006,7 +2089,7 @@ impl AppShell {
         };
         let work_area = div().size_full().min_w_0().child(work_area);
 
-        if self.contexts_view_shown() {
+        if self.contexts_view_shown(cx) {
             work_area.into_any_element()
         } else if self.dock_open {
             v_resizable("main-dock")
@@ -2063,7 +2146,7 @@ impl Render for AppShell {
                     .child(hotbar::render(self, cx).w(px(48.)).h_full().flex_shrink_0())
                     // `min_w_0`: otherwise the split is at least as wide as its
                     // content (e.g. all table columns) and runs off the window.
-                    .child(if self.contexts_view_shown() {
+                    .child(if self.contexts_view_shown(cx) {
                         div().flex_1().min_w_0().h_full().child(right_column)
                     } else {
                         div().flex_1().min_w_0().h_full().child(

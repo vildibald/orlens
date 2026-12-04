@@ -35,6 +35,11 @@ impl Store {
         self.root.join(PASTED)
     }
 
+    /// Folder holding each context tab's state and fetched kubeconfigs.
+    pub fn tabs_dir(&self) -> PathBuf {
+        self.root.join("tabs")
+    }
+
     /// Remembered file and folder sources; empty if none were saved or the
     /// list cannot be read.
     pub fn read_sources(&self) -> Vec<Source> {

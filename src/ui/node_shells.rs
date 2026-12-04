@@ -22,7 +22,7 @@ use crate::backend::node_command;
 use crate::settings::{AppSettings, NodeShellCommand, NodeShellPod, NodeShellSettings};
 
 /// The built-in pod's name in lists and menus; no custom pod may take it.
-pub const BUILTIN: &str = "Built-in";
+pub const BUILTIN: &str = crate::settings::BUILTIN_NAME;
 
 /// A pod or command a node shell can start.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,8 +42,17 @@ impl From<Option<String>> for NodeShellChoice {
 /// custom pods, then the commands; each with its label and whether it is
 /// the default.
 pub fn choices(cx: &App) -> Vec<(NodeShellChoice, SharedString, bool)> {
+    choices_for(None, cx)
+}
+
+/// [`choices`] on a context whose tab picks `tab_default`, which is then
+/// the default if listed.
+pub fn choices_for(
+    tab_default: Option<&str>,
+    cx: &App,
+) -> Vec<(NodeShellChoice, SharedString, bool)> {
     let shells = &AppSettings::get(cx).node_shell;
-    let default = shells.default_name();
+    let default = shells.default_name_for(tab_default);
     let names = shells
         .pods
         .iter()
@@ -69,7 +78,10 @@ pub fn menu_items(
     cx: &App,
 ) -> PopupMenu {
     let mut menu = menu.label("Start the shell with");
-    for (choice, label, default) in choices(cx) {
+    let tab_default = shell
+        .upgrade()
+        .and_then(|s| s.read(cx).active_tab_node_shell(cx));
+    for (choice, label, default) in choices_for(tab_default.as_deref(), cx) {
         let pick = pick.clone();
         menu = menu.item(
             PopupMenuItem::new(label)

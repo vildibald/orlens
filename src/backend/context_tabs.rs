@@ -1,0 +1,452 @@
+//! Tabs of the contexts window filled by commands of the user's: a list
+//! command prints the tab's items, a fetch command hands out a kubeconfig
+//! for one. What was listed and fetched is kept per tab under
+//! `~/.orlens/tabs/<tab>/`, so contexts (and pins) survive a restart
+//! without fetching again.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use anyhow::{Context as _, Result, bail};
+use kube::config::Kubeconfig;
+use tokio::io::AsyncReadExt as _;
+
+use super::kubeconfig::{self, TabSource, TabSourceKind};
+use super::kubeconfig_store::write_atomic;
+use super::node_command;
+use crate::settings::ContextTab;
+
+/// Longest a list or fetch command may run.
+const TIMEOUT: Duration = Duration::from_secs(120);
+
+/// What tab commands can use: `{name}` in the fetch command (the item),
+/// `{tab}` in both.
+pub const PLACEHOLDERS: &[(&str, &str)] = &[
+    ("name", "The item to fetch (fetch command only)"),
+    ("tab", "The tab's name"),
+];
+
+/// How tab commands are run and read, for help text.
+pub const CONTRACT: &str = "Both run on this machine with /bin/sh -c, values shell-quoted. \
+     The list command prints one item per line (blank lines and # comments are skipped). \
+     The fetch command prints the path of a kubeconfig file (its last line), or \
+     kubeconfig YAML. Fetched names are scoped to the item: users and clusters become \
+     item/name; a context keeps its name if it contains the item, else becomes the \
+     item (or item/name when there are several).";
+
+/// A command tab's items and the kubeconfig fetched for each.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TabState {
+    /// As the list command last printed them.
+    pub items: Vec<String>,
+    pub fetched: BTreeMap<String, PathBuf>,
+}
+
+impl TabState {
+    fn parse(text: &str) -> Self {
+        let mut s = Self::default();
+        for line in text.lines() {
+            let mut cols = line.splitn(3, '\t');
+            match (cols.next(), cols.next(), cols.next()) {
+                (Some("item"), Some(item), None) if !item.is_empty() => {
+                    s.items.push(item.to_owned());
+                }
+                (Some("fetched"), Some(item), Some(path)) if !item.is_empty() => {
+                    s.fetched.insert(item.to_owned(), PathBuf::from(path));
+                }
+                _ => {}
+            }
+        }
+        s
+    }
+
+    fn format(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::from("# orlens context tab: listed items and fetched kubeconfigs\n");
+        for i in &self.items {
+            let _ = writeln!(out, "item\t{i}");
+        }
+        for (i, p) in &self.fetched {
+            let _ = writeln!(out, "fetched\t{i}\t{}", p.display());
+        }
+        out
+    }
+}
+
+/// Where tab `name`'s state lives under `tabs_dir`: its name with
+/// anything but letters, digits, `.`, `-` and `_` made `_`.
+pub fn tab_dir(tabs_dir: &Path, name: &str) -> PathBuf {
+    let safe: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "._-".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    tabs_dir.join(if safe.starts_with('.') || safe.is_empty() {
+        format!("_{safe}")
+    } else {
+        safe
+    })
+}
+
+/// Tab `name`'s saved state; empty if there is none.
+pub fn read_state(tabs_dir: &Path, name: &str) -> TabState {
+    std::fs::read_to_string(tab_dir(tabs_dir, name).join("state"))
+        .map_or_default(|t| TabState::parse(&t))
+}
+
+/// Save tab `name`'s state.
+///
+/// # Errors
+/// If it cannot be written.
+pub fn write_state(tabs_dir: &Path, name: &str, state: &TabState) -> Result<()> {
+    write_atomic(&tab_dir(tabs_dir, name), "state", state.format().as_bytes())
+}
+
+/// The sources `tabs` add: each folder tab's folder, and each command
+/// tab's fetched kubeconfigs (`states` by tab name).
+pub fn sources(tabs: &[ContextTab], states: &BTreeMap<String, TabState>) -> Vec<TabSource> {
+    let mut out = Vec::new();
+    for t in tabs {
+        if let Some(dir) = t.folder_path() {
+            out.push(TabSource {
+                tab: t.name.clone(),
+                kind: TabSourceKind::Folder(dir),
+            });
+        } else if let Some(state) = states.get(&t.name) {
+            out.extend(state.fetched.iter().map(|(item, path)| TabSource {
+                tab: t.name.clone(),
+                kind: TabSourceKind::Fetched {
+                    item: item.clone(),
+                    path: path.clone(),
+                },
+            }));
+        }
+    }
+    out
+}
+
+/// Check a tab's commands: the list command may use `{tab}`, the fetch
+/// command `{name}` and `{tab}`.
+///
+/// # Errors
+/// Saying what is wrong.
+pub fn validate(list: &str, fetch: &str) -> Result<()> {
+    node_command::validate_with(list, &["tab"]).context("list command")?;
+    node_command::validate_with(fetch, &["name", "tab"]).context("fetch command")?;
+    Ok(())
+}
+
+/// Run tab `tab`'s list command: its items, in order, without duplicates.
+///
+/// # Errors
+/// If the tab has no list command, or it fails or times out.
+pub async fn list(tab: &ContextTab) -> Result<Vec<String>> {
+    let cmd = tab
+        .list_command
+        .as_deref()
+        .with_context(|| format!("tab {} has no list command", tab.name))?;
+    let line = node_command::expand_with(cmd, &["tab"], |_| Some(tab.name.as_str()))?;
+    let out = run(&line).await.context("list command")?;
+    let mut items: Vec<String> = Vec::new();
+    for item in out.lines().map(str::trim) {
+        if !item.is_empty() && !item.starts_with('#') && !items.iter().any(|i| i == item) {
+            items.push(item.to_owned());
+        }
+    }
+    Ok(items)
+}
+
+/// Run tab `tab`'s fetch command for `item`: the kubeconfig it printed
+/// the path of, or the YAML it printed, saved owner-only under `tab_dir`.
+///
+/// # Errors
+/// If the tab has no fetch command, it fails or times out, or it printed
+/// neither an existing file nor a kubeconfig with contexts.
+pub async fn fetch(tab: &ContextTab, item: &str, tab_dir: &Path) -> Result<PathBuf> {
+    let cmd = tab
+        .fetch_command
+        .as_deref()
+        .with_context(|| format!("tab {} has no fetch command", tab.name))?;
+    let line = node_command::expand_with(cmd, &["name", "tab"], |n| match n {
+        "name" => Some(item),
+        _ => Some(tab.name.as_str()),
+    })?;
+    let out = run(&line)
+        .await
+        .with_context(|| format!("fetching {item}"))?;
+    if let Some(last) = out.lines().map(str::trim).rfind(|l| !l.is_empty()) {
+        let path = expand_home(last);
+        if path.is_file() {
+            return Ok(path);
+        }
+    }
+    let kc = Kubeconfig::from_yaml(&out)
+        .ok()
+        .filter(|k| !k.contexts.is_empty());
+    if kc.is_none() {
+        bail!("fetching {item}: printed neither a kubeconfig file nor kubeconfig YAML");
+    }
+    let dir = tab_dir.to_owned();
+    let name = format!("{}.yaml", tab_dir_name(item));
+    tokio::task::spawn_blocking(move || {
+        write_atomic(&dir, &name, out.as_bytes())?;
+        Ok(dir.join(name))
+    })
+    .await
+    .context("kubeconfig writer panicked")?
+}
+
+/// `item` as a file name.
+fn tab_dir_name(item: &str) -> String {
+    tab_dir(Path::new(""), item).display().to_string()
+}
+
+/// The context to open after fetching `path` for `item`: its current
+/// context (else its first), as orlens names it.
+pub fn context_to_open(path: &Path, item: &str) -> Option<String> {
+    let kc = kubeconfig::scope_kubeconfig(Kubeconfig::read_from(path).ok()?, item);
+    kc.current_context
+        .filter(|c| kc.contexts.iter().any(|n| &n.name == c))
+        .or_else(|| kc.contexts.first().map(|c| c.name.clone()))
+}
+
+/// `p` with a leading `~/` made the home folder.
+fn expand_home(p: &str) -> PathBuf {
+    match (p.strip_prefix("~/"), std::env::var_os("HOME")) {
+        (Some(rest), Some(home)) if !home.is_empty() => PathBuf::from(home).join(rest),
+        _ => PathBuf::from(p),
+    }
+}
+
+/// Run `line` with `/bin/sh -c`: its standard output.
+///
+/// # Errors
+/// If it cannot start, exits unsuccessfully (with its last line of
+/// standard error), or runs longer than [`TIMEOUT`].
+async fn run(line: &str) -> Result<String> {
+    let path = std::env::join_paths(kubeconfig::search_path())
+        .unwrap_or_else(|_| std::env::var_os("PATH").unwrap_or_default());
+    let mut child = tokio::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(line)
+        .env("PATH", path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .context("starting /bin/sh")?;
+    let (mut out, mut err) = (child.stdout.take(), child.stderr.take());
+    let work = async {
+        let (mut o, mut e) = (Vec::new(), Vec::new());
+        let read_out = async {
+            if let Some(s) = out.as_mut() {
+                let _ = s.read_to_end(&mut o).await;
+            }
+        };
+        let read_err = async {
+            if let Some(s) = err.as_mut() {
+                let _ = s.read_to_end(&mut e).await;
+            }
+        };
+        tokio::join!(read_out, read_err);
+        let status = child.wait().await;
+        (status, o, e)
+    };
+    let Ok((status, out, err)) = tokio::time::timeout(TIMEOUT, work).await else {
+        bail!("timed out after {}s", TIMEOUT.as_secs());
+    };
+    let status = status.context("waiting for the command")?;
+    if !status.success() {
+        let err = String::from_utf8_lossy(&err);
+        let why = err.lines().map(str::trim).rfind(|l| !l.is_empty());
+        match why {
+            Some(why) => bail!("{status}: {why}"),
+            None => bail!("{status}"),
+        }
+    }
+    String::from_utf8(out).context("the command printed invalid UTF-8")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tab(list: &str, fetch: &str) -> ContextTab {
+        ContextTab {
+            name: "team a".into(),
+            list_command: Some(list.into()),
+            fetch_command: Some(fetch.into()),
+            ..ContextTab::default()
+        }
+    }
+
+    fn tmp_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("orlens-context-tabs-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    const KC: &str = "apiVersion: v1\nkind: Config\ncurrent-context: c\nclusters:\n- name: k\n  cluster: { server: https://k.example }\nusers:\n- name: u\n  user: { token: t }\ncontexts:\n- name: c\n  context: { cluster: k, user: u }\n";
+
+    #[tokio::test]
+    async fn list_skips_blanks_comments_and_repeats() {
+        let t = tab(
+            "printf '# items of %s\\n\\none\\n two \\none\\n' {tab}",
+            "true",
+        );
+        assert_eq!(list(&t).await.unwrap(), ["one", "two"]);
+    }
+
+    #[tokio::test]
+    async fn failures_say_why() {
+        let t = tab("echo partial; echo 'no such region' >&2; exit 3", "true");
+        let e = format!("{:#}", list(&t).await.unwrap_err());
+        assert!(e.contains("no such region"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn fetch_takes_a_path_or_yaml() {
+        let dir = tmp_dir("fetch");
+        let file = dir.join("given.kubeconfig");
+        std::fs::write(&file, KC).unwrap();
+        let by_path = tab("true", &format!("echo noise; echo {}", file.display()));
+        assert_eq!(fetch(&by_path, "x", &dir).await.unwrap(), file);
+
+        let by_yaml = tab("true", &format!("printf '%s' '{KC}'"));
+        let saved = fetch(&by_yaml, "prod/api", &dir).await.unwrap();
+        assert_eq!(saved, dir.join("prod_api.yaml"));
+        assert_eq!(std::fs::read_to_string(&saved).unwrap(), KC);
+        assert_eq!(
+            context_to_open(&saved, "prod-api").as_deref(),
+            Some("prod-api")
+        );
+
+        let neither = tab("true", "echo {name}");
+        assert!(fetch(&neither, "x", &dir).await.is_err());
+    }
+
+    #[test]
+    fn state_round_trips_and_names_are_safe() {
+        let dir = tmp_dir("state");
+        let mut s = TabState {
+            items: vec!["a".into(), "b c".into()],
+            ..TabState::default()
+        };
+        s.fetched.insert("a".into(), "/x/a.kubeconfig".into());
+        write_state(&dir, "../team", &s).unwrap();
+        assert_eq!(read_state(&dir, "../team"), s);
+        assert_eq!(tab_dir(&dir, "../team"), dir.join("_.._team"));
+        assert_eq!(read_state(&dir, "other"), TabState::default());
+    }
+
+    #[test]
+    fn sources_follow_the_tabs() {
+        let folder = ContextTab {
+            name: "f".into(),
+            folder: Some("/kube".into()),
+            ..ContextTab::default()
+        };
+        let cmd = tab("l", "f {name}");
+        let mut states = BTreeMap::new();
+        let mut s = TabState::default();
+        s.fetched.insert("one".into(), "/x/one".into());
+        states.insert(cmd.name.clone(), s);
+        let got = sources(&[folder, cmd], &states);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].kind, TabSourceKind::Folder("/kube".into()));
+        assert_eq!(
+            got[1].kind,
+            TabSourceKind::Fetched {
+                item: "one".into(),
+                path: "/x/one".into()
+            }
+        );
+    }
+
+    #[test]
+    fn commands_are_checked() {
+        assert!(validate("tool list {tab}", "tool fetch {name}").is_ok());
+        assert!(validate("tool list {name}", "tool fetch {name}").is_err());
+        assert!(validate("tool list", "").is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pool_lists_fetches_and_scopes_tab_contexts() {
+        use crate::backend::ClientPool;
+        let dir = tmp_dir("pool");
+        // A tool that keeps one kubeconfig per item in its own folder.
+        let tool = dir.join("tool");
+        std::fs::create_dir_all(&tool).unwrap();
+        for item in ["east-api", "east-reg"] {
+            std::fs::write(tool.join(format!("{item}.kubeconfig")), KC).unwrap();
+        }
+        let tab = ContextTab {
+            name: format!("team-{}", std::process::id()),
+            list_command: Some("printf 'east-api\\neast-reg\\n'".into()),
+            fetch_command: Some(format!("echo {}/{{name}}.kubeconfig", tool.display())),
+            node_shell: Some("ssh".into()),
+            ..ContextTab::default()
+        };
+        let pool = ClientPool::isolated();
+        let summary = pool.set_tabs(vec![tab.clone()]).await.unwrap();
+        assert_eq!(summary.contexts.len(), 0);
+        let items = pool.tab_items(tab.name.clone(), true).await.unwrap();
+        assert_eq!(items, ["east-api", "east-reg"]);
+        assert_eq!(
+            pool.tab_items(tab.name.clone(), false).await.unwrap(),
+            items
+        );
+
+        let (_, open) = pool
+            .fetch_tab_item(tab.name.clone(), "east-api".into())
+            .await
+            .unwrap();
+        assert_eq!(open.as_deref(), Some("east-api"));
+        let (summary, _) = pool
+            .fetch_tab_item(tab.name.clone(), "east-reg".into())
+            .await
+            .unwrap();
+        let names: Vec<_> = summary.contexts.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["east-api", "east-reg"]);
+        let origin = summary.contexts[0].tab.clone().unwrap();
+        assert_eq!(origin.tab, tab.name);
+        assert_eq!(origin.item.as_deref(), Some("east-api"));
+        // The context's file is the tool's, so commands can find files
+        // kept next to it.
+        let file = pool.context_file("east-api".into()).await.unwrap();
+        assert_eq!(file.path, Some(tool.join("east-api.kubeconfig")));
+        // Just fetched: connecting does not fetch again.
+        assert!(pool.refetch_for("east-api".into()).await.unwrap().is_none());
+        // Tab contexts are not deleted one by one.
+        assert!(pool.delete_context("east-api".into()).await.is_err());
+
+        // The whole tab fetches again; an item that fails is reported and
+        // keeps its last kubeconfig.
+        let (summary, failed) = pool.refetch_tab(tab.name.clone()).await.unwrap();
+        assert_eq!(failed.len(), 0);
+        assert_eq!(summary.contexts.len(), 2);
+        std::fs::remove_file(tool.join("east-reg.kubeconfig")).unwrap();
+        let mut broken = tab.clone();
+        broken.fetch_command = Some(format!(
+            "test -e {0}/{{name}}.kubeconfig && echo {0}/{{name}}.kubeconfig",
+            tool.display()
+        ));
+        pool.set_tabs(vec![broken]).await.unwrap();
+        let (_, failed) = pool.refetch_tab(tab.name.clone()).await.unwrap();
+        let failed: Vec<_> = failed.iter().map(|(item, _)| item.as_str()).collect();
+        assert_eq!(failed, ["east-reg"]);
+
+        // Gone from settings, its contexts go too.
+        assert_eq!(pool.set_tabs(Vec::new()).await.unwrap().contexts.len(), 0);
+    }
+}

@@ -219,17 +219,34 @@ pub fn context_menu_items(
         }
         None => menu,
     };
-    let (weak, name) = (shell.clone(), context.to_owned());
-    let menu = menu
-        .separator()
-        .item(
-            PopupMenuItem::new("Edit kubeconfig file").on_click(move |_, window, cx| {
-                weak.update(cx, |_, cx| {
-                    AppShell::with_kubeconfig(&name, KubeconfigUse::Edit, window, cx);
-                })
-                .ok();
-            }),
-        );
+    // From a tab: fetched kubeconfigs are fetched again, not edited (orlens
+    // renames their contexts); tab contexts are not deleted one by one.
+    let origin = shell
+        .upgrade()
+        .and_then(|s| s.read(cx).context_info(context)?.tab.clone());
+    let menu = menu.separator();
+    let menu = match &origin {
+        Some(o) if o.item.is_some() => {
+            let (weak, name) = (shell.clone(), context.to_owned());
+            menu.item(PopupMenuItem::new("Fetch kubeconfig again").on_click(
+                move |_, window, cx| {
+                    weak.update(cx, |this, cx| this.refetch_context(&name, window, cx))
+                        .ok();
+                },
+            ))
+        }
+        _ => {
+            let (weak, name) = (shell.clone(), context.to_owned());
+            menu.item(
+                PopupMenuItem::new("Edit kubeconfig file").on_click(move |_, window, cx| {
+                    weak.update(cx, |_, cx| {
+                        AppShell::with_kubeconfig(&name, KubeconfigUse::Edit, window, cx);
+                    })
+                    .ok();
+                }),
+            )
+        }
+    };
     let (weak, name) = (shell.clone(), context.to_owned());
     let menu = menu.item(
         PopupMenuItem::new("Copy kubeconfig").on_click(move |_, window, cx| {
@@ -239,6 +256,9 @@ pub fn context_menu_items(
             .ok();
         }),
     );
+    if let Some(o) = origin {
+        return menu.separator().label(format!("From the {} tab", o.tab));
+    }
     let (weak, name) = (shell.clone(), SharedString::from(context.to_owned()));
     menu.separator().item(
         PopupMenuItem::new("Delete context…").on_click(move |_, window, cx| {

@@ -1022,9 +1022,10 @@ impl AppShell {
         if guard::refuse(&context, window, cx) {
             return;
         }
+        let tab_default = self.active_tab_node_shell(cx);
         let shells = &AppSettings::get(cx).node_shell;
         let chosen = match pod {
-            None => shells.default_shell(),
+            None => shells.default_shell_for(tab_default.as_deref()),
             Some(NodeShellChoice::Builtin) => NodeShellKind::Builtin,
             Some(NodeShellChoice::Custom(name)) => shells.shell(Some(&name)),
         };

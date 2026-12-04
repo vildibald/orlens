@@ -64,6 +64,67 @@ pub struct Settings {
     /// and which one Shell uses.
     #[serde(skip_serializing_if = "NodeShellSettings::is_empty")]
     pub node_shell: NodeShellSettings,
+    /// Tabs of the contexts window besides "Kubeconfigs", each filled from
+    /// a folder or by commands.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub context_tabs: Vec<ContextTab>,
+}
+
+/// A tab of the contexts window: its contexts come from `folder`, or from
+/// the items `list_command` prints, each fetched with `fetch_command`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ContextTab {
+    pub name: String,
+    /// A folder of kubeconfigs (`~` is the home folder).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    /// Prints one item per line; blank lines and `#` comments are skipped.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub list_command: Option<String>,
+    /// Prints a kubeconfig's path (its last line), or kubeconfig YAML, for
+    /// item `{name}`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fetch_command: Option<String>,
+    /// Fetch again each time one of the tab's contexts is opened, e.g. to
+    /// renew short-lived credentials.
+    pub fetch_on_connect: bool,
+    /// The node shell (pod or command name) Shell starts on this tab's
+    /// contexts; the global default if unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node_shell: Option<String>,
+}
+
+impl Default for ContextTab {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            folder: None,
+            list_command: None,
+            fetch_command: None,
+            fetch_on_connect: true,
+            node_shell: None,
+        }
+    }
+}
+
+impl ContextTab {
+    /// Whether the tab is filled by commands (else from a folder).
+    pub const fn is_command(&self) -> bool {
+        self.folder.is_none()
+    }
+
+    /// The folder, with a leading `~` made the home folder.
+    pub fn folder_path(&self) -> Option<std::path::PathBuf> {
+        let f = self.folder.as_deref()?.trim();
+        let home = std::env::var_os("HOME").filter(|h| !h.is_empty());
+        Some(match (f.strip_prefix('~'), home) {
+            (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with('/') => {
+                std::path::PathBuf::from(home).join(rest.trim_start_matches('/'))
+            }
+            _ => std::path::PathBuf::from(f),
+        })
+    }
 }
 
 /// The user's node-shell pods and commands, and the one a node's Shell
@@ -89,6 +150,10 @@ pub struct NodeShellCommand {
     pub name: String,
     pub command: String,
 }
+
+/// The built-in node-shell pod's name in settings: a tab's `node_shell`
+/// may pick it over a global default.
+pub const BUILTIN_NAME: &str = "Built-in";
 
 /// What a node shell of the user's settings starts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -139,13 +204,31 @@ impl NodeShellSettings {
         self.shell(self.default.as_deref())
     }
 
+    /// The pod or command Shell starts on a context of a tab whose default
+    /// is `tab_default`: that one if listed, else [`Self::default_shell`].
+    pub fn default_shell_for(&self, tab_default: Option<&str>) -> NodeShellKind<'_> {
+        match self.shell(tab_default) {
+            NodeShellKind::Builtin if tab_default != Some(BUILTIN_NAME) => self.default_shell(),
+            k => k,
+        }
+    }
+
     /// The name of the pod or command Shell starts; `None` for the
     /// built-in pod.
     pub fn default_name(&self) -> Option<&str> {
-        match self.default_shell() {
+        Self::name_of(self.default_shell())
+    }
+
+    /// [`Self::default_name`] on a tab whose default is `tab_default`.
+    pub fn default_name_for(&self, tab_default: Option<&str>) -> Option<&str> {
+        Self::name_of(self.default_shell_for(tab_default))
+    }
+
+    const fn name_of(k: NodeShellKind<'_>) -> Option<&str> {
+        match k {
             NodeShellKind::Builtin => None,
-            NodeShellKind::Pod(p) => Some(&p.name),
-            NodeShellKind::Command(c) => Some(&c.name),
+            NodeShellKind::Pod(p) => Some(p.name.as_str()),
+            NodeShellKind::Command(c) => Some(c.name.as_str()),
         }
     }
 }
@@ -273,6 +356,7 @@ impl Default for Settings {
             overview: OverviewSettings::default(),
             prometheus: BTreeMap::new(),
             node_shell: NodeShellSettings::default(),
+            context_tabs: Vec::new(),
         }
     }
 }
@@ -599,6 +683,17 @@ impl AppSettings {
         Self::save_reporting(cx)
     }
 
+    /// Replace the context tabs, and save at once.
+    ///
+    /// # Errors
+    /// As for [`Self::set_read_only`].
+    pub fn set_context_tabs(cx: &mut App, tabs: Vec<ContextTab>) -> Result<()> {
+        if !Self::set(cx, |s| s.context_tabs = tabs) {
+            return Ok(());
+        }
+        Self::save_reporting(cx)
+    }
+
     /// Save after a change the user should hear about if it is lost.
     fn save_reporting(cx: &App) -> Result<()> {
         let this = cx.global::<Self>();
@@ -741,6 +836,41 @@ mod tests {
             NodeShellKind::Pod(&s.node_shell.pods[0])
         );
         assert_eq!(s.node_shell.shell(None), NodeShellKind::Builtin);
+        // A tab's own default wins; the built-in pod can be picked over the
+        // global default; unknown names fall back to the global default.
+        assert_eq!(s.node_shell.default_name_for(Some("a")), Some("a"));
+        assert_eq!(s.node_shell.default_name_for(Some(BUILTIN_NAME)), None);
+        assert_eq!(s.node_shell.default_name_for(Some("gone")), Some("ssh"));
+        assert_eq!(s.node_shell.default_name_for(None), Some("ssh"));
+    }
+
+    #[test]
+    fn context_tabs_round_trip() {
+        let mut s = Settings::default();
+        assert!(!s.to_toml().unwrap().contains("context_tabs"));
+        s.context_tabs = vec![
+            ContextTab {
+                name: "team".into(),
+                list_command: Some("tool list".into()),
+                fetch_command: Some("tool fetch {name}".into()),
+                node_shell: Some("ssh".into()),
+                ..ContextTab::default()
+            },
+            ContextTab {
+                name: "local".into(),
+                folder: Some("~/kube".into()),
+                fetch_on_connect: false,
+                ..ContextTab::default()
+            },
+        ];
+        let text = s.to_toml().unwrap();
+        assert_eq!(Settings::parse(&text).unwrap(), s);
+        // Omitted, fetch_on_connect is on.
+        let parsed =
+            Settings::parse("[[context_tabs]]\nname = \"x\"\nlist_command = \"l\"\n").unwrap();
+        assert!(parsed.context_tabs[0].fetch_on_connect);
+        assert!(parsed.context_tabs[0].is_command());
+        assert!(!s.context_tabs[1].is_command());
     }
 
     #[test]

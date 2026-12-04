@@ -143,12 +143,24 @@ fn pieces(command: &str) -> Vec<Piece<'_>> {
 /// # Errors
 /// Saying what is wrong.
 pub fn validate(command: &str) -> Result<()> {
+    validate_with(command, &names())
+}
+
+fn names() -> Vec<&'static str> {
+    PLACEHOLDERS.iter().map(|p| p.name).collect()
+}
+
+/// [`validate`] for a command whose placeholders are `known`.
+///
+/// # Errors
+/// Saying what is wrong.
+pub fn validate_with(command: &str, known: &[&str]) -> Result<()> {
     if command.trim().is_empty() {
         bail!("the command is empty");
     }
     for p in pieces(command) {
         if let Piece::Var(name) = p
-            && !PLACEHOLDERS.iter().any(|k| k.name == name)
+            && !known.contains(&name)
         {
             bail!("{{{name}}} is not a placeholder");
         }
@@ -161,12 +173,25 @@ pub fn validate(command: &str) -> Result<()> {
 /// # Errors
 /// As for [`validate`].
 pub fn expand(command: &str, vars: &NodeCommandVars) -> Result<String> {
-    validate(command)?;
+    expand_with(command, &names(), |n| vars.get(n))
+}
+
+/// `command` with each placeholder in `known` replaced by `value(name)`
+/// (empty if `None`), shell-quoted.
+///
+/// # Errors
+/// As for [`validate_with`].
+pub fn expand_with<'a>(
+    command: &str,
+    known: &[&str],
+    value: impl Fn(&str) -> Option<&'a str>,
+) -> Result<String> {
+    validate_with(command, known)?;
     let mut out = String::with_capacity(command.len());
     for p in pieces(command) {
         match p {
             Piece::Text(t) => out.push_str(t),
-            Piece::Var(name) => out.push_str(&quote(vars.get(name).unwrap_or_default())),
+            Piece::Var(name) => out.push_str(&quote(value(name).unwrap_or_default())),
         }
     }
     Ok(out)
