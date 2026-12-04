@@ -19,15 +19,21 @@ Unlike Electron-based tools, orlens never keeps full API objects in memory. Watc
 - **Overview pages** for workloads and the whole cluster, with warning events and usage history.
 - Demo mode: `ORLENS_DEMO_PODS=10000 ORLENS_FPS=1 cargo run --release` drives the UI without a cluster.
 
-## Install with Homebrew
+## Install
 
-macOS (Apple Silicon):
+### Homebrew (macOS, Apple Silicon)
 
 ```sh
 brew install --cask vildibald/tap/orlens
 brew upgrade --cask orlens
 brew uninstall --cask --zap orlens
 ```
+
+### Release downloads
+
+[GitHub releases](https://github.com/vildibald/orlens/releases) carry a macOS `.dmg` (Apple Silicon), and a Linux x86_64 tarball and AppImage. The app is not notarized: after copying it from the `.dmg`, clear the download quarantine once with `xattr -dr com.apple.quarantine /Applications/orlens.app`. The Homebrew cask does this for you. Extract the Linux tarball into `~/.local` with `tar -xzf orlens-*-linux-*.tar.gz --strip-components=1 -C ~/.local`.
+
+To build from source instead, see below.
 
 ## Building
 
