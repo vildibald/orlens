@@ -2,8 +2,9 @@
 //! folders or YAML the user loads) and exec-plugin
 //! preparation for GUI launches, where `PATH` is often minimal.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
+use std::hash::{Hash as _, Hasher as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
@@ -11,6 +12,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
 use kube::config::{ExecConfig, Kubeconfig, KubeconfigError};
+
+use super::trust::{self, Gates, Origin, SourceRef};
 
 /// What the UI needs to know about one kubeconfig context.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -32,6 +35,8 @@ pub struct LoadedKubeconfig {
     pub current: Option<String>,
     /// Sources that could not be loaded and were skipped.
     pub warnings: Vec<String>,
+    /// Users whose auth runs a program, with where each was defined.
+    pub gates: Gates,
 }
 
 /// A kubeconfig the user loaded on top of the default one.
@@ -94,9 +99,16 @@ fn assemble(
             .or_else(|| kc.contexts.first().map(|n| n.name.clone()))
     });
     let mut raw = default.unwrap_or_default();
+    let (mut gates, mut seen) = (Gates::new(), HashSet::new());
+    trust::note(&mut gates, &mut seen, &raw, &Origin::Default);
     for src in extra {
-        match read_source(src).and_then(|kc| merge(&raw, kc, src)) {
-            Ok(merged) => raw = merged,
+        match read_parts(src).and_then(|(kc, parts)| Ok((merge(&raw, kc, src)?, parts))) {
+            Ok((merged, parts)) => {
+                raw = merged;
+                for (kc, origin) in &parts {
+                    trust::note(&mut gates, &mut seen, kc, origin);
+                }
+            }
             // A folder that is gone or empty (e.g. a synced ~/.kube without
             // a config yet) just adds nothing.
             Err(e) if is_empty_folder(&e) => {}
@@ -104,16 +116,27 @@ fn assemble(
         }
     }
     // The store folder may be missing or empty; its files are not reported.
-    if let Some(kc) = pasted_dir.and_then(|d| read_folder(d).ok()) {
-        raw = merge(&raw, kc, &Source::Folder(PathBuf::new())).unwrap_or(raw);
+    if let Some((kc, files)) = pasted_dir.and_then(|d| read_folder_parts(d).ok())
+        && let Ok(merged) = merge(&raw, kc, &Source::Folder(PathBuf::new()))
+    {
+        raw = merged;
+        for (file, kc) in &files {
+            let origin = Origin::File {
+                file: file.clone(),
+                source: SourceRef::Pasted(file.clone()),
+            };
+            trust::note(&mut gates, &mut seen, kc, &origin);
+        }
     }
     let contexts = context_infos(&raw);
     prepare_exec(&mut raw, search_path());
+    trust::resolve(&mut gates, &raw);
     LoadedKubeconfig {
         raw,
         contexts,
         current,
         warnings,
+        gates,
     }
 }
 
@@ -139,14 +162,49 @@ impl Source {
 /// # Errors
 /// If the source cannot be read or parsed, or has no contexts.
 pub fn read_source(src: &Source) -> Result<Kubeconfig> {
-    let res = match src {
-        Source::File(p) => Kubeconfig::read_from(p).map_err(Into::into),
-        Source::Raw(text) => Kubeconfig::from_yaml(text).map_err(Into::into),
-        Source::Folder(dir) => read_folder(dir),
+    read_parts(src).map(|(kc, _)| kc)
+}
+
+/// Kubeconfigs read from one source and where each came from.
+type Parts = Vec<(Kubeconfig, Origin)>;
+
+/// [`read_source`], with the kubeconfig each of its files contributed.
+fn read_parts(src: &Source) -> Result<(Kubeconfig, Parts)> {
+    let file = |p: &PathBuf| Origin::File {
+        file: p.clone(),
+        source: SourceRef::File(p.clone()),
     };
-    let kc = res.with_context(|| src.describe())?;
+    let res: Result<(Kubeconfig, Parts)> = match src {
+        Source::File(p) => Kubeconfig::read_from(p)
+            .map(|kc| (kc.clone(), vec![(kc, file(p))]))
+            .map_err(Into::into),
+        Source::Raw(text) => Kubeconfig::from_yaml(text)
+            .map(|kc| (kc.clone(), vec![(kc, Origin::Raw { hash: hash(text) })]))
+            .map_err(Into::into),
+        Source::Folder(dir) => read_folder_parts(dir).map(|(kc, files)| {
+            let parts = files
+                .into_iter()
+                .map(|(f, kc)| {
+                    let origin = Origin::File {
+                        file: f,
+                        source: SourceRef::Folder(dir.clone()),
+                    };
+                    (kc, origin)
+                })
+                .collect();
+            (kc, parts)
+        }),
+    };
+    let (kc, parts) = res.with_context(|| src.describe())?;
     anyhow::ensure!(!kc.contexts.is_empty(), "no contexts in {}", src.describe());
-    Ok(kc)
+    Ok((kc, parts))
+}
+
+/// Identifies pasted text within this run.
+fn hash(text: &str) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    h.finish()
 }
 
 /// Regular, non-hidden files directly in `dir`, sorted by name.
@@ -194,26 +252,36 @@ fn is_not_found(e: &(dyn std::error::Error + 'static)) -> bool {
 }
 
 /// Merge every parseable kubeconfig directly in `dir`, in file-name order.
-/// Hidden files and files that are not kubeconfigs are skipped.
-fn read_folder(dir: &Path) -> Result<Kubeconfig> {
+/// Hidden files and files that are not kubeconfigs are skipped. Returns the
+/// merged kubeconfig and each file that went into it.
+fn read_folder_parts(dir: &Path) -> Result<(Kubeconfig, Vec<(PathBuf, Kubeconfig)>)> {
     let files = match folder_files(dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(EmptyFolder.into()),
         res => res?,
     };
     let mut merged: Option<Kubeconfig> = None;
-    for kc in files
+    let mut parts = Vec::new();
+    for (f, kc) in files
         .iter()
-        .filter_map(|f| Kubeconfig::read_from(f).ok())
-        .filter(|kc| !kc.contexts.is_empty())
+        .filter_map(|f| Kubeconfig::read_from(f).ok().map(|kc| (f, kc)))
+        .filter(|(_, kc)| !kc.contexts.is_empty())
     {
-        merged = Some(match merged {
-            None => kc,
+        let next = match &merged {
+            None => kc.clone(),
             // A file that does not merge (kind/apiVersion mismatch) is skipped too.
-            Some(m) => m.clone().merge(kc).unwrap_or(m),
-        });
+            Some(m) => match m.clone().merge(kc.clone()) {
+                Ok(n) => n,
+                Err(_) => continue,
+            },
+        };
+        merged = Some(next);
+        parts.push((f.clone(), kc));
     }
-    merged.ok_or_else(|| EmptyFolder.into())
+    merged
+        .map(|kc| (kc, parts))
+        .ok_or_else(|| EmptyFolder.into())
 }
+
 fn context_infos(kc: &Kubeconfig) -> Vec<ContextInfo> {
     kc.contexts
         .iter()
@@ -840,6 +908,50 @@ contexts:
             format!("{err:#}").contains("no kubeconfig files"),
             "{err:#}"
         );
+    }
+
+    #[test]
+    fn gates_record_the_file_each_user_came_from() {
+        let dir = tmp_dir("origins");
+        let kube = dir.join("kube");
+        std::fs::create_dir_all(&kube).unwrap();
+        let rename = |s: &str, n: &str| {
+            s.replace("name: a\n", &format!("name: {n}\n"))
+                .replace("name: ua\n", &format!("name: u{n}\n"))
+                .replace("user: ua,", &format!("user: u{n},"))
+        };
+        std::fs::write(kube.join("f.yaml"), rename(A, "f")).unwrap();
+        // Does not merge (kind mismatch): its user is not loaded at all.
+        std::fs::write(
+            kube.join("g.yaml"),
+            rename(A, "g").replace("kind: Config", "kind: Other"),
+        )
+        .unwrap();
+        let pasted = dir.join("pasted");
+        std::fs::create_dir_all(&pasted).unwrap();
+        // Reuses the default kubeconfig's user name: the default one wins.
+        std::fs::write(
+            pasted.join("p.yaml"),
+            rename(A, "p")
+                .replace("name: up\n", "name: ua\n")
+                .replace("user: up,", "user: ua,"),
+        )
+        .unwrap();
+        let loaded = assemble(
+            Kubeconfig::from_yaml(A),
+            &[Source::Folder(kube.clone())],
+            Some(&pasted),
+        );
+        assert_eq!(loaded.gates["ua"].origin, Origin::Default);
+        assert_eq!(
+            loaded.gates["uf"].origin,
+            Origin::File {
+                file: kube.join("f.yaml"),
+                source: SourceRef::Folder(kube.clone())
+            }
+        );
+        assert!(!loaded.gates.contains_key("ug"));
+        assert_eq!(loaded.gates.len(), 2);
     }
 
     #[test]

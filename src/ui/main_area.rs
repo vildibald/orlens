@@ -26,6 +26,7 @@ use super::{
 use crate::app::{ApiResources, AppShell, ConnState, Contexts};
 use crate::backend::discovery::API_NAV_PREFIX;
 use crate::backend::store::demo;
+use crate::backend::trust::{TrustRequest, TrustScope};
 use crate::ui::guard;
 
 pub const ALL_NAMESPACES: &str = "All namespaces";
@@ -97,6 +98,9 @@ pub fn render(shell: &AppShell, cx: &Context<AppShell>) -> Div {
             return island(cx)
                 .child(top_bar)
                 .child(placeholder(format!("Connecting to {name}…"), cx));
+        }
+        (Some(ConnState::NeedsTrust(req)), ResourceView::None) => {
+            return island(cx).child(top_bar).child(needs_trust(req, cx));
         }
         (Some(ConnState::WaitingForLogin(url)), ResourceView::None) => {
             return island(cx)
@@ -306,6 +310,109 @@ fn conn_error(shell: &AppShell, err: &str, cx: &Context<AppShell>) -> Div {
                 .label("Retry")
                 .on_click(cx.listener(|this, _, window, cx| this.retry(window, cx))),
         )
+}
+
+/// Asks whether the active context may run the auth program its
+/// kubeconfig names: what runs, from where, and for which issuer.
+fn needs_trust(req: &TrustRequest, cx: &Context<AppShell>) -> Div {
+    let t = tokens(cx);
+    let mono = |s: String| {
+        div()
+            .max_w(px(640.))
+            .font_family(t.font_mono)
+            .text_size(zpx(12.))
+            .child(s)
+    };
+    let env = req
+        .run
+        .env
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let name = SharedString::from(req.context.clone());
+    v_flex()
+        .flex_1()
+        .items_center()
+        .justify_center()
+        .gap_3()
+        .p_6()
+        .child(
+            div()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(format!("Run auth program for {}?", req.context)),
+        )
+        .child(
+            div()
+                .text_color(t.text_muted)
+                .child(format!("User {} in {} runs:", req.user, req.location)),
+        )
+        .child(mono(req.run.command_line()))
+        .when(!env.is_empty(), |d| {
+            d.child(mono(format!("env: {env}")).text_color(t.text_muted))
+        })
+        .when_some(req.run.issuer(), |d, issuer| {
+            let host = url_host(issuer).unwrap_or(issuer).to_owned();
+            d.child(
+                div()
+                    .text_color(t.text_muted)
+                    .child(format!("OIDC issuer: {host}")),
+            )
+        })
+        .when_some(req.run.client_id(), |d, id| {
+            d.child(
+                div()
+                    .text_color(t.text_muted)
+                    .child(format!("Client ID: {id}")),
+            )
+        })
+        .child(div().max_w(px(640.)).text_color(t.warning).child(
+            "This runs a program on your computer. Only trust kubeconfigs from people you trust.",
+        ))
+        .child(
+            h_flex()
+                .gap_2()
+                .child(
+                    Button::new("trust-connect")
+                        .small()
+                        .primary()
+                        .label("Trust and connect")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.trust_and_connect(TrustScope::Pin, window, cx);
+                        })),
+                )
+                .when_some(req.source_label.clone(), |d, label| {
+                    d.child(
+                        Button::new("trust-source")
+                            .small()
+                            .outline()
+                            .label(format!("Always trust {label}"))
+                            .tooltip(
+                                "Run auth programs from it without asking, \
+                                 also after it changes or gains files",
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.trust_and_connect(TrustScope::Source, window, cx);
+                            })),
+                    )
+                })
+                .child(
+                    Button::new("trust-cancel")
+                        .small()
+                        .outline()
+                        .label("Cancel")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.disconnect(&name, window, cx);
+                        })),
+                ),
+        )
+}
+
+/// The host of `url`, if it has one.
+fn url_host(url: &str) -> Option<&str> {
+    let rest = url.split_once("://")?.1;
+    let host = rest.split(['/', '?', '#']).next()?;
+    (!host.is_empty()).then_some(host)
 }
 
 /// Shown while the active context's exec plugin waits for an interactive

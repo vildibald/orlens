@@ -25,6 +25,7 @@ use k8s_openapi::api::core::v1::Node;
 use crate::app::{AppShell, ConnState};
 use crate::backend::kubeconfig::Source;
 use crate::backend::testutil as cluster;
+use crate::backend::trust::TrustScope;
 use crate::ui::keymap::ToggleReadOnly;
 use crate::ui::testutil::{settle, shell_on_pod, shell_on_pod_with};
 
@@ -78,15 +79,22 @@ fn describe(c: Option<&ConnState>) -> String {
         Some(ConnState::Connected(v)) => format!("connected {v}"),
         Some(ConnState::Error(e)) => format!("error {e}"),
         Some(ConnState::WaitingForLogin(u)) => format!("waiting {u:?}"),
+        Some(ConnState::NeedsTrust(r)) => format!("needs trust {}", r.run.command_line()),
     }
 }
 
-/// Wait up to 8 s for the active context to wait for a login.
+/// Wait up to 8 s for the active context to wait for a login, trusting
+/// its pasted plugin when asked to.
 async fn until_waiting(vcx: &mut VisualTestContext, app: &Entity<AppShell>) -> Option<ConnState> {
     for _ in 0..40 {
         let state = conn(vcx, app);
         if matches!(state, Some(ConnState::WaitingForLogin(_))) {
             return state;
+        }
+        if matches!(state, Some(ConnState::NeedsTrust(_))) {
+            app.update_in(vcx, |shell, window, cx| {
+                shell.trust_and_connect(TrustScope::Pin, window, cx);
+            });
         }
         settle(vcx, 200).await;
     }
@@ -119,10 +127,24 @@ async fn wait_for_logins(cx: &mut TestAppContext) {
         return;
     };
 
-    // The login page shows the URL; cancelling stops it.
+    // A pasted plugin asks for trust before it runs.
     app.update_in(&mut vcx, |shell, window, cx| {
         shell.pick_context("login-url".into(), window, cx);
     });
+    for _ in 0..40 {
+        if matches!(conn(&mut vcx, &app), Some(ConnState::NeedsTrust(_))) {
+            break;
+        }
+        settle(&mut vcx, 200).await;
+    }
+    let state = conn(&mut vcx, &app);
+    assert!(
+        matches!(state, Some(ConnState::NeedsTrust(_))),
+        "{}",
+        describe(state.as_ref())
+    );
+
+    // Once trusted, the login page shows the URL; cancelling stops it.
     let state = until_waiting(&mut vcx, &app).await;
     assert!(
         matches!(state, Some(ConnState::WaitingForLogin(Some(_)))),
