@@ -74,7 +74,7 @@ jobs:
     needs: prepare
     strategy:
       matrix:
-        os: [macos-15, macos-15-intel]
+        os: [macos-15]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -131,12 +131,10 @@ jobs:
           set -euo pipefail
           version="${TAG#v}"
           arm=$(sha256sum dist/orlens-"$version"-arm64.dmg | cut -d' ' -f1)
-          intel=$(sha256sum dist/orlens-"$version"-x86_64.dmg | cut -d' ' -f1)
           cd tap
           sed -i -E \
             -e "s/^  version \".*\"/  version \"$version\"/" \
-            -e "s/(sha256 arm: +)\"[0-9a-f]+\"/\1\"$arm\"/" \
-            -e "s/(intel: +)\"[0-9a-f]+\"/\1\"$intel\"/" \
+            -e "s/^  sha256 \".*\"/  sha256 \"$arm\"/" \
             Casks/orlens.rb
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"

@@ -21,7 +21,7 @@ Unlike Electron-based tools, orlens never keeps full API objects in memory. Watc
 
 ## Install with Homebrew
 
-macOS:
+macOS (Apple Silicon):
 
 ```sh
 brew install --cask vildibald/tap/orlens
