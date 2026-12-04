@@ -79,6 +79,9 @@ pub struct LogsView {
     following: bool,
     /// Wrapped rows.
     list: ListState,
+    /// Selected lines as `(anchor, head)` sequence numbers, either order.
+    selection: Option<(u64, u64)>,
+    focus: FocusHandle,
     _subs: Vec<Subscription>,
 }
 
@@ -127,6 +130,8 @@ impl LogsView {
             scroll: UniformListScrollHandle::new(),
             following: true,
             list,
+            selection: None,
+            focus: cx.focus_handle(),
             _subs: subs,
         }
     }
@@ -339,6 +344,7 @@ impl LogsView {
     }
 
     fn reset_view(&mut self) {
+        self.selection = None;
         let len = self.len();
         self.list.reset(len);
         self.scroll = UniformListScrollHandle::new();
@@ -389,6 +395,34 @@ impl LogsView {
             self.scroll.scroll_to_item(ix, ScrollStrategy::Center);
         }
         cx.notify();
+    }
+
+    /// Buffer indices of the selected lines that are still held.
+    fn selected(&self) -> Option<std::ops::RangeInclusive<usize>> {
+        let s = self.session.as_ref()?;
+        let (a, b) = self.selection?;
+        let (lo, hi) = (a.min(b), a.max(b));
+        let first = s.buffer.seq(0);
+        let last = first + s.buffer.len() as u64;
+        let (lo, hi) = (lo.max(first), hi.min(last.checked_sub(1)?));
+        (lo <= hi).then(|| s.buffer.index_of(lo).unwrap_or(0)..=s.buffer.index_of(hi).unwrap_or(0))
+    }
+
+    /// Put the selected lines on the clipboard.
+    fn copy_selection(&self, cx: &App) {
+        let (Some(s), Some(range)) = (&self.session, self.selected()) else {
+            return;
+        };
+        let lines: Vec<String> = range
+            .filter_map(|ix| s.buffer.get(ix))
+            .map(|l| {
+                l.ts.filter(|_| self.timestamps).map_or_else(
+                    || l.text.to_string(),
+                    |ts| format!("{} {}", ts.strftime("%Y-%m-%dT%H:%M:%S%.3fZ"), l.text),
+                )
+            })
+            .collect();
+        cx.write_to_clipboard(ClipboardItem::new_string(lines.join("\n")));
     }
 
     fn clear(&mut self, cx: &mut Context<Self>) {
@@ -628,7 +662,7 @@ impl LogsView {
     }
 
     /// Row `ix` of the buffer.
-    fn row(&self, ix: usize, cx: &App) -> AnyElement {
+    fn row(&self, ix: usize, cx: &Context<Self>) -> AnyElement {
         let t = tokens(cx);
         let Some(s) = &self.session else {
             return div().into_any_element();
@@ -636,7 +670,9 @@ impl LogsView {
         let Some(line) = s.buffer.get(ix) else {
             return div().into_any_element();
         };
-        let active = s.active == Some(s.buffer.seq(ix));
+        let seq = s.buffer.seq(ix);
+        let active = s.active == Some(seq);
+        let selected = self.selected().is_some_and(|r| r.contains(&ix));
         let hl = HighlightStyle {
             background_color: Some(if active {
                 t.warning.opacity(0.6)
@@ -655,6 +691,29 @@ impl LogsView {
             .gap_3()
             .when(!self.wrap, |r| r.h(zpx(ROW_H)).whitespace_nowrap())
             .when(active, |r| r.bg(t.island_bg_hover))
+            .when(selected, |r| r.bg(t.accent_bg))
+            .cursor(CursorStyle::IBeam)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    this.focus.focus(window, cx);
+                    let anchor = match this.selection {
+                        Some((a, _)) if ev.modifiers.shift => a,
+                        _ => seq,
+                    };
+                    this.selection = Some((anchor, seq));
+                    cx.notify();
+                }),
+            )
+            .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                if ev.pressed_button == Some(MouseButton::Left)
+                    && let Some((a, h)) = this.selection
+                    && h != seq
+                {
+                    this.selection = Some((a, seq));
+                    cx.notify();
+                }
+            }))
             .when(self.timestamps, |r| {
                 r.child(
                     div()
@@ -717,6 +776,17 @@ impl LogsView {
                 .into_any_element()
         };
         div()
+            .id("log-body")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                let k = &ev.keystroke;
+                if k.key == "c" && (k.modifiers.platform || k.modifiers.control) {
+                    this.copy_selection(cx);
+                    cx.stop_propagation();
+                } else if k.key == "escape" && this.selection.take().is_some() {
+                    cx.notify();
+                }
+            }))
             .flex_1()
             .min_h_0()
             .py_1()
