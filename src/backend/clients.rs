@@ -1048,12 +1048,16 @@ contexts:
         let yaml = MISSING_PLUGIN
             .replace("orlens-test-no-such-plugin", &plugin.to_string_lossy())
             .replace("      interactiveMode: Never\n", "");
-        let kc = Kubeconfig::from_yaml(&yaml).unwrap();
+        install_default(&pool, Kubeconfig::from_yaml(&yaml).unwrap()).await;
+        pool
+    }
+
+    /// Load `kc` into `pool` as if it were the default kubeconfig.
+    async fn install_default(pool: &ClientPool, kc: Kubeconfig) {
         let (mut gates, mut seen) = (Gates::new(), HashSet::new());
         trust::note(&mut gates, &mut seen, &kc, &Origin::Default);
         *lock(&pool.gates) = Arc::new(gates);
         *pool.kubeconfig.write().await = Some(Arc::new(kc));
-        pool
     }
 
     /// A plugin script that records each run in `marker`.
@@ -1343,7 +1347,7 @@ contexts:
 ";
         let pool = ClientPool::default();
         let err = rt().block_on(async {
-            *pool.kubeconfig.write().await = Some(Arc::new(Kubeconfig::from_yaml(yaml).unwrap()));
+            install_default(&pool, Kubeconfig::from_yaml(yaml).unwrap()).await;
             pool.probe("ctx").await.unwrap_err()
         });
         let msg = format!("{err:#}");
@@ -1362,7 +1366,7 @@ contexts:
         let pool = ClientPool::default();
         let kc = Kubeconfig::from_yaml(MISSING_PLUGIN).unwrap();
         let err = rt.block_on(async {
-            *pool.kubeconfig.write().await = Some(Arc::new(kc));
+            install_default(&pool, kc).await;
             pool.probe("ctx").await.unwrap_err()
         });
         let msg = format!("{err:#}");
@@ -1376,8 +1380,7 @@ contexts:
     fn kubeconfig_for_picks_context_and_namespace() {
         rt().block_on(async {
             let pool = ClientPool::default();
-            *pool.kubeconfig.write().await =
-                Some(Arc::new(Kubeconfig::from_yaml(MISSING_PLUGIN).unwrap()));
+            install_default(&pool, Kubeconfig::from_yaml(MISSING_PLUGIN).unwrap()).await;
             let kc = pool
                 .kubeconfig_for("ctx", Some("team".into()))
                 .await
