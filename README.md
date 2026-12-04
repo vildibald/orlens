@@ -1,4 +1,4 @@
-# <img src="assets/icons/orlens.svg" alt="" width="40" height="40" align="center"> orlens
+# <img src="assets/icons/orlens.svg" alt="" width="40" height="40" align="absmiddle"> orlens
 
 ![orlens screenshot](docs/picture.png)
 
@@ -14,7 +14,7 @@ Unlike Electron-based tools, orlens never keeps full API objects in memory. Watc
 - **Resource views** for workloads, network, config, storage and cluster kinds, backed by watches: filter, sort, group, and a details drawer with metadata, labels, owners, conditions, events and YAML (with or without `managedFields`).
 - **YAML editing** with a diff against the server's dry-run result, and ConfigMap / Secret editors that mask secret values until you ask.
 - **Pod logs** in their own dock tabs: timestamps, follow with reconnect, ring-buffered and downloadable without a size limit.
-- **Shells** into containers, and node shells through a temporary privileged pod that is cleaned up when the tab closes.
+- **Shells** into containers, and node shells through a temporary pod that is cleaned up when the tab closes. Besides the built-in privileged pod, you can define your own node-shell pods in Settings (any Pod manifest, with an optional container and command) and pick a default. Right-click a node's Shell button to start another one.
 - **Port forwards** with local listeners and liveness, plus **metrics and charts** from metrics-server or a Prometheus found in the cluster.
 - **Overview pages** for workloads and the whole cluster, with warning events and usage history.
 - Demo mode: `ORLENS_DEMO_PODS=10000 ORLENS_FPS=1 cargo run --release` drives the UI without a cluster.
