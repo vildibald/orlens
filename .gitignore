@@ -2,3 +2,7 @@
 /.idea
 /demo/.kube
 /.bin
+
+# macOS Finder metadata and a local screenshot
+.DS_Store
+/logs.png
