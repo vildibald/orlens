@@ -114,7 +114,7 @@ impl Render for KubeconfigManager {
             .into_any_element(),
             Rows::Loaded(list) => v_flex()
                 .id("kubeconfig-sources")
-                .max_h(px(420.))
+                .max_h(zpx(420.))
                 .overflow_y_scroll()
                 .children(list.iter().enumerate().map(|(i, info)| row(i, info, cx)))
                 .into_any_element(),
@@ -144,7 +144,7 @@ fn row(i: usize, info: &SourceInfo, cx: &Context<KubeconfigManager>) -> Div {
         .when(i > 0, |d| d.border_t_1().border_color(t.separator))
         .child(
             div()
-                .w(px(52.))
+                .w(zpx(52.))
                 .flex_shrink_0()
                 .text_size(zpx(11.))
                 .text_color(t.text_muted)

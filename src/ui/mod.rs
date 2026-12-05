@@ -22,6 +22,7 @@ pub mod overview;
 pub mod palette;
 pub mod port_forwards;
 pub mod resource_table;
+pub mod secret_prompt;
 pub mod sections_editor;
 pub mod settings_dialog;
 pub mod sidebar;

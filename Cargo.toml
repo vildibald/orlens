@@ -10,6 +10,8 @@ repository = "https://github.com/vildibald/orlens"
 # Terminal emulation (Apache-2.0) for the dock's shell tabs; its PTY module is unused.
 alacritty_terminal = "0.26"
 anyhow = "1"
+# Already in the tree via kube; passwords of context-tab commands in settings.toml.
+base64 = "0.22"
 futures = "0.3"
 # Already in the tree via kube; used to set the Accept header of server-side Table requests.
 http = "1"

@@ -420,8 +420,7 @@ fn add_button(cx: &Context<AppShell>) -> impl IntoElement {
         .border_dashed()
         .border_color(t.text_muted)
         .text_color(t.text_muted)
-        .text_size(zpx(18.))
-        .label("+")
+        .icon(Icon::new(IconName::Plus).size(px(18.)))
         .tooltip("Load kubeconfig")
         .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, window, _| {
             load_menu_items(&shell, window, menu)

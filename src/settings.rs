@@ -38,6 +38,9 @@ pub struct Settings {
     pub zoom: f32,
     /// Light or dark colors, or whichever the system uses.
     pub theme: ThemePref,
+    /// Accent color of selections, focus and primary buttons.
+    #[serde(skip_serializing_if = "AccentPref::is_default")]
+    pub accent: AccentPref,
     pub layout: Layout,
     /// Keystroke (e.g. `"ctrl-shift-a"`) to action name (e.g.
     /// `"FindAction"`); an empty name removes that default binding.
@@ -93,6 +96,59 @@ pub struct ContextTab {
     /// contexts; the global default if unset.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub node_shell: Option<String>,
+    /// Typed when the list command asks for a password; else asked for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub list_password: Option<Secret>,
+    /// Typed when the fetch command asks for a password; else asked for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fetch_password: Option<Secret>,
+}
+
+/// A tab's list or fetch command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TabCommand {
+    List,
+    Fetch,
+}
+
+impl TabCommand {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::List => "list",
+            Self::Fetch => "fetch",
+        }
+    }
+}
+
+/// A password kept in settings: base64 in the file, which hides it from a
+/// glance but is not encryption. Never printed by `Debug`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret(pub String);
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Secret(***)")
+    }
+}
+
+impl Serialize for Secret {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use base64::Engine as _;
+        s.serialize_str(&base64::engine::general_purpose::STANDARD.encode(&self.0))
+    }
+}
+
+impl<'de> Deserialize<'de> for Secret {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use base64::Engine as _;
+        let text = String::deserialize(d)?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(text.trim())
+            .map_err(serde::de::Error::custom)?;
+        String::from_utf8(bytes)
+            .map(Self)
+            .map_err(serde::de::Error::custom)
+    }
 }
 
 impl Default for ContextTab {
@@ -104,6 +160,8 @@ impl Default for ContextTab {
             fetch_command: None,
             fetch_on_connect: true,
             node_shell: None,
+            list_password: None,
+            fetch_password: None,
         }
     }
 }
@@ -112,6 +170,15 @@ impl ContextTab {
     /// Whether the tab is filled by commands (else from a folder).
     pub const fn is_command(&self) -> bool {
         self.folder.is_none()
+    }
+
+    /// The password saved for `command`, if any.
+    pub fn password(&self, command: TabCommand) -> Option<&str> {
+        match command {
+            TabCommand::List => self.list_password.as_ref(),
+            TabCommand::Fetch => self.fetch_password.as_ref(),
+        }
+        .map(|s| s.0.as_str())
     }
 
     /// The folder, with a leading `~` made the home folder.
@@ -244,6 +311,80 @@ pub enum ThemePref {
     System,
 }
 
+/// The accent color: one of Ubuntu's (Yaru) accents, Orange by default, or
+/// Indigo.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AccentPref {
+    #[serde(alias = "orlens")]
+    Indigo,
+    #[default]
+    Orange,
+    Bark,
+    Gold,
+    Burgundy,
+    Viridian,
+    PrussianGreen,
+    Blue,
+    Purple,
+    Magenta,
+    Red,
+}
+
+impl AccentPref {
+    /// All accents, in the order they are shown.
+    pub const ALL: [Self; 11] = [
+        Self::Orange,
+        Self::Bark,
+        Self::Gold,
+        Self::Burgundy,
+        Self::Viridian,
+        Self::PrussianGreen,
+        Self::Blue,
+        Self::Purple,
+        Self::Magenta,
+        Self::Red,
+        Self::Indigo,
+    ];
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Indigo => "Indigo",
+            Self::Orange => "Orange",
+            Self::Bark => "Bark",
+            Self::Gold => "Gold",
+            Self::Burgundy => "Burgundy",
+            Self::Viridian => "Viridian",
+            Self::PrussianGreen => "Prussian Green",
+            Self::Blue => "Blue",
+            Self::Purple => "Purple",
+            Self::Magenta => "Magenta",
+            Self::Red => "Red",
+        }
+    }
+
+    /// The accent as 0xRRGGBB.
+    pub fn rgb(self) -> u32 {
+        match self {
+            Self::Indigo => 0x5b5bd6,
+            Self::Orange => 0xe95420,
+            Self::Bark => 0x787859,
+            Self::Gold => 0xd4a017,
+            Self::Burgundy => 0x9b1b3a,
+            Self::Viridian => 0x03875b,
+            Self::PrussianGreen => 0x308280,
+            Self::Blue => 0x0073e5,
+            Self::Purple => 0x7764d8,
+            Self::Magenta => 0xb34cb3,
+            Self::Red => 0xda3450,
+        }
+    }
+}
+
 /// How the Workloads Overview and Cluster pages draw, and what the Cluster
 /// page's metrics chart shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -347,6 +488,7 @@ impl Default for Settings {
             double_shift: true,
             zoom: 1.0,
             theme: ThemePref::default(),
+            accent: AccentPref::default(),
             layout: Layout::default(),
             keymap: BTreeMap::new(),
             read_only_contexts: BTreeSet::new(),
@@ -694,6 +836,31 @@ impl AppSettings {
         Self::save_reporting(cx)
     }
 
+    /// Save (or with `None` forget) the password of tab `tab`'s `command`.
+    ///
+    /// # Errors
+    /// If the settings cannot be saved.
+    pub fn set_tab_password(
+        cx: &mut App,
+        tab: &str,
+        command: TabCommand,
+        password: Option<String>,
+    ) -> Result<()> {
+        let changed = Self::set(cx, |s| {
+            if let Some(t) = s.context_tabs.iter_mut().find(|t| t.name == tab) {
+                let slot = match command {
+                    TabCommand::List => &mut t.list_password,
+                    TabCommand::Fetch => &mut t.fetch_password,
+                };
+                *slot = password.map(Secret);
+            }
+        });
+        if !changed {
+            return Ok(());
+        }
+        Self::save_reporting(cx)
+    }
+
     /// Save after a change the user should hear about if it is lost.
     fn save_reporting(cx: &App) -> Result<()> {
         let this = cx.global::<Self>();
@@ -854,6 +1021,7 @@ mod tests {
                 list_command: Some("tool list".into()),
                 fetch_command: Some("tool fetch {name}".into()),
                 node_shell: Some("ssh".into()),
+                fetch_password: Some(Secret("s3cret".into())),
                 ..ContextTab::default()
             },
             ContextTab {
@@ -865,6 +1033,14 @@ mod tests {
         ];
         let text = s.to_toml().unwrap();
         assert_eq!(Settings::parse(&text).unwrap(), s);
+        // Passwords are base64 in the file, never plain, and absent if unset.
+        assert!(text.contains("fetch_password = \"czNjcmV0\""), "{text}");
+        assert!(!text.contains("s3cret") && !text.contains("list_password"));
+        assert_eq!(
+            s.context_tabs[0].password(TabCommand::Fetch),
+            Some("s3cret")
+        );
+        assert!(!format!("{:?}", s.context_tabs[0]).contains("s3cret"));
         // Omitted, fetch_on_connect is on.
         let parsed =
             Settings::parse("[[context_tabs]]\nname = \"x\"\nlist_command = \"l\"\n").unwrap();
@@ -951,6 +1127,19 @@ mod tests {
             assert_eq!(Settings::parse(&text).unwrap().theme, pref);
         }
         assert!(Settings::parse("theme = \"pink\"").is_err());
+    }
+
+    #[test]
+    fn accent_round_trips() {
+        assert_eq!(Settings::parse("").unwrap().accent, AccentPref::Orange);
+        for a in AccentPref::ALL {
+            let s = Settings { accent: a, ..Settings::default() };
+            let text = toml::to_string(&s).unwrap();
+            assert_eq!(Settings::parse(&text).unwrap().accent, a);
+        }
+        let s = Settings::parse("accent = \"prussiangreen\"").unwrap();
+        assert_eq!(s.accent, AccentPref::PrussianGreen);
+        assert!(Settings::parse("accent = \"pink\"").is_err());
     }
 
     #[test]

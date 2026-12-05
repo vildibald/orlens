@@ -77,7 +77,7 @@ pub fn session(
     resize: mpsc::UnboundedReceiver<(u16, u16)>,
     size: (u16, u16),
 ) -> impl Stream<Item = ExecEvent> + Send {
-    session_in(None, Vec::new(), kubeconfig, input, resize, size)
+    session_in(None, Vec::new(), Some(kubeconfig), input, resize, size)
 }
 
 /// [`session`] running `argv` (a program and its arguments) instead of the
@@ -91,22 +91,35 @@ pub fn command_session(
     resize: mpsc::UnboundedReceiver<(u16, u16)>,
     size: (u16, u16),
 ) -> impl Stream<Item = ExecEvent> + Send {
-    session_in(Some(argv), env, kubeconfig, input, resize, size)
+    session_in(Some(argv), env, Some(kubeconfig), input, resize, size)
+}
+
+/// [`command_session`] without a kubeconfig and of a fixed size, for a tool
+/// that only needs a terminal (e.g. to ask for a password).
+#[cfg(unix)]
+pub fn tool_session(
+    argv: Vec<String>,
+    env: Vec<(String, String)>,
+    input: mpsc::UnboundedReceiver<Vec<u8>>,
+) -> impl Stream<Item = ExecEvent> + Send {
+    // Never resized: a closed channel only disables that branch.
+    let (_, resize) = mpsc::unbounded_channel();
+    session_in(Some(argv), env, None, input, resize, (200, 50))
 }
 
 /// [`session`] running `argv` instead of `$SHELL`, if given, with `env`
-/// added.
+/// added; `KUBECONFIG` is set if given.
 #[cfg(unix)]
 fn session_in(
     argv: Option<Vec<String>>,
     env: Vec<(String, String)>,
-    kubeconfig: PathBuf,
+    kubeconfig: Option<PathBuf>,
     input: mpsc::UnboundedReceiver<Vec<u8>>,
     resize: mpsc::UnboundedReceiver<(u16, u16)>,
     size: (u16, u16),
 ) -> impl Stream<Item = ExecEvent> + Send {
     stream::once(async move {
-        match spawn(argv, env, &kubeconfig, size) {
+        match spawn(argv, env, kubeconfig.as_deref(), size) {
             Ok((pty, fd)) => {
                 let s = Session {
                     pty: Some(pty),
@@ -183,30 +196,34 @@ mod pty {
     }
 
     /// Start `argv` (a program and its arguments), or else `$SHELL`, in a
-    /// new PTY, with `extra` added to its environment; also returns the
-    /// PTY's (non-blocking) master, registered with tokio.
+    /// new PTY, with `extra` added to its environment (and `KUBECONFIG`
+    /// if given); also returns the PTY's (non-blocking) master, registered
+    /// with tokio.
     pub fn spawn(
         argv: Option<Vec<String>>,
         extra: Vec<(String, String)>,
-        kubeconfig: &Path,
+        kubeconfig: Option<&Path>,
         size: (u16, u16),
     ) -> Result<(Pty, AsyncFd<File>)> {
         let mut env = HashMap::from([
-            ("KUBECONFIG".to_owned(), kubeconfig.display().to_string()),
             ("TERM".to_owned(), "xterm-256color".to_owned()),
             ("COLORTERM".to_owned(), "truecolor".to_owned()),
             ("TERM_PROGRAM".to_owned(), "orlens".to_owned()),
         ]);
-        env.extend(extra);
-        // Bundled kubectl/kubelogin come last: the user's own tools win.
+        if let Some(kc) = kubeconfig {
+            env.insert("KUBECONFIG".to_owned(), kc.display().to_string());
+        }
+        // Bundled kubectl/kubelogin come last: the user's own tools win. A
+        // `PATH` in `extra` is taken as it is.
         let bundled = bundled_tool_dirs();
-        if !bundled.is_empty() {
+        if !bundled.is_empty() && !extra.iter().any(|(k, _)| k == "PATH") {
             let inherited = std::env::var_os("PATH").unwrap_or_default();
             let dirs = std::env::split_paths(&inherited).chain(bundled);
             if let Ok(path) = std::env::join_paths(dirs) {
                 env.insert("PATH".to_owned(), path.to_string_lossy().into_owned());
             }
         }
+        env.extend(extra);
         let options = Options {
             shell: argv.and_then(|mut argv| {
                 (!argv.is_empty()).then(|| {
@@ -337,7 +354,7 @@ mod tests {
         let events = session_in(
             Some(vec!["/bin/sh".into()]),
             Vec::new(),
-            path,
+            Some(path),
             in_rx,
             size_rx,
             (80, 24),

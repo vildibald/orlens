@@ -6,7 +6,7 @@ use gpui_kit::component::{Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
 
-use crate::settings::{AppSettings, ThemePref};
+use crate::settings::{AccentPref, AppSettings, ThemePref};
 
 #[derive(Clone, Copy)]
 pub struct Tokens {
@@ -108,6 +108,15 @@ impl Tokens {
         }
     }
 
+    /// These tokens with `accent` as the accent color.
+    pub fn with_accent(mut self, accent: AccentPref, dark: bool) -> Self {
+        let rgb = accent.rgb();
+        self.accent = gpui_kit::rgb(rgb).into();
+        let alpha = if dark { 0x40 } else { 0x2e };
+        self.accent_bg = rgba((rgb << 8) | alpha).into();
+        self
+    }
+
     /// The tokens for `mode`.
     pub fn for_mode(mode: ThemeMode) -> Self {
         if mode.is_dark() {
@@ -160,6 +169,12 @@ pub fn zoom(cx: &App) -> f32 {
     f32::from(Theme::global(cx).font_size) / f32::from(BASE_FONT)
 }
 
+/// `n` pixels at 100% zoom as pixels (for APIs that take `Pixels`, e.g. a
+/// dialog's width), capped to the window so a zoomed dialog never outgrows it.
+pub fn dpx(n: f32, window: &Window, cx: &App) -> Pixels {
+    (px(n) * zoom(cx)).min(window.viewport_size().width * 0.95)
+}
+
 /// Scale the UI to `zoom`: gpui-component's root sets the window's rem
 /// size from the theme's font size, so text and rem-based sizes follow.
 pub fn apply_zoom(zoom: f32, cx: &mut App) {
@@ -188,6 +203,12 @@ fn wanted_mode(window: Option<&Window>, cx: &App) -> ThemeMode {
     mode_for(pref, appearance)
 }
 
+/// The accent the settings ask for.
+fn wanted_accent(cx: &App) -> AccentPref {
+    cx.try_global::<AppSettings>()
+        .map_or_else(AccentPref::default, |s| s.value.accent)
+}
+
 /// Install the theme the settings ask for, at startup.
 pub fn init(cx: &mut App) {
     apply(wanted_mode(None, cx), cx);
@@ -197,10 +218,28 @@ pub fn init(cx: &mut App) {
 /// for another mode (e.g. after a settings reload or an OS switch).
 pub fn sync(window: Option<&Window>, cx: &mut App) {
     let mode = wanted_mode(window, cx);
-    if Theme::global(cx).mode != mode {
+    let accent = wanted_accent(cx);
+    let current = tokens_accent(cx);
+    if Theme::global(cx).mode != mode || current != Some(accent.rgb()) {
         apply(mode, cx);
         cx.refresh_windows();
     }
+}
+
+/// The accent (0xRRGGBB) the installed tokens carry, if tokens are set.
+fn tokens_accent(cx: &App) -> Option<u32> {
+    cx.try_global::<Tokens>().map(|t| {
+        let c = t.accent.to_rgb();
+        let ch = |v: f32| (v * 255.0).round() as u32;
+        (ch(c.r) << 16) | (ch(c.g) << 8) | ch(c.b)
+    })
+}
+
+/// Pick and save the accent color, applying it at once.
+pub fn set_accent(pref: AccentPref, window: &Window, cx: &mut App) {
+    AppSettings::update(cx, |s| s.accent = pref);
+    apply(wanted_mode(Some(window), cx), cx);
+    cx.refresh_windows();
 }
 
 /// Pick and save the theme preference, applying it at once.
@@ -214,7 +253,7 @@ pub fn set_theme(pref: ThemePref, window: &Window, cx: &mut App) {
 /// (which also picks the matching syntax highlighting) with our colors
 /// laid over it.
 fn apply(mode: ThemeMode, cx: &mut App) {
-    let t = Tokens::for_mode(mode);
+    let t = Tokens::for_mode(mode).with_accent(wanted_accent(cx), mode.is_dark());
     cx.set_global(t);
 
     Theme::change(mode, None, cx);

@@ -10,10 +10,12 @@ gpui_kit::assets::icon_assets!(
     ExtraIcons,
     [
         CircleQuestionMark,
+        Container,
         Lock,
         ScrollText,
         SquarePen,
-        SquareTerminal
+        SquareTerminal,
+        Trash
     ]
 );
 

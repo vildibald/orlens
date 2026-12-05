@@ -180,8 +180,8 @@ fn assemble(
     let mut origins: HashMap<String, TabOrigin> = HashMap::new();
     for t in tabs {
         match read_tab_parts(t) {
-            Ok((kc, parts)) => {
-                let before: HashSet<String> = raw.contexts.iter().map(|c| c.name.clone()).collect();
+            Ok((mut kc, mut parts)) => {
+                let before = rename_clashes(&raw, &mut kc, &mut parts, &t.tab);
                 for c in kc.contexts.iter().filter(|c| before.contains(&c.name)) {
                     warnings.push(format!(
                         "{}: context {} is already loaded from elsewhere; skipped",
@@ -309,6 +309,40 @@ fn read_tab_parts(t: &TabSource) -> Result<(Kubeconfig, Parts)> {
             Ok((kc.clone(), vec![(kc, origin)]))
         }
     }
+}
+
+/// Rename the contexts of tab `tab`'s `kc` (and its `parts`) that `raw`
+/// already has to `tab/name`, so that a context also loaded from elsewhere
+/// (a pasted copy of the same kubeconfig, say) is still listed in its tab.
+/// Returns the contexts `raw` has.
+fn rename_clashes(
+    raw: &Kubeconfig,
+    kc: &mut Kubeconfig,
+    parts: &mut Parts,
+    tab: &str,
+) -> HashSet<String> {
+    let taken: HashSet<String> = raw.contexts.iter().map(|c| c.name.clone()).collect();
+    for kc in std::iter::once(kc).chain(parts.iter_mut().map(|(kc, _)| kc)) {
+        rename_clashes_in(kc, tab, &taken);
+    }
+    taken
+}
+
+fn rename_clashes_in(kc: &mut Kubeconfig, tab: &str, taken: &HashSet<String>) {
+    for c in &mut kc.contexts {
+        if taken.contains(&c.name) {
+            let renamed = tab_qualified(tab, &c.name);
+            if kc.current_context.as_ref() == Some(&c.name) {
+                kc.current_context = Some(renamed.clone());
+            }
+            c.name = renamed;
+        }
+    }
+}
+
+/// The name of tab `tab`'s context `name` when another source has `name`.
+pub fn tab_qualified(tab: &str, name: &str) -> String {
+    format!("{tab}/{name}")
 }
 
 /// `kc` with its names scoped to `item`, so kubeconfigs fetched for
@@ -1342,7 +1376,7 @@ contexts:
     }
 
     #[test]
-    fn tab_contexts_know_their_tab_and_lose_clashes() {
+    fn tab_contexts_know_their_tab_and_rename_clashes() {
         let dir = tmp_dir("tabs");
         let folder = dir.join("folder");
         std::fs::create_dir_all(&folder).unwrap();
@@ -1405,8 +1439,13 @@ contexts:
             }],
             None,
         );
-        assert_eq!(clash.contexts.len(), 1);
-        assert_eq!(clash.contexts[0].tab, None);
-        assert_eq!(clash.warnings.len(), 1, "{:?}", clash.warnings);
+        // The clashing context is still listed in its tab, renamed.
+        let names: Vec<_> = clash
+            .contexts
+            .iter()
+            .map(|c| (c.name.as_str(), c.tab.as_ref().map(|t| t.tab.as_str())))
+            .collect();
+        assert_eq!(names, [("b", None), ("local/b", Some("local"))]);
+        assert_eq!(clash.warnings, Vec::<String>::new());
     }
 }

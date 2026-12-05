@@ -18,10 +18,10 @@ use gpui_kit::*;
 
 use super::clusters::KUBECONFIGS_TAB;
 use super::node_shells;
-use super::theme::tokens;
+use super::theme::{dpx, tokens, zpx};
 use crate::app::AppShell;
 use crate::backend::context_tabs;
-use crate::settings::{AppSettings, ContextTab};
+use crate::settings::{AppSettings, ContextTab, Secret, TabCommand};
 
 /// "Use the global default" in the node-shell dropdown.
 const GLOBAL_DEFAULT: &str = "Global default";
@@ -36,6 +36,8 @@ pub struct ContextTabEditor {
     folder: Entity<InputState>,
     list: Entity<InputState>,
     fetch: Entity<InputState>,
+    list_password: Entity<InputState>,
+    fetch_password: Entity<InputState>,
     fetch_on_connect: bool,
     /// The node shell (pod or command name) this tab's contexts start.
     node_shell: Option<String>,
@@ -77,6 +79,11 @@ impl ContextTabEditor {
         let folder = input(tab.folder.as_deref(), "~/path/to/kubeconfigs", cx);
         let list = input(tab.list_command.as_deref(), "my-tool list {tab}", cx);
         let fetch = input(tab.fetch_command.as_deref(), "my-tool fetch {name}", cx);
+        let list_password = input(tab.password(TabCommand::List), "Asked for when needed", cx);
+        let fetch_password = input(tab.password(TabCommand::Fetch), "Asked for when needed", cx);
+        for i in [&list_password, &fetch_password] {
+            i.update(cx, |s, cx| s.set_masked(true, window, cx));
+        }
         Self {
             shell,
             index,
@@ -85,6 +92,8 @@ impl ContextTabEditor {
             folder,
             list,
             fetch,
+            list_password,
+            fetch_password,
             fetch_on_connect: tab.fetch_on_connect,
             node_shell: tab.node_shell,
             error: None,
@@ -96,6 +105,11 @@ impl ContextTabEditor {
         let text = |i: &Entity<InputState>| {
             let v = i.read(cx).value().trim().to_owned();
             (!v.is_empty()).then_some(v)
+        };
+        // Not trimmed: spaces may be part of a password.
+        let secret = |i: &Entity<InputState>| {
+            let v = i.read(cx).value().to_string();
+            (self.command && !v.is_empty()).then_some(Secret(v))
         };
         ContextTab {
             name: text(&self.name).unwrap_or_default(),
@@ -112,6 +126,8 @@ impl ContextTabEditor {
             },
             fetch_on_connect: self.fetch_on_connect,
             node_shell: self.node_shell.clone(),
+            list_password: secret(&self.list_password),
+            fetch_password: secret(&self.fetch_password),
         }
     }
 
@@ -279,7 +295,7 @@ fn command_help(cx: &App) -> impl IntoElement {
         .id("context-tab-help")
         .child(
             Icon::new(IconName::CircleQuestionMark)
-                .size(px(14.))
+                .size(zpx(14.))
                 .text_color(t.text_muted),
         )
         .tooltip(move |window, cx| {
@@ -296,9 +312,11 @@ impl Render for ContextTabEditor {
                 .gap_2()
                 .items_center()
                 .child(
-                    div()
-                        .w(px(110.))
+                    h_flex()
+                        .w(zpx(140.))
                         .flex_shrink_0()
+                        .items_center()
+                        .whitespace_nowrap()
                         .text_color(t.text_muted)
                         .child(label),
                 )
@@ -306,6 +324,8 @@ impl Render for ContextTabEditor {
         };
         let text = |s: &'static str| s.into_any_element();
         let input = |i: &Entity<InputState>| Input::new(i).small().into_any_element();
+        let password =
+            |i: &Entity<InputState>| Input::new(i).small().mask_toggle().into_any_element();
         let label_with_help = |s: &'static str, cx: &App| {
             h_flex()
                 .gap_1()
@@ -361,6 +381,23 @@ impl Render for ContextTabEditor {
                     label_with_help("Fetch command", cx),
                     input(&self.fetch),
                 ))
+                .child(field(text("List password"), password(&self.list_password)))
+                .child(field(
+                    text("Fetch password"),
+                    password(&self.fetch_password),
+                ))
+                .child(field(
+                    text(""),
+                    div()
+                        .text_size(zpx(12.))
+                        .text_color(t.text_muted)
+                        .child(
+                            "Typed when a command asks for a password. Saved base64-encoded \
+                             in settings.toml, which is not encryption: anyone who can read \
+                             the file can read the password.",
+                        )
+                        .into_any_element(),
+                ))
                 .child(field(
                     text("Fetch on connect"),
                     h_flex()
@@ -407,7 +444,7 @@ impl AppShell {
         window.close_dialog(cx);
         let shell = cx.entity().downgrade();
         let editor = cx.new(|cx| ContextTabEditor::new(shell, index, window, cx));
-        window.open_dialog(cx, move |dialog, _, _| {
+        window.open_dialog(cx, move |dialog, window, cx| {
             let (on_ok, on_delete) = (editor.clone(), editor.clone());
             let footer = DialogFooter::new()
                 .when(index.is_some(), |f| {
@@ -430,7 +467,7 @@ impl AppShell {
                 } else {
                     "New Context Tab"
                 })
-                .w(px(640.))
+                .w(dpx(640., window, cx))
                 .child(editor.clone())
                 .footer(footer)
                 .on_ok(move |_, window, cx| on_ok.update(cx, |e, cx| e.save(window, cx)))

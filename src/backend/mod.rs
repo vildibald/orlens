@@ -31,6 +31,7 @@ pub mod template;
 pub mod testutil;
 pub mod timing;
 pub mod trust;
+pub mod tty_command;
 pub mod volumes;
 
 use std::cell::RefCell;

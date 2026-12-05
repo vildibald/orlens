@@ -14,7 +14,7 @@ use gpui_kit::component::{Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::theme::tokens;
+use super::theme::{dpx, tokens, zpx};
 use super::yaml_edit::yaml_editor;
 use crate::app::AppShell;
 use crate::backend::exec::{builtin_node_shell_manifest, custom_node_shell_pod};
@@ -457,7 +457,7 @@ impl NodeShellsEditor {
         let icon = match at {
             Entry::Builtin => Some(IconName::Lock),
             Entry::Command(_) => Some(IconName::SquareTerminal),
-            Entry::Pod(_) => None,
+            Entry::Pod(_) => Some(IconName::Container),
         };
         h_flex()
             .id(("node-shell-entry", at.id()))
@@ -493,13 +493,13 @@ impl NodeShellsEditor {
             }
         };
         v_flex()
-            .w(px(220.))
+            .w(zpx(220.))
             .flex_none()
             .gap_2()
             .child(
                 v_flex()
                     .id("node-shell-list")
-                    .h(px(360.))
+                    .h(zpx(360.))
                     .overflow_y_scroll()
                     .gap_0p5()
                     .p_1()
@@ -528,7 +528,7 @@ impl NodeShellsEditor {
                         Button::new("node-shell-add")
                             .small()
                             .outline()
-                            .icon(IconName::Plus)
+                            .icon(IconName::Container)
                             .tooltip("New pod, from the built-in manifest")
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.add(false, window, cx)),
@@ -558,7 +558,7 @@ impl NodeShellsEditor {
                         Button::new("node-shell-delete")
                             .small()
                             .outline()
-                            .icon(IconName::Delete)
+                            .icon(IconName::Trash)
                             .tooltip("Delete the selected pod or command")
                             .disabled(!custom)
                             .on_click(cx.listener(|this, _, _, cx| this.delete(cx))),
@@ -584,7 +584,7 @@ impl NodeShellsEditor {
             h_flex()
                 .gap_2()
                 .items_center()
-                .child(div().w(px(80.)).text_color(t.text_muted).child(label))
+                .child(div().w(zpx(80.)).text_color(t.text_muted).child(label))
                 .child(div().flex_1().min_w_0().child(Input::new(input).small()))
         };
         let text = |label: &'static str| label.into_any_element();
@@ -598,7 +598,7 @@ impl NodeShellsEditor {
                     .child(field(text("Name"), &p.name))
                     .child(
                         Editor::new(&p.manifest)
-                            .h(px(272.))
+                            .h(zpx(272.))
                             .aria_label("Node-shell pod manifest"),
                     )
                     .child(field(text("Container"), &p.container))
@@ -637,7 +637,7 @@ impl NodeShellsEditor {
                 .child(
                     Editor::new(&self.builtin)
                         .readonly(true)
-                        .h(px(360.))
+                        .h(zpx(360.))
                         .aria_label("Built-in node-shell pod"),
                 )
                 .into_any_element(),
@@ -664,7 +664,7 @@ pub fn placeholder_help(id: &'static str, cx: &App) -> impl IntoElement {
         .id(id)
         .child(
             Icon::new(IconName::CircleQuestionMark)
-                .size(px(14.))
+                .size(zpx(14.))
                 .text_color(t.text_muted),
         )
         .tooltip(|window, cx| {
@@ -702,11 +702,11 @@ impl AppShell {
         // One dialog at a time: e.g. Settings makes way.
         window.close_dialog(cx);
         let editor = cx.new(|cx| NodeShellsEditor::new(window, cx));
-        window.open_dialog(cx, move |dialog, _, _| {
+        window.open_dialog(cx, move |dialog, window, cx| {
             let on_ok = editor.clone();
             dialog
                 .title("Node Shells")
-                .w(px(880.))
+                .w(dpx(880., window, cx))
                 .child(editor.clone())
                 .footer(
                     DialogFooter::new()

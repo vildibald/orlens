@@ -21,6 +21,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::backend::clients::{KubeconfigSummary, Logins};
+use crate::backend::context_tabs::secret_request;
 use crate::backend::discovery::{self, API_NAV_PREFIX, ApiResourceInfo};
 use crate::backend::freelens;
 use crate::backend::kubeconfig::{ContextInfo, Source};
@@ -43,11 +44,13 @@ use crate::ui::overview::{OverviewEvent, OverviewPage};
 use crate::ui::port_forwards::{self, PortForward};
 use crate::ui::resource_table::warm::{ViewKey, WarmViews};
 use crate::ui::resource_table::{Extra, ResourceView, builtin_nav, each_table, nav_namespaced};
+use crate::ui::secret_prompt::Retry;
 use crate::ui::terminal::ShellTab;
 use crate::ui::volume_usage::VolumeUsageState;
 use crate::ui::yaml_edit::{YamlEditTab, YamlTab};
 use crate::ui::{
-    actions, bottom_dock, commands, details, hotbar, main_area, sidebar, status_bar, theme::tokens,
+    actions, bottom_dock, commands, details, hotbar, main_area, sidebar, status_bar,
+    theme::{dpx, tokens},
 };
 
 /// How often the active context is re-probed to notice lost connections.
@@ -560,10 +563,10 @@ impl AppShell {
     pub fn manage_kubeconfigs(window: &mut Window, cx: &mut Context<Self>) {
         let shell = cx.entity().downgrade();
         let manager = cx.new(|cx| KubeconfigManager::new(shell, cx));
-        window.open_dialog(cx, move |dialog, _, _| {
+        window.open_dialog(cx, move |dialog, window, cx| {
             dialog
                 .title("Loaded kubeconfigs")
-                .w(px(640.))
+                .w(dpx(640., window, cx))
                 .child(manager.clone())
         });
     }
@@ -584,7 +587,7 @@ impl AppShell {
             let (on_ok_text, on_ok_shell) = (text.clone(), shell.clone());
             dialog
                 .title("Paste kubeconfig")
-                .w(px(640.))
+                .w(dpx(640., window, cx))
                 .child(Textarea::new(&text).font_family(tokens(cx).font_mono))
                 .footer(
                     DialogFooter::new()
@@ -781,6 +784,16 @@ impl AppShell {
             };
             let _ = this.update_in(cx, |this, window, cx| {
                 let ok = res.is_ok();
+                // Its tab's fetch command wants a password: ask, then connect again.
+                if let Some(req) = res.as_ref().err().and_then(secret_request) {
+                    let n = name.clone();
+                    let retry: Retry = Rc::new(move |this, window, cx| {
+                        if this.active_context.as_ref() == Some(&n) {
+                            this.switch_context(n.clone(), window, cx);
+                        }
+                    });
+                    Self::ask_tab_secret(req, retry, window, cx);
+                }
                 this.set_conn(&name, res);
                 if this.active_context.as_ref() == Some(&name) {
                     if ok {

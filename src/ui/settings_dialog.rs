@@ -18,9 +18,9 @@ use crate::ui::theme::ICON_BUTTON;
 use super::commands::{open_settings_file, set_zoom, step_zoom};
 use super::node_shells::{self, NodeShellChoice};
 use super::sections_editor::Start;
-use super::theme::{self, tokens, zpx};
+use super::theme::{self, dpx, tokens, zpx};
 use crate::app::AppShell;
-use crate::settings::{AppSettings, ThemePref};
+use crate::settings::{AccentPref, AppSettings, ThemePref};
 
 /// The theme choices, in the order they are shown.
 const THEMES: [(ThemePref, &str, Option<IconName>); 3] = [
@@ -32,10 +32,10 @@ const THEMES: [(ThemePref, &str, Option<IconName>); 3] = [
 impl AppShell {
     pub fn open_settings(window: &mut Window, cx: &mut Context<Self>) {
         let shell = cx.entity().downgrade();
-        window.open_dialog(cx, move |dialog, _, cx| {
+        window.open_dialog(cx, move |dialog, window, cx| {
             dialog
                 .title("Settings")
-                .w(px(560.))
+                .w(dpx(560., window, cx))
                 .child(body(&shell, cx))
                 .footer(
                     DialogFooter::new().child(
@@ -81,6 +81,7 @@ fn body(shell: &WeakEntity<AppShell>, cx: &App) -> impl IntoElement {
         .child(
             group("Appearance", cx)
                 .child(row("Theme", theme_picker(cx)))
+                .child(row("Accent", accent_picker(cx)))
                 .child(row("Zoom", zoom_controls(cx))),
         )
         .child(
@@ -188,6 +189,30 @@ fn theme_picker(cx: &App) -> ButtonGroup {
                 theme::set_theme(*p, window, cx);
             }
         })
+}
+
+/// Round color swatches, the current accent ringed.
+fn accent_picker(cx: &App) -> impl IntoElement {
+    let current = AppSettings::get(cx).accent;
+    let t = tokens(cx);
+    h_flex().gap_1p5().flex_wrap().children(AccentPref::ALL.into_iter().enumerate().map(
+        |(i, a)| {
+            let selected = a == current;
+            div()
+                .id(("accent", i))
+                .size(zpx(20.))
+                .rounded_full()
+                .border_2()
+                .border_color(if selected { t.text } else { gpui_kit::transparent_black() })
+                .p(px(2.))
+                .cursor_pointer()
+                .tooltip(move |window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(a.label()).build(window, cx)
+                })
+                .on_click(move |_, window, cx| theme::set_accent(a, window, cx))
+                .child(div().size_full().rounded_full().bg(gpui_kit::rgb(a.rgb())))
+        },
+    ))
 }
 
 /// The default node-shell pod or command, picked from a dropdown.
@@ -317,6 +342,30 @@ mod tests {
             assert_eq!(Theme::global(cx).mode, want);
             theme::set_theme(ThemePref::Dark, window, cx);
             assert_eq!(tokens(cx).window_bg, dark_bg);
+        });
+    }
+
+    #[gpui::test]
+    fn settings_dialog_switches_accent(cx: &mut gpui::TestAppContext) {
+        use crate::settings::AccentPref;
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            testutil::init(cx, ClientPool::default(), testutil::settings_dir("accent"));
+        });
+        let (window, _app) = testutil::open_app(cx);
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            theme::set_accent(AccentPref::Purple, window, cx);
+            let want: gpui::Hsla = gpui::rgb(0x7764d8).into();
+            assert_eq!(tokens(cx).accent, want);
+            assert_eq!(Theme::global(cx).colors.primary, want);
+            let saved = AppSettings::load(
+                cx.global::<AppSettings>()
+                    .path()
+                    .and_then(|p| p.parent().map(Into::into)),
+            );
+            assert_eq!(saved.value.accent, AccentPref::Purple);
         });
     }
 }
