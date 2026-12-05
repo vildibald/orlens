@@ -312,16 +312,17 @@ pub enum ThemePref {
 }
 
 /// The accent color: one of Ubuntu's (Yaru) accents, Orange by default, or
-/// Orlens' own blue.
+/// Indigo.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AccentPref {
-    Orlens,
+    #[serde(alias = "orlens")]
+    Indigo,
     #[default]
     Orange,
     Bark,
-    Sage,
-    Olive,
+    Gold,
+    Burgundy,
     Viridian,
     PrussianGreen,
     Blue,
@@ -335,15 +336,15 @@ impl AccentPref {
     pub const ALL: [Self; 11] = [
         Self::Orange,
         Self::Bark,
-        Self::Sage,
-        Self::Olive,
+        Self::Gold,
+        Self::Burgundy,
         Self::Viridian,
         Self::PrussianGreen,
         Self::Blue,
         Self::Purple,
         Self::Magenta,
         Self::Red,
-        Self::Orlens,
+        Self::Indigo,
     ];
 
     pub fn is_default(&self) -> bool {
@@ -352,11 +353,11 @@ impl AccentPref {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Orlens => "Orlens",
+            Self::Indigo => "Indigo",
             Self::Orange => "Orange",
             Self::Bark => "Bark",
-            Self::Sage => "Sage",
-            Self::Olive => "Olive",
+            Self::Gold => "Gold",
+            Self::Burgundy => "Burgundy",
             Self::Viridian => "Viridian",
             Self::PrussianGreen => "Prussian Green",
             Self::Blue => "Blue",
@@ -369,11 +370,11 @@ impl AccentPref {
     /// The accent as 0xRRGGBB.
     pub fn rgb(self) -> u32 {
         match self {
-            Self::Orlens => 0x3574f0,
+            Self::Indigo => 0x5b5bd6,
             Self::Orange => 0xe95420,
             Self::Bark => 0x787859,
-            Self::Sage => 0x657b69,
-            Self::Olive => 0x4b8501,
+            Self::Gold => 0xd4a017,
+            Self::Burgundy => 0x9b1b3a,
             Self::Viridian => 0x03875b,
             Self::PrussianGreen => 0x308280,
             Self::Blue => 0x0073e5,
