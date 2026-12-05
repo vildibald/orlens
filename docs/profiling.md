@@ -3,7 +3,8 @@
 Date 2026-12-05, macOS arm64, orlens v0.2.2 (main @ 2775ca5).
 
 ## Setup
-- Docker daemon returned HTTP 500, so `demo/cluster.sh` (k3s) could not run. Used the built-in synthetic demo: `ORLENS_DEMO_PODS=<n> ORLENS_FPS=1`. This feeds ~1000 row events/s plus a synthetic metrics sample every 2 s. It exercises the row store, sort, table render and metrics history, but **not** the real kube client, TLS, JSON decode or watchers.
+- Two runs. (1) The built-in synthetic demo, `ORLENS_DEMO_PODS=<n> ORLENS_FPS=1`: ~1000 row events/s plus a synthetic metrics sample every 2 s. It exercises the row store, sort, table render and metrics history, but not the kube client, TLS, JSON decode or watchers. (2) A real cluster: `demo/cluster.sh up` (3-node k3s in Docker, OpenTelemetry Demo, 54 pods across all namespaces), orlens connected via `KUBECONFIG`, Pods view on all namespaces with a pod's details drawer open. See "Real cluster run" below.
+- `demo/cluster.sh up` aborts on macOS: its inotify preflight reads `/proc/sys/fs/inotify/max_user_instances`, which does not exist there, so it falls back to 0 and refuses to start. The Docker VM itself has 8192. The run used a temporary copy with that check skipped.
 - Binary: `cargo build --release` with `strip=false`, `debug=line-tables-only` (same LTO/opt as shipping), built into a separate target dir. Repo untouched.
 - Tools: `sample` (20 s, 1 ms), `footprint`, `vmmap -summary`, `heap`. Xcode/xctrace unavailable. Window was open but idle (no user interaction), so this is the steady-state "live table" cost.
 
@@ -51,12 +52,30 @@ Findings:
 3. Remaining time is gpui layout/paint for a mostly-static table. Rendering is already virtualized. The layout cost (taffy) suggests rows re-request layout on every frame while the HUD (`ORLENS_FPS`) or data changes; making the table redraw only when `refresh_order` returned true or the viewport changed would cut it.
 4. The CPU is spent even with an idle window because the demo emits ~1000 events/s. A real cluster will usually be far quieter, so this measures worst-case churn, not typical use.
 
+## Real cluster run (54 pods, watches + details drawer open)
+
+| Metric | Value |
+|---|---|
+| Footprint | 394 MB (IOSurface 148 MB, graphics 164 MB, malloc small 39 MB, IOAccelerator 10 MB) |
+| RSS (`ps`) | ~75 MB |
+| malloc allocated / reserved | 30 MB / 100 MB (34% fragmentation, 71k nodes) |
+| CPU, idle window | 0.6-4.4% of one core; ~0.6% of samples busy in a 20 s capture |
+
+Findings:
+1. **Footprint is the same as the demo at 1k-10k pods (324-394 MB).** With 54 pods the data is a rounding error; the footprint is the graphics surfaces plus the Rust/gpui runtime baseline (~25-30 MB malloc). This confirms demo finding 1: the window, not the cluster data, is the memory cost.
+2. **RSS and footprint disagree by 5x** (75 MB vs 394 MB), because IOSurface and graphics memory count toward the footprint but not RSS. The status bar's memory readout uses `ps -o rss=` (`src/backend/stats.rs:55`), so it shows ~75 MB while Activity Monitor shows ~390 MB. Reading the real footprint (e.g. `footprint`, or `proc_pid_rusage` via a safe wrapper) would match what users see.
+3. **The status bar spawns a process every 2 s on the main thread.** `StatusStats::sample` (`src/app.rs:253`) runs `ps` with `Command::output()` inside a task that updates on the foreground executor. It was the largest single non-idle item in the capture: 67 of ~92 busy top-of-stack samples (posix_spawn 24, waiting for output 38). It blocks the UI thread for each spawn and burns CPU while the app is otherwise idle. Move it to a background thread, or read it without spawning.
+4. **Idle CPU is low.** With a quiet cluster, remaining busy samples are gpui layout (`BoundsTree::insert`, taffy flexbox) and memmove during redraws. The re-sort hotspot from the demo run does not appear at this scale or event rate, so it matters for large or churny clusters only.
+5. Watch, JSON decode and row conversion cost was not visible in the capture (no tokio frames among the busy samples). A larger real cluster, or a burst of pod churn (e.g. scaling a deployment), would be needed to stress them.
+
 ## Recommended actions (by impact)
 1. Investigate and cap the ~150-300 MB graphics surfaces (IOSurface/drawables): the dominant memory consumer.
 2. Throttle/coalesce `refresh_order`; skip when the changed key is not part of the sort; do not re-sort on metrics ticks unless sorting by usage.
 3. Reduce per-row metrics history overhead (0.5 KB/pod), e.g. a compact ring buffer per row (`[u16;40]`-style quantization or a shared time-indexed column).
 4. Intern `owner_kind` (and `Arc<str>` names where possible) to reduce allocation count and fragmentation.
-5. Re-run against a real cluster (fix Docker, `demo/cluster.sh up`) to cover the kube client, JSON decode and watch paths, which this synthetic run bypasses.
+5. Replace the `ps` spawn in the status bar with an in-process read on a background thread, and show the real footprint rather than RSS on macOS.
+6. Fix the `demo/cluster.sh` inotify preflight on macOS (check inside the Docker VM, e.g. `docker run --rm --privileged alpine cat /proc/sys/fs/inotify/max_user_instances`).
+7. Stress the real watch path with a large cluster or heavy pod churn; the 54-pod run is too small to show it.
 
 ## Raw artifacts
 In `/private/tmp/claude-503/-Users-A200202434-orlens/aa4fd961-c2cc-437b-bed9-fe6abf4def1a/scratchpad/`: `sample.txt` (CPU call tree), `footprint.txt`, `vmmap.txt`, `heap.txt`, symbolized binary at `target/release/orlens`.
