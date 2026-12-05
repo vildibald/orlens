@@ -155,8 +155,8 @@ fn shell_button(pod: bool, uid: &Uid, cx: &Context<AppShell>) -> AnyElement {
         .tooltip(if pod {
             "Open a shell in the pod in a new tab"
         } else {
-            "Open a shell on the node in a new tab (starts a pod); \
-             right-click to pick the pod"
+            "Open a shell on the node in a new tab (in a pod, or with a \
+             command of yours); right-click to pick which"
         })
         .on_click(cx.listener(move |this, _, window, cx| {
             if pod {

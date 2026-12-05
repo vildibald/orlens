@@ -26,6 +26,48 @@ pub struct ContextInfo {
     /// The cluster sets `insecure-skip-tls-verify: true`: kube does not
     /// check the API server's certificate.
     pub insecure_tls: bool,
+    /// The context tab it came from, if any (else a loaded source or the
+    /// default kubeconfig).
+    pub tab: Option<TabOrigin>,
+}
+
+/// Contexts a tab of the contexts window adds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TabSource {
+    /// The tab's name.
+    pub tab: String,
+    pub kind: TabSourceKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TabSourceKind {
+    /// Every kubeconfig file directly inside a folder.
+    Folder(PathBuf),
+    /// A kubeconfig fetched for one item of the tab's list. Its names are
+    /// scoped to the item (see [`scope_kubeconfig`]) so that items' users
+    /// and clusters never shadow each other.
+    Fetched { item: String, path: PathBuf },
+}
+
+impl TabSource {
+    fn describe(&self) -> String {
+        match &self.kind {
+            TabSourceKind::Folder(p) => format!("tab {}: folder {}", self.tab, p.display()),
+            TabSourceKind::Fetched { item, path } => {
+                format!("tab {}: {item} ({})", self.tab, path.display())
+            }
+        }
+    }
+}
+
+/// Where a context of a tab is defined.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TabOrigin {
+    pub tab: String,
+    /// The kubeconfig file that defines it.
+    pub file: PathBuf,
+    /// The list item it was fetched for; `None` in a folder tab.
+    pub item: Option<String>,
 }
 
 pub struct LoadedKubeconfig {
@@ -53,9 +95,9 @@ pub enum Source {
 }
 
 /// Read and merge the default kubeconfig (`KUBECONFIG` or `~/.kube/config`),
-/// `extra`, then the kubeconfigs in `pasted_dir`, and prepare exec plugins.
-/// Earlier entries win on name clashes. Blocking (file IO); run off the
-/// async workers.
+/// `extra`, the kubeconfigs in `pasted_dir`, then `tabs`, and prepare exec
+/// plugins. Earlier entries win on name clashes. Blocking (file IO); run off
+/// the async workers.
 ///
 /// Nothing here is fatal: a missing default kubeconfig is fine, and a source
 /// that fails to load is skipped with a warning, so one moved file cannot
@@ -63,20 +105,25 @@ pub enum Source {
 ///
 /// `current` comes from the default kubeconfig only (its `current-context`,
 /// else its first context): loaded sources never pick a context by themselves.
-pub fn load(extra: &[Source], pasted_dir: Option<&Path>) -> LoadedKubeconfig {
-    assemble(Kubeconfig::read(), extra, pasted_dir)
+pub fn load(extra: &[Source], tabs: &[TabSource], pasted_dir: Option<&Path>) -> LoadedKubeconfig {
+    assemble(Kubeconfig::read(), extra, tabs, pasted_dir)
 }
 
 /// [`load`] without the default kubeconfig, so tests never see the
 /// developer's own clusters.
 #[cfg(test)]
-pub fn load_isolated(extra: &[Source], pasted_dir: Option<&Path>) -> LoadedKubeconfig {
-    assemble(Err(KubeconfigError::FindPath), extra, pasted_dir)
+pub fn load_isolated(
+    extra: &[Source],
+    tabs: &[TabSource],
+    pasted_dir: Option<&Path>,
+) -> LoadedKubeconfig {
+    assemble(Err(KubeconfigError::FindPath), extra, tabs, pasted_dir)
 }
 
 fn assemble(
     default: Result<Kubeconfig, KubeconfigError>,
     extra: &[Source],
+    tabs: &[TabSource],
     pasted_dir: Option<&Path>,
 ) -> LoadedKubeconfig {
     let mut warnings = Vec::new();
@@ -103,7 +150,8 @@ fn assemble(
     let (mut gates, mut seen) = (Gates::new(), HashSet::new());
     trust::note(&mut gates, &mut seen, &raw, &Origin::Default);
     for src in extra {
-        match read_parts(src).and_then(|(kc, parts)| Ok((merge(&raw, kc, src)?, parts))) {
+        match read_parts(src).and_then(|(kc, parts)| Ok((merge(&raw, kc, &src.describe())?, parts)))
+        {
             Ok((merged, parts)) => {
                 raw = merged;
                 for (kc, origin) in &parts {
@@ -118,7 +166,7 @@ fn assemble(
     }
     // The store folder may be missing or empty; its files are not reported.
     if let Some((kc, files)) = pasted_dir.and_then(|d| read_folder_parts(d).ok())
-        && let Ok(merged) = merge(&raw, kc, &Source::Folder(PathBuf::new()))
+        && let Ok(merged) = merge(&raw, kc, "pasted kubeconfigs")
     {
         raw = merged;
         for (file, kc) in &files {
@@ -129,7 +177,50 @@ fn assemble(
             trust::note(&mut gates, &mut seen, kc, &origin);
         }
     }
-    let contexts = context_infos(&raw);
+    let mut origins: HashMap<String, TabOrigin> = HashMap::new();
+    for t in tabs {
+        match read_tab_parts(t) {
+            Ok((kc, parts)) => {
+                let before: HashSet<String> = raw.contexts.iter().map(|c| c.name.clone()).collect();
+                for c in kc.contexts.iter().filter(|c| before.contains(&c.name)) {
+                    warnings.push(format!(
+                        "{}: context {} is already loaded from elsewhere; skipped",
+                        t.describe(),
+                        c.name
+                    ));
+                }
+                match merge(&raw, kc, &t.describe()) {
+                    Ok(merged) => raw = merged,
+                    Err(e) => {
+                        warnings.push(format!("{e:#}"));
+                        continue;
+                    }
+                }
+                for (kc, origin) in &parts {
+                    trust::note(&mut gates, &mut seen, kc, origin);
+                    let Origin::File { file, .. } = origin else {
+                        continue;
+                    };
+                    for c in kc.contexts.iter().filter(|c| !before.contains(&c.name)) {
+                        origins.entry(c.name.clone()).or_insert_with(|| TabOrigin {
+                            tab: t.tab.clone(),
+                            file: file.clone(),
+                            item: match &t.kind {
+                                TabSourceKind::Fetched { item, .. } => Some(item.clone()),
+                                TabSourceKind::Folder(_) => None,
+                            },
+                        });
+                    }
+                }
+            }
+            Err(e) if is_empty_folder(&e) => {}
+            Err(e) => warnings.push(format!("{e:#}")),
+        }
+    }
+    let mut contexts = context_infos(&raw);
+    for c in &mut contexts {
+        c.tab = origins.remove(&c.name);
+    }
     warnings.extend(prepare_exec(&mut raw, search_path()));
     trust::resolve(&mut gates, &raw);
     LoadedKubeconfig {
@@ -141,10 +232,10 @@ fn assemble(
     }
 }
 
-fn merge(base: &Kubeconfig, next: Kubeconfig, src: &Source) -> Result<Kubeconfig> {
+fn merge(base: &Kubeconfig, next: Kubeconfig, what: &str) -> Result<Kubeconfig> {
     base.clone()
         .merge(next)
-        .with_context(|| format!("merging {}", src.describe()))
+        .with_context(|| format!("merging {what}"))
 }
 
 impl Source {
@@ -199,6 +290,58 @@ fn read_parts(src: &Source) -> Result<(Kubeconfig, Parts)> {
     let (kc, parts) = res.with_context(|| src.describe())?;
     anyhow::ensure!(!kc.contexts.is_empty(), "no contexts in {}", src.describe());
     Ok((kc, parts))
+}
+
+/// Read one tab source: a folder as [`Source::Folder`] does, or a fetched
+/// kubeconfig with its names scoped to its item.
+fn read_tab_parts(t: &TabSource) -> Result<(Kubeconfig, Parts)> {
+    match &t.kind {
+        TabSourceKind::Folder(dir) => read_parts(&Source::Folder(dir.clone())),
+        TabSourceKind::Fetched { item, path } => {
+            let kc = Kubeconfig::read_from(path)
+                .map(|kc| scope_kubeconfig(kc, item))
+                .with_context(|| t.describe())?;
+            anyhow::ensure!(!kc.contexts.is_empty(), "no contexts in {}", t.describe());
+            let origin = Origin::File {
+                file: path.clone(),
+                source: SourceRef::File(path.clone()),
+            };
+            Ok((kc.clone(), vec![(kc, origin)]))
+        }
+    }
+}
+
+/// `kc` with its names scoped to `item`, so kubeconfigs fetched for
+/// different items can be merged: users and clusters become `item/name`;
+/// a context keeps its name if it contains `item`, else becomes `item`
+/// (when it is the only one) or `item/name`.
+pub fn scope_kubeconfig(mut kc: Kubeconfig, item: &str) -> Kubeconfig {
+    let scoped = |n: &str| format!("{item}/{n}");
+    let single = kc.contexts.len() == 1;
+    let context_name = |n: &str| {
+        if n.contains(item) {
+            n.to_owned()
+        } else if single {
+            item.to_owned()
+        } else {
+            scoped(n)
+        }
+    };
+    for c in &mut kc.clusters {
+        c.name = scoped(&c.name);
+    }
+    for a in &mut kc.auth_infos {
+        a.name = scoped(&a.name);
+    }
+    kc.current_context = kc.current_context.as_deref().map(context_name);
+    for c in &mut kc.contexts {
+        c.name = context_name(&c.name);
+        if let Some(ctx) = c.context.as_mut() {
+            ctx.cluster = scoped(&ctx.cluster);
+            ctx.user = ctx.user.as_deref().map(scoped);
+        }
+    }
+    kc
 }
 
 /// Identifies pasted text within this run.
@@ -314,6 +457,7 @@ fn context_infos(kc: &Kubeconfig) -> Vec<ContextInfo> {
                 server,
                 exec_command,
                 insecure_tls,
+                tab: None,
             }
         })
         .collect()
@@ -479,7 +623,7 @@ fn bundled_tool_dirs_in(exe_dir: &Path) -> Vec<PathBuf> {
 /// The user's login shell is deliberately not asked for its `PATH`: that
 /// would run their shell profile just to load a kubeconfig. Version-manager
 /// shims and the usual install folders cover launcher-started apps instead.
-fn search_path() -> &'static [PathBuf] {
+pub fn search_path() -> &'static [PathBuf] {
     static PATH: OnceLock<Vec<PathBuf>> = OnceLock::new();
     PATH.get_or_init(|| {
         let home = std::env::var_os("HOME").map(PathBuf::from);
@@ -764,6 +908,7 @@ contexts:
                 server: Some("https://a.example:6443".into()),
                 exec_command: Some("fake-plugin".into()),
                 insecure_tls: false,
+                tab: None,
             }
         );
     }
@@ -1053,6 +1198,7 @@ contexts:
                 Source::File(missing.clone()),
                 Source::File(dir.join("b.yaml")),
             ],
+            &[],
             Some(&pasted),
         );
         let names: Vec<_> = loaded.contexts.iter().map(|c| c.name.as_str()).collect();
@@ -1077,6 +1223,7 @@ contexts:
                 Source::Folder(empty.clone()),
                 Source::Folder(dir.join("gone")),
             ],
+            &[],
             None,
         );
         assert_eq!(loaded.contexts.len(), 0);
@@ -1120,6 +1267,7 @@ contexts:
         let loaded = assemble(
             Kubeconfig::from_yaml(A),
             &[Source::Folder(kube.clone())],
+            &[],
             Some(&pasted),
         );
         assert_eq!(loaded.gates["ua"].origin, Origin::Default);
@@ -1139,9 +1287,126 @@ contexts:
         let loaded = assemble(
             Kubeconfig::from_yaml(A),
             &[],
+            &[],
             Some(Path::new("/nonexistent/orlens-pasted")),
         );
         assert_eq!(loaded.current.as_deref(), Some("a"));
         assert_eq!(loaded.warnings, Vec::<String>::new());
+    }
+
+    /// One kubeconfig with two contexts on one cluster, as a tool might
+    /// hand out for item `prod-api`.
+    const TWO: &str = r"
+apiVersion: v1
+kind: Config
+current-context: readonly@prod-api
+clusters:
+- name: prod-api
+  cluster: { server: https://prod.example }
+users:
+- name: me
+  user: { token: r }
+- name: me-rw
+  user: { token: w }
+contexts:
+- name: elevated@prod-api
+  context: { cluster: prod-api, user: me-rw }
+- name: readonly@prod-api
+  context: { cluster: prod-api, user: me }
+";
+
+    #[test]
+    fn fetched_kubeconfigs_are_scoped_to_their_item() {
+        let kc = scope_kubeconfig(Kubeconfig::from_yaml(TWO).unwrap(), "prod-api");
+        let names: Vec<_> = kc.contexts.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["elevated@prod-api", "readonly@prod-api"]);
+        assert_eq!(kc.current_context.as_deref(), Some("readonly@prod-api"));
+        let ctx = kc.contexts[1].context.as_ref().unwrap();
+        assert_eq!(ctx.cluster, "prod-api/prod-api");
+        assert_eq!(ctx.user.as_deref(), Some("prod-api/me"));
+        assert_eq!(kc.auth_infos[1].name, "prod-api/me-rw");
+
+        // One context that does not name the item: it becomes the item.
+        let kc = scope_kubeconfig(Kubeconfig::from_yaml(B).unwrap(), "team-reg");
+        assert_eq!(kc.contexts[0].name, "team-reg");
+        assert_eq!(kc.current_context.as_deref(), Some("team-reg"));
+
+        // Several that do not: each is prefixed.
+        let both = Kubeconfig::from_yaml(A)
+            .unwrap()
+            .merge(Kubeconfig::from_yaml(B).unwrap())
+            .unwrap();
+        let kc = scope_kubeconfig(both, "x");
+        let names: Vec<_> = kc.contexts.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["x/a", "x/b"]);
+    }
+
+    #[test]
+    fn tab_contexts_know_their_tab_and_lose_clashes() {
+        let dir = tmp_dir("tabs");
+        let folder = dir.join("folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("b.yaml"), B).unwrap();
+        std::fs::write(dir.join("one.yaml"), B).unwrap();
+        std::fs::write(dir.join("two.yaml"), B).unwrap();
+        let fetched = |item: &str, file: &str| TabSource {
+            tab: "team".into(),
+            kind: TabSourceKind::Fetched {
+                item: item.into(),
+                path: dir.join(file),
+            },
+        };
+        let loaded = assemble(
+            Kubeconfig::from_yaml(A),
+            &[],
+            &[
+                TabSource {
+                    tab: "local".into(),
+                    kind: TabSourceKind::Folder(folder.clone()),
+                },
+                fetched("one", "one.yaml"),
+                fetched("two", "two.yaml"),
+                // A folder that is gone adds nothing.
+                TabSource {
+                    tab: "dup".into(),
+                    kind: TabSourceKind::Folder(dir.join("missing")),
+                },
+            ],
+            None,
+        );
+        let tabs: Vec<_> = loaded
+            .contexts
+            .iter()
+            .map(|c| (c.name.as_str(), c.tab.as_ref().map(|t| t.tab.as_str())))
+            .collect();
+        assert_eq!(
+            tabs,
+            [
+                ("a", None),
+                ("b", Some("local")),
+                ("one", Some("team")),
+                ("two", Some("team"))
+            ]
+        );
+        let two = loaded.contexts[3].tab.as_ref().unwrap();
+        assert_eq!(two.file, dir.join("two.yaml"));
+        assert_eq!(two.item.as_deref(), Some("two"));
+        // Each item keeps its own user, though both files call it "ub".
+        assert!(loaded.raw.auth_infos.iter().any(|a| a.name == "one/ub"));
+        assert!(loaded.raw.auth_infos.iter().any(|a| a.name == "two/ub"));
+        assert_eq!(loaded.warnings, Vec::<String>::new());
+
+        let clash = assemble(
+            Kubeconfig::from_yaml(B),
+            &[],
+            &[TabSource {
+                tab: "local".into(),
+                kind: TabSourceKind::Folder(folder),
+            }],
+            None,
+        );
+        assert_eq!(clash.contexts.len(), 1);
+        assert_eq!(clash.contexts[0].tab, None);
+        assert_eq!(clash.warnings.len(), 1, "{:?}", clash.warnings);
     }
 }

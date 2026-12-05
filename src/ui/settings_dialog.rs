@@ -114,13 +114,23 @@ fn body(shell: &WeakEntity<AppShell>, cx: &App) -> impl IntoElement {
         )
         .child(
             group("Node Shell", cx)
-                .child(row("Pod a node's Shell starts", default_node_shell(cx)))
                 .child(row(
-                    "Pods besides the built-in one",
+                    "What a node's Shell starts",
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(node_shells::placeholder_help(
+                            "settings-node-shell-help",
+                            cx,
+                        ))
+                        .child(default_node_shell(cx)),
+                ))
+                .child(row(
+                    "Custom pods and local commands (e.g. ssh)",
                     Button::new("settings-node-shells")
                         .outline()
                         .small()
-                        .label("Edit Node Shell Pods…")
+                        .label("Edit Node Shells…")
                         .on_click(move |_, window, cx| {
                             node_shells_shell
                                 .update(cx, |_, cx| AppShell::open_node_shells_editor(window, cx))
@@ -180,7 +190,7 @@ fn theme_picker(cx: &App) -> ButtonGroup {
         })
 }
 
-/// The default node-shell pod, picked from a dropdown.
+/// The default node-shell pod or command, picked from a dropdown.
 fn default_node_shell(cx: &App) -> impl IntoElement {
     let current = node_shells::choices(cx)
         .into_iter()

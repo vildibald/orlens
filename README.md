@@ -10,14 +10,60 @@ Unlike Electron-based tools, orlens never keeps full API objects in memory. Watc
 
 ## Features
 
-- **All your contexts**, read from your kubeconfig, with OIDC / `kubelogin` exec auth and refresh-token logins. Auth programs (exec plugins, gcp `cmd-path`) from kubeconfigs pasted or loaded in orlens run only after you trust them, once per file or always for a whole source (or, for a kubeconfig loaded as a file, for every kubeconfig in its folder); the default kubeconfig is trusted as kubectl trusts it. Trust choices are kept in `~/.orlens/trusted-auth`. Bare auth commands are looked up on the `PATH` orlens started with, then in common install folders (`~/.krew/bin`, `~/.local/bin`, Homebrew, asdf/mise shims and so on); orlens never runs your shell profile to find them, and warns when a resolved program sits where other users could replace it. A login URL that a plugin prints is shown for you to copy, never opened by orlens.
+- **All your contexts**, in tabs: your kubeconfigs, folders, or contexts listed and fetched by commands of yours (see [Context tabs](#context-tabs)). Read from your kubeconfig, with OIDC / `kubelogin` exec auth and refresh-token logins. Auth programs (exec plugins, gcp `cmd-path`) from kubeconfigs pasted or loaded in orlens run only after you trust them, once per file or always for a whole source (or, for a kubeconfig loaded as a file, for every kubeconfig in its folder); the default kubeconfig is trusted as kubectl trusts it. Trust choices are kept in `~/.orlens/trusted-auth`. Bare auth commands are looked up on the `PATH` orlens started with, then in common install folders (`~/.krew/bin`, `~/.local/bin`, Homebrew, asdf/mise shims and so on); orlens never runs your shell profile to find them, and warns when a resolved program sits where other users could replace it. A login URL that a plugin prints is shown for you to copy, never opened by orlens.
 - **Resource views** for workloads, network, config, storage and cluster kinds, backed by watches: filter, sort, group, and a details drawer with metadata, labels, owners, conditions, events and YAML (with or without `managedFields`).
 - **YAML editing** with a diff against the server's dry-run result, and ConfigMap / Secret editors that mask secret values until you ask.
 - **Pod logs** in their own dock tabs: timestamps, follow with reconnect, ring-buffered and downloadable without a size limit.
-- **Shells** into containers, and node shells through a temporary pod that is cleaned up when the tab closes. Besides the built-in privileged pod, you can define your own node-shell pods in Settings (any Pod manifest, with an optional container and command) and pick a default. Right-click a node's Shell button to start another one.
+- **Shells** into containers, and node shells through a temporary pod that is cleaned up when the tab closes. Besides the built-in privileged pod, you can define your own node-shell pods in Settings (any Pod manifest, with an optional container and command), or local commands that reach the node without a pod (e.g. `ssh`, see [Node-shell commands](#node-shell-commands)), and pick a default. Right-click a node's Shell button to start another one.
 - **Port forwards** with local listeners and liveness, plus **metrics and charts** from metrics-server or a Prometheus found in the cluster.
 - **Overview pages** for workloads and the whole cluster, with warning events and usage history.
 - Demo mode: `ORLENS_DEMO_PODS=10000 ORLENS_FPS=1 cargo run --release` drives the UI without a cluster.
+
+### Context tabs
+
+The contexts window has tabs. **Kubeconfigs** holds the contexts of your default kubeconfig and of the kubeconfigs you loaded. Add your own tabs with **+**: each one is filled either from a **folder** of kubeconfigs, or by two **commands** of yours, for tools that know your clusters and hand out kubeconfigs:
+
+- The **list command** prints one item per line (blank lines and `#` comments are skipped). Its items show in the tab.
+- The **fetch command** gets a kubeconfig for item `{name}`. It prints the kubeconfig file's path (its last line), or the kubeconfig YAML itself, which orlens keeps in `~/.orlens/tabs/`. Click an item to fetch it and connect. With **Fetch on connect**, the kubeconfig is fetched again each time one of its contexts is opened, e.g. to renew short-lived credentials. **Fetch all again** runs the fetch command again for every kubeconfig the tab has fetched, and **Fetch kubeconfig again** (right-click a context) for one.
+
+Both commands run on your machine with `/bin/sh -c`; `{name}` and `{tab}` are filled in shell-quoted. Fetched kubeconfigs are scoped to their item so that items never shadow each other's credentials: users and clusters become `item/name`, and a context keeps its name if it contains the item, else becomes the item itself (or `item/name` when there are several). A tab can also pick its own default node shell. In `settings.toml`:
+
+```toml
+[[context_tabs]]
+name = "team-a"
+list_command = "my-tool clusters --team a"
+fetch_command = "my-tool kubeconfig {name}"
+fetch_on_connect = true
+node_shell = "ssh"
+
+[[context_tabs]]
+name = "lab"
+folder = "~/lab/kubeconfigs"
+```
+
+The node shell's `{kubeconfig_source}` and `{kubeconfig_dir}` point at the fetched file, so a tool's files kept next to its kubeconfigs (such as an SSH config) can be used.
+
+### Node-shell commands
+
+A node shell can run a command on your machine instead of starting a pod: for example, when your nodes are reachable over SSH. Add one in **Settings → Edit Node Shells…** with the terminal button. orlens fills in the placeholders for the node and runs the line with `/bin/sh -c` in a terminal tab. The same values are also set as environment variables, for scripts. Hover the **?** next to the command for this list:
+
+| Placeholder | Environment variable | Value |
+|---|---|---|
+| `{node}` | `ORLENS_NODE` | The node's name |
+| `{node_ip}` | `ORLENS_NODE_IP` | The node's internal IP (empty if it has none) |
+| `{context}` | `ORLENS_CONTEXT` | The kubeconfig context |
+| `{cluster}` | `ORLENS_CLUSTER` | The cluster name of the context |
+| `{kubeconfig}` | `KUBECONFIG` | A temporary kubeconfig set to the context, removed with the tab |
+| `{kubeconfig_source}` | `ORLENS_KUBECONFIG_SOURCE` | The kubeconfig file that defines the context (empty if pasted) |
+| `{kubeconfig_dir}` | `ORLENS_KUBECONFIG_DIR` | The folder of that file (empty if pasted) |
+
+Values are shell-quoted for you, so don't quote placeholders yourself. `${…}` and other braces are left to the shell. Example, for an SSH config kept next to each cluster's kubeconfig:
+
+```toml
+[[node_shell.commands]]
+name = "ssh"
+command = "ssh -F {kubeconfig_dir}/ssh-config {node} -t 'sudo su -'"
+```
 
 ## Install
 

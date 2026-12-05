@@ -1,6 +1,7 @@
 //! The dock's shell tabs: an interactive shell in a pod's container, on a
-//! node through a temporary privileged pod, or a local terminal whose
-//! `kubectl` targets the context it was opened on.
+//! node through a temporary privileged pod or a local command of the
+//! user's (e.g. `ssh`), or a local terminal whose `kubectl` targets the
+//! context it was opened on.
 //!
 //! Each tab is its own entity holding an `alacritty_terminal` [`Term`] fed by
 //! a TTY `exec` session (or a local PTY); keystrokes go back over the same
@@ -21,6 +22,7 @@ use alacritty_terminal::index::{Column, Line, Point as GridPoint, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::{Config, TermMode};
 use alacritty_terminal::vte::ansi::Processor;
+use futures::StreamExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
@@ -36,10 +38,10 @@ use super::resource_table::ResourceView;
 use super::theme::{Tokens, tokens, zpx};
 use crate::app::{AppShell, DockTab, FullObject};
 use crate::backend::exec::{self, ExecEvent, ExecTarget, NodeShell, NodeShellSpec};
-use crate::backend::local_shell;
 use crate::backend::store::{Uid, demo};
 use crate::backend::{Backend, StreamGuard, bridge};
-use crate::settings::AppSettings;
+use crate::backend::{local_shell, node_command};
+use crate::settings::{AppSettings, NodeShellKind};
 
 /// Font size at 100% zoom.
 const FONT_SIZE: Pixels = px(13.);
@@ -78,13 +80,31 @@ pub enum ShellKind {
     },
     /// The user's own shell on this machine, with `KUBECONFIG` set to a
     /// copy of the loaded kubeconfig on the view's context (and
-    /// `namespace`).
+    /// `namespace`); or, with `command`, a node-shell command of theirs.
     Local {
         namespace: Option<String>,
         /// Written once the tab opens; removed when it closes.
         kubeconfig: Option<PathBuf>,
+        command: Option<NodeCommand>,
     },
 }
+
+/// A node-shell command run on this machine instead of the user's shell.
+pub struct NodeCommand {
+    node: String,
+    node_ip: Option<String>,
+    /// The command's name in settings.
+    name: String,
+    /// The command line, placeholders not yet filled in.
+    template: String,
+    /// The tab's name: the node and the command's name.
+    label: String,
+    /// What runs, once filled in.
+    run: Option<CommandRun>,
+}
+
+/// A program and its arguments, and what to add to its environment.
+type CommandRun = (Vec<String>, Vec<(String, String)>);
 
 enum Status {
     /// Starting the node-shell pod, or writing a local terminal's
@@ -217,6 +237,35 @@ impl TerminalView {
         let kind = ShellKind::Local {
             namespace,
             kubeconfig: None,
+            command: None,
+        };
+        let mut this = Self::new(kind, context, cx);
+        this.start_local(cx);
+        this
+    }
+
+    /// Node-shell command `name` (`template`, placeholders not filled in)
+    /// for `node` (internal IP `node_ip`) of `context`, run on this machine.
+    pub fn node_command(
+        context: String,
+        node: String,
+        node_ip: Option<String>,
+        name: String,
+        template: String,
+        cx: &Context<Self>,
+    ) -> Self {
+        let label = format!("{node} · {name}");
+        let kind = ShellKind::Local {
+            namespace: None,
+            kubeconfig: None,
+            command: Some(NodeCommand {
+                node,
+                node_ip,
+                name,
+                template,
+                label,
+                run: None,
+            }),
         };
         let mut this = Self::new(kind, context, cx);
         this.start_local(cx);
@@ -234,7 +283,14 @@ impl TerminalView {
     /// The tab label: prefix, short prefix, namespace, name.
     pub fn label(&self) -> (&'static str, &'static str, &str, &str) {
         match (&self.kind, &self.target) {
-            (ShellKind::Node { label, .. }, _) => ("Node", "N", "", label),
+            (
+                ShellKind::Node { label, .. }
+                | ShellKind::Local {
+                    command: Some(NodeCommand { label, .. }),
+                    ..
+                },
+                _,
+            ) => ("Node", "N", "", label),
             (ShellKind::Local { .. }, _) => ("Terminal", "T", "", &self.context),
             (ShellKind::Pod, Some(t)) => ("Shell", "S", &t.namespace, &t.pod),
             (ShellKind::Pod, None) => ("Shell", "S", "", ""),
@@ -297,22 +353,49 @@ impl TerminalView {
         self.start(cx);
     }
 
-    /// Write the local terminal's kubeconfig, then start its shell.
+    /// Write the local terminal's kubeconfig (and fill in its node-shell
+    /// command, if any), then start its shell.
     fn start_local(&mut self, cx: &Context<Self>) {
-        let ShellKind::Local { namespace, .. } = &self.kind else {
+        let ShellKind::Local {
+            namespace, command, ..
+        } = &self.kind
+        else {
             return;
         };
         self.status = Status::Starting;
-        let (ctx, ns) = (self.context.clone(), namespace.clone());
-        let write =
-            Backend::global(cx).request(move |pool| local_shell::write_kubeconfig(pool, ctx, ns));
+        let ctx = self.context.clone();
+        let write = match command {
+            None => {
+                let ns = namespace.clone();
+                let write = Backend::global(cx)
+                    .request(move |pool| local_shell::write_kubeconfig(pool, ctx, ns));
+                futures::future::Either::Left(async move { Ok((write.await?, None)) })
+            }
+            Some(c) => {
+                let (node, ip, template) = (c.node.clone(), c.node_ip.clone(), c.template.clone());
+                let prepare = Backend::global(cx)
+                    .request(move |pool| node_command::prepare(pool, ctx, node, ip, template));
+                futures::future::Either::Right(async move {
+                    let p = prepare.await?;
+                    anyhow::Ok((p.kubeconfig, Some((p.argv, p.env))))
+                })
+            }
+        };
         cx.spawn(async move |this, cx| {
-            let res = write.await;
-            let path = res.as_ref().ok().cloned();
+            let res: anyhow::Result<(PathBuf, _)> = write.await;
+            let path = res.as_ref().ok().map(|(p, _)| p.clone());
             let alive = this
                 .update(cx, |v, cx| {
                     match res {
-                        Ok(path) => v.on_local_kubeconfig(path, cx),
+                        Ok((path, run)) => {
+                            if let ShellKind::Local {
+                                command: Some(c), ..
+                            } = &mut v.kind
+                            {
+                                c.run = run;
+                            }
+                            v.on_local_kubeconfig(path, cx);
+                        }
                         Err(e) => v.status = Status::Error(format!("{e:#}")),
                     }
                     cx.notify();
@@ -343,15 +426,26 @@ impl TerminalView {
 
     /// Open the exec session (the local shell, for a local terminal).
     fn start(&mut self, cx: &Context<Self>) {
-        if let ShellKind::Local { kubeconfig, .. } = &self.kind {
+        if let ShellKind::Local {
+            kubeconfig,
+            command,
+            ..
+        } = &self.kind
+        {
             let Some(path) = kubeconfig.clone() else {
                 return;
             };
+            let run = command.as_ref().and_then(|c| c.run.clone());
             let (in_tx, in_rx) = mpsc::unbounded_channel();
             let (size_tx, size_rx) = mpsc::unbounded_channel();
             let size = self.size;
-            let (rx, guard) = Backend::global(cx)
-                .stream(move |_| local_shell::session(path, in_rx, size_rx, size));
+            let (rx, guard) = Backend::global(cx).stream(move |_| match run {
+                None => local_shell::session(path, in_rx, size_rx, size).left_stream(),
+                Some((argv, env)) => {
+                    local_shell::command_session(argv, env, path, in_rx, size_rx, size)
+                        .right_stream()
+                }
+            });
             self.input = Some(in_tx);
             self.resize = Some(size_tx);
             self.guard = Some(guard);
@@ -682,6 +776,12 @@ impl TerminalView {
             (ShellKind::Node { .. }, Some(target)) => {
                 Some(format!("pod {}/{}", target.namespace, target.pod))
             }
+            (
+                ShellKind::Local {
+                    command: Some(c), ..
+                },
+                _,
+            ) => Some(format!("{} · on this machine", c.name)),
             (ShellKind::Local { namespace, .. }, _) => Some(namespace.as_ref().map_or_else(
                 || format!("kubectl → {}", self.context),
                 |ns| format!("kubectl → {} / {ns}", self.context),
@@ -902,8 +1002,8 @@ impl AppShell {
     }
 
     /// Open a shell on node `uid` (a row of the Nodes view) in a new tab,
-    /// in the custom pod named `pod` (the built-in one if not listed), or
-    /// in the user's default pod for `None`.
+    /// with the custom pod or command `pod` names (the built-in pod if not
+    /// listed), or the user's default for `None`.
     pub fn open_node_shell(
         &mut self,
         uid: &Uid,
@@ -922,23 +1022,31 @@ impl AppShell {
         if guard::refuse(&context, window, cx) {
             return;
         }
+        let tab_default = self.active_tab_node_shell(cx);
         let shells = &AppSettings::get(cx).node_shell;
-        let custom = match pod {
-            None => shells.default_pod(),
-            Some(NodeShellChoice::Builtin) => None,
-            Some(NodeShellChoice::Custom(name)) => shells.pod(Some(&name)),
+        let chosen = match pod {
+            None => shells.default_shell_for(tab_default.as_deref()),
+            Some(NodeShellChoice::Builtin) => NodeShellKind::Builtin,
+            Some(NodeShellChoice::Custom(name)) => shells.shell(Some(&name)),
         };
-        let (spec, name) = custom.map_or((NodeShellSpec::Builtin, None), |p| {
-            (
-                NodeShellSpec::Custom {
+        let view = match chosen {
+            NodeShellKind::Command(c) => {
+                let (name, template) = (c.name.clone(), c.command.clone());
+                let ip = self.view.node_ip(uid, cx);
+                cx.new(|cx| TerminalView::node_command(context, node.name, ip, name, template, cx))
+            }
+            NodeShellKind::Pod(p) => {
+                let spec = NodeShellSpec::Custom {
                     manifest: p.manifest.clone(),
                     command: p.command.clone(),
                     container: p.container.clone(),
-                },
-                Some(p.name.clone()),
-            )
-        });
-        let view = cx.new(|cx| TerminalView::node(context, node.name, spec, name.as_deref(), cx));
+                };
+                let name = p.name.clone();
+                cx.new(|cx| TerminalView::node(context, node.name, spec, Some(&name), cx))
+            }
+            NodeShellKind::Builtin => cx
+                .new(|cx| TerminalView::node(context, node.name, NodeShellSpec::Builtin, None, cx)),
+        };
         self.push_shell_tab(view, window, cx);
     }
 

@@ -4,7 +4,7 @@
 //! [`login::prelogin`], so an interactive login (kubelogin's browser flow)
 //! shows up in the UI and never blocks a tokio worker.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError};
@@ -16,11 +16,20 @@ use kube::Client;
 use kube::config::{Config, ExecConfig, KubeConfigOptions, Kubeconfig};
 use tokio::sync::{Mutex, RwLock, oneshot, watch};
 
-use super::kubeconfig::{self, AuthKind, ContextInfo, Source};
+use super::context_tabs::{self, TabState};
+use super::kubeconfig::{self, AuthKind, ContextInfo, Source, TabOrigin, TabSource};
 use super::kubeconfig_edit;
 use super::kubeconfig_store::Store;
 use super::login::{self, LOGIN_TIMEOUT, LoginError};
 use super::trust::{self, Gate, Gates, Origin, SourceRef, TrustRequest, TrustRequired, TrustScope};
+use crate::settings::ContextTab;
+
+/// How many kubeconfigs a whole tab fetches at once.
+const REFETCH_CONCURRENCY: usize = 4;
+
+/// A tab's kubeconfig fetched this recently is not fetched again on
+/// connect.
+const REFETCH_AFTER: Duration = Duration::from_secs(30);
 
 /// Cache key for the kubeconfig's `current-context`.
 const CURRENT: &str = "";
@@ -44,6 +53,30 @@ pub struct KubeconfigSummary {
     pub current: Option<String>,
     /// Remembered sources that failed to load and were skipped.
     pub warnings: Vec<String>,
+}
+
+/// The contexts window's tabs as last set, with each command tab's state.
+#[derive(Default)]
+struct Tabs {
+    settings: Vec<ContextTab>,
+    states: BTreeMap<String, TabState>,
+    /// When each (tab, item) was last fetched, so a fetch and the switch
+    /// to its context that follows do not fetch twice.
+    fetched_at: HashMap<(String, String), Instant>,
+}
+
+impl Tabs {
+    fn sources(&self) -> Vec<TabSource> {
+        context_tabs::sources(&self.settings, &self.states)
+    }
+
+    fn get(&self, name: &str) -> Result<ContextTab> {
+        self.settings
+            .iter()
+            .find(|t| t.name == name)
+            .cloned()
+            .with_context(|| format!("no context tab {name}"))
+    }
 }
 
 /// A kubeconfig loaded in the app, as the manage dialog lists it.
@@ -109,6 +142,10 @@ pub struct ClientPool {
     sources: Arc<Mutex<Vec<Source>>>,
     /// Where loaded sources persist; `None` keeps them in memory only.
     store: Option<Arc<Store>>,
+    /// The contexts window's tabs, their state and the sources they add.
+    tabs: Arc<Mutex<Tabs>>,
+    /// Contexts loaded from a tab, with where each is defined.
+    tab_origins: Arc<std::sync::Mutex<HashMap<String, TabOrigin>>>,
     /// Tests: never read the default kubeconfig.
     #[cfg(test)]
     isolated: bool,
@@ -291,6 +328,19 @@ impl ClientPool {
     /// # Errors
     /// If no kubeconfig defines `name` or its file cannot be read.
     pub async fn context_file(&self, name: String) -> Result<ContextFile> {
+        if let Some(origin) = self.tab_origin(&name) {
+            let p = origin.file;
+            return tokio::task::spawn_blocking(move || {
+                Ok(ContextFile {
+                    location: p.display().to_string(),
+                    text: std::fs::read_to_string(&p)
+                        .with_context(|| format!("reading {}", p.display()))?,
+                    path: Some(p),
+                })
+            })
+            .await
+            .context("kubeconfig reader panicked")?;
+        }
         let sources = self.sources.lock().await.clone();
         let pasted = self.store.as_ref().map(|s| s.pasted_dir());
         let defaults = self.default_paths();
@@ -325,6 +375,12 @@ impl ClientPool {
     /// # Errors
     /// If no kubeconfig defines `name` or the change cannot be saved.
     pub async fn delete_context(&self, name: String) -> Result<KubeconfigSummary> {
+        if let Some(origin) = self.tab_origin(&name) {
+            anyhow::bail!(
+                "{name} comes from the {} tab: change the tab's source instead",
+                origin.tab
+            );
+        }
         let mut sources = self.sources.lock().await;
         let current = sources.clone();
         let store = self.store.clone();
@@ -367,19 +423,204 @@ impl ClientPool {
         self.load_with(next).await
     }
 
+    /// The tab context `name` was loaded from, if any.
+    pub fn tab_origin(&self, name: &str) -> Option<TabOrigin> {
+        lock(&self.tab_origins).get(name).cloned()
+    }
+
+    /// Where tab state is kept: the store's, else (tests, no home) a
+    /// private temporary folder.
+    fn tabs_dir(&self) -> std::path::PathBuf {
+        self.store.as_ref().map_or_else(
+            || std::env::temp_dir().join(format!("orlens-tabs-{}", std::process::id())),
+            |s| s.tabs_dir(),
+        )
+    }
+
+    /// Replace the contexts window's tabs (reading each command tab's saved
+    /// state) and reload.
+    ///
+    /// # Errors
+    /// Only if the loader task dies.
+    pub async fn set_tabs(&self, tabs: Vec<ContextTab>) -> Result<KubeconfigSummary> {
+        let dir = self.tabs_dir();
+        let names: Vec<String> = tabs
+            .iter()
+            .filter(|t| t.is_command())
+            .map(|t| t.name.clone())
+            .collect();
+        let states = tokio::task::spawn_blocking(move || {
+            names
+                .into_iter()
+                .map(|n| {
+                    let s = context_tabs::read_state(&dir, &n);
+                    (n, s)
+                })
+                .collect::<BTreeMap<_, _>>()
+        })
+        .await
+        .context("tab state reader panicked")?;
+        let mut current = self.tabs.lock().await;
+        current.settings = tabs;
+        current.states = states;
+        drop(current);
+        self.load_kubeconfig().await
+    }
+
+    /// Command tab `tab`'s items: as last listed, or (with `refresh`) from
+    /// running its list command now, which is then remembered.
+    ///
+    /// # Errors
+    /// If there is no such tab, or the list command fails.
+    pub async fn tab_items(&self, tab: String, refresh: bool) -> Result<Vec<String>> {
+        let settings = self.tabs.lock().await.get(&tab)?;
+        if !refresh {
+            let tabs = self.tabs.lock().await;
+            return Ok(tabs.states.get(&tab).map_or_default(|s| s.items.clone()));
+        }
+        let items = context_tabs::list(&settings).await?;
+        let mut tabs = self.tabs.lock().await;
+        let state = tabs.states.entry(tab.clone()).or_default();
+        state.items.clone_from(&items);
+        let state = state.clone();
+        drop(tabs);
+        let dir = self.tabs_dir();
+        tokio::task::spawn_blocking(move || context_tabs::write_state(&dir, &tab, &state))
+            .await
+            .context("tab state writer panicked")??;
+        Ok(items)
+    }
+
+    /// Run command tab `tab`'s fetch command for `item`, remember the
+    /// kubeconfig and reload. Also returns the context to open for it.
+    ///
+    /// # Errors
+    /// If there is no such tab, the fetch fails, or the state cannot be
+    /// saved.
+    pub async fn fetch_tab_item(
+        &self,
+        tab: String,
+        item: String,
+    ) -> Result<(KubeconfigSummary, Option<String>)> {
+        let path = self.fetch_one(&tab, &item).await?;
+        self.save_tab_state(tab).await?;
+        let open = tokio::task::spawn_blocking(move || context_tabs::context_to_open(&path, &item))
+            .await
+            .context("kubeconfig reader panicked")?;
+        Ok((self.load_kubeconfig().await?, open))
+    }
+
+    /// Run command tab `tab`'s fetch command again for every item fetched
+    /// before (a few at a time), then reload once. Also returns each item
+    /// whose fetch failed, with why.
+    ///
+    /// # Errors
+    /// If there is no such tab, or the state cannot be saved.
+    pub async fn refetch_tab(
+        &self,
+        tab: String,
+    ) -> Result<(KubeconfigSummary, Vec<(String, String)>)> {
+        let items: Vec<String> = {
+            let tabs = self.tabs.lock().await;
+            tabs.get(&tab)?;
+            tabs.states
+                .get(&tab)
+                .map_or_default(|s| s.fetched.keys().cloned().collect())
+        };
+        let failed: Vec<(String, String)> = stream::iter(items)
+            .map(|item| async {
+                let res = self.fetch_one(&tab, &item).await;
+                res.err().map(|e| (item, format!("{e:#}")))
+            })
+            .buffer_unordered(REFETCH_CONCURRENCY)
+            .filter_map(future::ready)
+            .collect()
+            .await;
+        self.save_tab_state(tab).await?;
+        Ok((self.load_kubeconfig().await?, failed))
+    }
+
+    /// Run command tab `tab`'s fetch command for `item` and remember the
+    /// kubeconfig's path, without saving the tab's state or reloading.
+    async fn fetch_one(&self, tab: &str, item: &str) -> Result<PathBuf> {
+        let settings = self.tabs.lock().await.get(tab)?;
+        let dir = context_tabs::tab_dir(&self.tabs_dir(), tab);
+        let path = context_tabs::fetch(&settings, item, &dir).await?;
+        let mut tabs = self.tabs.lock().await;
+        tabs.fetched_at
+            .insert((tab.to_owned(), item.to_owned()), Instant::now());
+        tabs.states
+            .entry(tab.to_owned())
+            .or_default()
+            .fetched
+            .insert(item.to_owned(), path.clone());
+        drop(tabs);
+        Ok(path)
+    }
+
+    /// Save command tab `tab`'s state as it is now.
+    async fn save_tab_state(&self, tab: String) -> Result<()> {
+        let state = self
+            .tabs
+            .lock()
+            .await
+            .states
+            .get(&tab)
+            .cloned()
+            .unwrap_or_default();
+        let dir = self.tabs_dir();
+        tokio::task::spawn_blocking(move || context_tabs::write_state(&dir, &tab, &state))
+            .await
+            .context("tab state writer panicked")?
+    }
+
+    /// Before connecting to `context`: fetch its kubeconfig again if its
+    /// tab asks for that. `None` if nothing was fetched.
+    ///
+    /// # Errors
+    /// If the fetch fails.
+    pub async fn refetch_for(&self, context: String) -> Result<Option<KubeconfigSummary>> {
+        let Some(TabOrigin {
+            tab,
+            item: Some(item),
+            ..
+        }) = self.tab_origin(&context)
+        else {
+            return Ok(None);
+        };
+        let wanted = {
+            let tabs = self.tabs.lock().await;
+            let recent = tabs
+                .fetched_at
+                .get(&(tab.clone(), item.clone()))
+                .is_some_and(|t| t.elapsed() < REFETCH_AFTER);
+            tabs.get(&tab).is_ok_and(|t| t.fetch_on_connect) && !recent
+        };
+        if !wanted {
+            return Ok(None);
+        }
+        Ok(Some(self.fetch_tab_item(tab, item).await?.0))
+    }
+
     async fn load_with(&self, sources: Vec<Source>) -> Result<KubeconfigSummary> {
         let pasted = self.store.as_ref().map(|s| s.pasted_dir());
+        let tabs = self.tabs.lock().await.sources();
         #[cfg(test)]
         let isolated = self.isolated;
         let loaded = tokio::task::spawn_blocking(move || {
             #[cfg(test)]
             if isolated {
-                return kubeconfig::load_isolated(&sources, pasted.as_deref());
+                return kubeconfig::load_isolated(&sources, &tabs, pasted.as_deref());
             }
-            kubeconfig::load(&sources, pasted.as_deref())
+            kubeconfig::load(&sources, &tabs, pasted.as_deref())
         })
         .await
         .context("kubeconfig loader panicked")?;
+        *lock(&self.tab_origins) = loaded
+            .contexts
+            .iter()
+            .filter_map(|c| Some((c.name.clone(), c.tab.clone()?)))
+            .collect();
         *lock(&self.gates) = Arc::new(loaded.gates);
         *self.kubeconfig.write().await = Some(Arc::new(loaded.raw));
         self.invalidate_all().await;

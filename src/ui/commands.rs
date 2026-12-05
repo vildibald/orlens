@@ -209,6 +209,7 @@ impl AppShell {
     /// restart (gpui-component's own bindings cannot be re-applied).
     pub fn reload_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let before = cx.global::<AppSettings>().value.keymap.clone();
+        let tabs_before = cx.global::<AppSettings>().value.context_tabs.clone();
         if let Err(e) = cx.global_mut::<AppSettings>().reload() {
             window.push_notification(
                 Notification::error(format!("{e:#}")).title("Cannot reload settings"),
@@ -217,6 +218,9 @@ impl AppShell {
             return;
         }
         let s = AppSettings::get(cx).clone();
+        if s.context_tabs != tabs_before {
+            self.reload_kubeconfig(window, cx);
+        }
         theme::apply_zoom(clamp_zoom(s.zoom), cx);
         theme::sync(Some(window), cx);
         self.dock_open = s.layout.dock_open;
