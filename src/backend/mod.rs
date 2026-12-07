@@ -6,6 +6,7 @@ pub mod apply;
 pub mod bridge;
 pub mod clients;
 pub mod context_tabs;
+pub mod custom_namespaces;
 pub mod discovery;
 pub mod exec;
 pub mod filters;
