@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,6 +22,7 @@ use gpui_kit::*;
 
 use crate::backend::clients::{KubeconfigSummary, Logins};
 use crate::backend::context_tabs::secret_request;
+use crate::backend::custom_namespaces;
 use crate::backend::discovery::{self, API_NAV_PREFIX, ApiResourceInfo};
 use crate::backend::filters::{self, CompiledFilter, FILTER_NAV_PREFIX, ObjectFilter};
 use crate::backend::freelens;
@@ -34,7 +35,7 @@ use crate::backend::store::{Uid, demo};
 use crate::backend::trust::{self, TrustRequest, TrustScope};
 use crate::backend::volumes::{VolumeTarget, poll_volumes, volume_history};
 use crate::backend::{Backend, StreamGuard, bridge, stats};
-use crate::settings::{AppSettings, SidebarTab, WindowGeometry};
+use crate::settings::{AppSettings, CustomNamespace, SidebarTab, WindowGeometry};
 use crate::ui::clusters::ContextsList;
 use crate::ui::dock_layout::{DockLayout, Pane};
 use crate::ui::filters_editor::FilterHits;
@@ -108,6 +109,7 @@ struct SavedView {
     dock: DockLayout,
     dock_open: bool,
     namespace: Option<String>,
+    custom_ns: Option<custom_namespaces::Pick>,
     nav_selected: SharedString,
     nav_title: SharedString,
     nav_expanded: Vec<SharedString>,
@@ -158,6 +160,18 @@ pub struct AppShell {
     pub sidebar_tab: SidebarTab,
     /// `None` = all namespaces.
     pub namespace: Option<String>,
+    /// The custom namespace value picked instead of a namespace, if any;
+    /// `namespace` is `None` meanwhile.
+    pub custom_ns: Option<custom_namespaces::Pick>,
+    /// The usable custom namespaces of settings.toml (and the active
+    /// context's).
+    pub custom_ns_defs: Vec<CustomNamespace>,
+    /// Values found for each custom namespace label, by label.
+    pub custom_ns_values: BTreeMap<String, BTreeSet<String>>,
+    /// The selector's custom entries, as last listed.
+    custom_ns_items: Vec<custom_namespaces::Pick>,
+    /// The running scan of `custom_ns_values`; dropping it stops it.
+    pub(crate) custom_ns_scan: Option<Task<()>>,
     pub namespace_select: Entity<SelectState<SearchableVec<String>>>,
     /// Namespace names of the active context, kept live by `ns_watch`.
     namespaces: BTreeSet<String>,
@@ -324,14 +338,7 @@ impl AppShell {
             window,
             |this, _, ev: &SelectEvent<SearchableVec<String>>, window, cx| {
                 let SelectEvent::Confirm(value) = ev;
-                let ns = value.clone().filter(|v| v != main_area::ALL_NAMESPACES);
-                if ns != this.namespace {
-                    this.namespace = ns;
-                    // Cluster-scoped views don't depend on the namespace.
-                    if this.view_namespaced() {
-                        this.restart_watch(window, cx);
-                    }
-                }
+                this.pick_ns_item(value.as_deref(), window, cx);
             },
         );
         let search_sub = cx.subscribe(&search, |this, input, ev: &InputEvent, cx| {
@@ -368,6 +375,11 @@ impl AppShell {
             filter_probes: HashMap::new(),
             sidebar_tab: layout.sidebar_tab,
             namespace: None,
+            custom_ns: None,
+            custom_ns_defs: Vec::new(),
+            custom_ns_values: BTreeMap::new(),
+            custom_ns_items: Vec::new(),
+            custom_ns_scan: None,
             namespace_select,
             namespaces: BTreeSet::new(),
             ns_watch: None,
@@ -418,6 +430,7 @@ impl AppShell {
         shell.focus.focus(window, cx);
         shell.compile_sections(window, cx);
         shell.compile_filters(window, cx);
+        shell.load_custom_namespaces(window, cx);
         shell.reload_kubeconfig(window, cx);
         shell.restart_watch(window, cx);
         shell
@@ -532,8 +545,11 @@ impl AppShell {
         self.discovery_task = Task::ready(());
         self.heartbeat = Task::ready(());
         self.namespace = None;
+        self.custom_ns = None;
         self.ns_watch = None;
         self.namespaces.clear();
+        self.custom_ns_scan = None;
+        self.custom_ns_values.clear();
         self.refresh_ns_items(window, cx);
         self.context_select.update(cx, |s, cx| {
             s.set_selected_index(None, window, cx);
@@ -750,19 +766,16 @@ impl AppShell {
         self.compile_filters(window, cx);
         self.ns_watch = None;
         self.namespaces.clear();
+        self.custom_ns_scan = None;
+        self.custom_ns_values.clear();
+        self.load_custom_namespaces(window, cx);
         self.refresh_ns_items(window, cx);
         // Starts nothing until the probe succeeds, except in demo mode.
         self.restart_watch(window, cx);
         if demo::demo_pods().is_some() {
             self.start_ns_watch(&name, window, cx);
         }
-        let ns = self
-            .namespace
-            .clone()
-            .unwrap_or_else(|| main_area::ALL_NAMESPACES.to_owned());
-        self.namespace_select.update(cx, |s, cx| {
-            s.set_selected_value(&ns, window, cx);
-        });
+        self.sync_ns_selection(window, cx);
         self.context_select.update(cx, |s, cx| {
             if s.selected_value().map(String::as_str) != Some(name.as_ref()) {
                 s.set_selected_value(&name.to_string(), window, cx);
@@ -816,6 +829,7 @@ impl AppShell {
                     if ok {
                         this.restart_watch(window, cx);
                         this.start_ns_watch(&name, window, cx);
+                        this.scan_custom_namespaces(window, cx);
                         this.start_discovery(name.clone(), window, cx);
                     } else {
                         this.api_resources = ApiResources::Error("cluster not reachable".into());
@@ -889,6 +903,7 @@ impl AppShell {
             dock: std::mem::take(&mut self.dock),
             dock_open: self.dock_open,
             namespace: self.namespace.take(),
+            custom_ns: self.custom_ns.take(),
             nav_selected: self.nav_selected.clone(),
             nav_title: self.nav_title.clone(),
             nav_expanded: std::mem::take(&mut self.nav_expanded),
@@ -908,6 +923,7 @@ impl AppShell {
             self.dock = saved.dock;
             self.dock_open = saved.dock_open;
             self.namespace = saved.namespace;
+            self.custom_ns = saved.custom_ns;
             self.nav_expanded = saved.nav_expanded;
             if self.nav_selected != saved.nav_selected {
                 self.nav_selected = saved.nav_selected;
@@ -1220,6 +1236,42 @@ impl AppShell {
         }
     }
 
+    /// Show what selector entry `item` stands for: all namespaces, one
+    /// namespace or a custom namespace's value.
+    pub fn pick_ns_item(&mut self, item: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+        let custom = item
+            .and_then(|v| self.custom_ns_items.iter().find(|p| p.item() == v))
+            .cloned();
+        let ns = item
+            .filter(|v| *v != main_area::ALL_NAMESPACES && custom.is_none())
+            .map(str::to_owned);
+        if custom != self.custom_ns {
+            // A custom namespace narrows cluster-scoped views too.
+            self.namespace = ns;
+            self.custom_ns = custom;
+            self.restart_watch(window, cx);
+        } else if ns != self.namespace {
+            self.namespace = ns;
+            // Cluster-scoped views don't depend on the namespace.
+            if self.view_namespaced() {
+                self.restart_watch(window, cx);
+            }
+        }
+    }
+
+    /// The active custom filter, narrowed to the picked custom namespace.
+    pub fn effective_filter(&self) -> Option<Arc<ObjectFilter>> {
+        let filter = self.active_filter();
+        let Some(pick) = &self.custom_ns else {
+            return filter;
+        };
+        let sel = pick.selector();
+        Some(Arc::new(filter.map_or_else(
+            || ObjectFilter::labels_only(&sel),
+            |f| f.with_extra_labels(&sel),
+        )))
+    }
+
     /// The namespaces the active custom filter pins the view to, if any.
     pub fn pinned_namespaces(&self) -> Option<Vec<String>> {
         self.active_filter()
@@ -1362,8 +1414,14 @@ impl AppShell {
     }
 
     /// Push `namespaces` into the selector, keeping the current selection.
-    fn refresh_ns_items(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let items = ns_items(&self.namespaces, self.namespace.as_deref());
+    pub(crate) fn refresh_ns_items(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.custom_ns_items = custom_namespaces::picks(
+            &self.custom_ns_defs,
+            &self.custom_ns_values,
+            self.custom_ns.as_ref(),
+        );
+        let mut items = ns_items(&self.namespaces, self.namespace.as_deref());
+        items.extend(self.custom_ns_items.iter().map(custom_namespaces::Pick::item));
         self.namespace_select.update(cx, |s, cx| {
             s.set_items(SearchableVec::new(items), window, cx);
         });
@@ -1394,15 +1452,20 @@ impl AppShell {
         let ctx = (connected || demo::demo_pods().is_some())
             .then(|| self.active_context.clone().unwrap_or_default());
         if let Some(ctx) = ctx {
-            let filter = self.active_filter();
             let through_filter = self.nav_selected.starts_with(FILTER_NAV_PREFIX);
+            let custom_filter = self.active_filter();
             let ns = if self.view_namespaced() {
-                match &filter {
+                match &custom_filter {
                     Some(f) => f.watch_namespace(self.namespace.as_deref()),
                     None => self.namespace.clone(),
                 }
             } else {
                 None
+            };
+            let filter = if through_filter && custom_filter.is_none() {
+                None
+            } else {
+                self.effective_filter()
             };
             let key = ViewKey {
                 context: ctx.to_string(),
@@ -1412,7 +1475,7 @@ impl AppShell {
             };
             if let Some(view) = self.warm.take(&key) {
                 self.set_view(key, view, window, cx);
-            } else if through_filter && filter.is_none() {
+            } else if through_filter && custom_filter.is_none() {
                 // The filter is gone: listing the kind unfiltered would
                 // mislead.
             } else if self.base_nav().starts_with(API_NAV_PREFIX) {
@@ -1665,8 +1728,11 @@ impl AppShell {
             .namespace
             .as_deref()
             .is_some_and(|ns| !reveal.namespace.is_empty() && ns != reveal.namespace)
+            // Whether it has the custom namespace's label is not known.
+            || self.custom_ns.is_some()
         {
             self.namespace = None;
+            self.custom_ns = None;
             self.namespace_select.update(cx, |s, cx| {
                 s.set_selected_value(&main_area::ALL_NAMESPACES.to_owned(), window, cx);
             });
@@ -1954,6 +2020,7 @@ fn heartbeat(name: SharedString, window: &Window, cx: &Context<AppShell>) -> Tas
                     }
                     if active && ok {
                         this.start_ns_watch(&name, window, cx);
+                        this.scan_custom_namespaces(window, cx);
                     }
                     cx.notify();
                 })
@@ -2436,6 +2503,67 @@ mod tests {
             shell.close_shells(|_| false, cx);
             shell.close_yaml_edits(|_| false, cx);
             let _ = window;
+        });
+        settle(&mut vcx, 500).await;
+    }
+
+    #[gpui::test]
+    async fn custom_namespace_narrows_views_by_label(cx: &mut gpui::TestAppContext) {
+        let Some(pool) = cluster::pool_blocking() else {
+            return;
+        };
+        let client = cluster::block_on(pool.client(Some(cluster::CONTEXT))).unwrap();
+        cluster::block_on(cluster::run_pod(&client, "cns-ui", 8080, "sleep 3600"));
+        cx.executor().allow_parking();
+        cx.update(|cx| testutil::init(cx, pool, testutil::settings_dir("custom-ns")));
+        let (window, app) = testutil::open_app(cx);
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        settle(&mut vcx, 2000).await;
+        app.update_in(&mut vcx, |shell, window, cx| {
+            let res = crate::settings::AppSettings::set_all_custom_namespaces(
+                cx,
+                Vec::new(),
+                Some((
+                    cluster::CONTEXT,
+                    vec![crate::settings::CustomNamespace {
+                        name: "App".into(),
+                        label: "app".into(),
+                    }],
+                )),
+            );
+            shell.custom_namespaces_changed(res, window, cx);
+            shell.pick_context(cluster::CONTEXT.into(), window, cx);
+        });
+        let mut found = false;
+        for _ in 0..40 {
+            settle(&mut vcx, 500).await;
+            found = app.read_with(&vcx, |shell, _| {
+                shell
+                    .custom_ns_values
+                    .get("app")
+                    .is_some_and(|v| v.contains("cns-ui"))
+            });
+            if found {
+                break;
+            }
+        }
+        assert!(found, "label value found");
+        app.update_in(&mut vcx, |shell, window, cx| {
+            shell.pick_ns_item(Some("App: cns-ui"), window, cx);
+            let pick = shell.custom_ns.clone().expect("custom namespace picked");
+            assert_eq!(pick.selector(), "app=cns-ui");
+            assert_eq!(shell.namespace, None);
+            let key = shell.view_key.as_ref().expect("view started");
+            assert_eq!(key.namespace, None, "watches every namespace");
+            let filter = key.filter.as_ref().expect("label filter");
+            assert_eq!(filter.selectors.labels.as_deref(), Some("app=cns-ui"));
+            // Cluster-scoped kinds are narrowed too.
+            shell.select_nav("Nodes".into(), "Nodes".into(), window, cx);
+            let key = shell.view_key.as_ref().expect("view started");
+            assert!(key.filter.is_some());
+            shell.pick_ns_item(Some(main_area::ALL_NAMESPACES), window, cx);
+            assert_eq!(shell.custom_ns, None);
+            assert!(shell.view_key.as_ref().unwrap().filter.is_none());
         });
         settle(&mut vcx, 500).await;
     }

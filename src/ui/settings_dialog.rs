@@ -69,9 +69,11 @@ fn row(label: &'static str, control: impl IntoElement) -> Div {
         .child(control)
 }
 
-/// The Sidebar group: buttons opening the sections and filters editors.
+/// The Sidebar group: buttons opening the sections, filters and custom
+/// namespaces editors.
 fn sidebar_group(shell: &WeakEntity<AppShell>, cx: &App) -> Div {
     let (sections_shell, filters_shell) = (shell.clone(), shell.clone());
+    let custom_ns_shell = shell.clone();
     group("Sidebar", cx)
         .child(row(
             "Sections of discovered resources",
@@ -101,6 +103,21 @@ fn sidebar_group(shell: &WeakEntity<AppShell>, cx: &App) -> Div {
                         .update(cx, |this, cx| {
                             let start = crate::ui::filters_editor::Start::All;
                             this.open_filters_editor(start, window, cx);
+                        })
+                        .ok();
+                }),
+        ))
+        .child(row(
+            "Custom namespaces (grouped by a label)",
+            Button::new("settings-custom-namespaces")
+                .outline()
+                .small()
+                .label("Edit Custom Namespaces…")
+                .on_click(move |_, window, cx| {
+                    window.close_dialog(cx);
+                    custom_ns_shell
+                        .update(cx, |this, cx| {
+                            this.open_custom_namespaces_editor(window, cx);
                         })
                         .ok();
                 }),

@@ -17,6 +17,7 @@ gpui_kit::assets::icon_assets!(
         ScrollText,
         SquarePen,
         SquareTerminal,
+        Tags,
         Trash
     ]
 );

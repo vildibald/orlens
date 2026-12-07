@@ -228,6 +228,7 @@ impl AppShell {
         self.sidebar_tab = s.layout.sidebar_tab;
         self.compile_sections(window, cx);
         self.compile_filters(window, cx);
+        self.load_custom_namespaces(window, cx);
         let resize =
             |state: &Entity<_>, ix: usize, size: f32, window: &mut Window, cx: &mut App| {
                 state.update(
