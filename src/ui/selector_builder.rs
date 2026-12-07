@@ -418,14 +418,19 @@ impl Render for SelectorBuilder {
                                     cx.listener(|this, _, window, cx| this.add_row(window, cx)),
                                 ),
                         )
-                        .when(self.rows.is_empty(), |d| {
-                            d.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(t.text_muted)
-                                    .child("none: every object passes"),
-                            )
-                        })
+                        .child(
+                            div().text_xs().text_color(t.text_muted).child(
+                                match (self.rows.len(), self.kind) {
+                                    (0, _) => "none: every object passes",
+                                    (1, _) => "",
+                                    (_, SelectorKind::Labels) => {
+                                        "an object must match every row; for either of \
+                                         several values, use one \"in\" row"
+                                    }
+                                    (_, SelectorKind::Fields) => "an object must match every row",
+                                },
+                            ),
+                        )
                     })
                     .child(div().flex_1())
                     .child(toggle),
