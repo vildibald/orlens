@@ -701,8 +701,9 @@ impl ResourceView {
         let spec = ViewSpec::dynamic(info, &cols);
         let (ctx, ns) = (context.to_owned(), namespace.map(str::to_owned));
         let (ar, namespaced, cols) = (info.api_resource(), info.namespaced, cols.into());
-        let (rx, guard) = Backend::global(cx)
-            .stream(move |pool| store::watch_dynamic(pool, ctx, ns, ar, namespaced, cols));
+        let (rx, guard) = Backend::global(cx).stream(move |pool| {
+            store::watch_dynamic(pool, ctx, ns, ar, namespaced, cols, store::Selectors::default())
+        });
         Self::Dynamic(delegate::create(
             rx,
             guard,
