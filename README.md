@@ -13,6 +13,7 @@ Unlike Electron-based tools, orlens never keeps full API objects in memory. Watc
 - **All your contexts**, in tabs: your kubeconfigs, folders, or contexts listed and fetched by commands of yours (see [Context tabs](#context-tabs)). Read from your kubeconfig, with OIDC / `kubelogin` exec auth and refresh-token logins. Auth programs (exec plugins, gcp `cmd-path`) from kubeconfigs pasted or loaded in orlens run only after you trust them, once per file or always for a whole source (or, for a kubeconfig loaded as a file, for every kubeconfig in its folder); the default kubeconfig is trusted as kubectl trusts it. Trust choices are kept in `~/.orlens/trusted-auth`. Bare auth commands are looked up on the `PATH` orlens started with, then in common install folders (`~/.krew/bin`, `~/.local/bin`, Homebrew, asdf/mise shims and so on); orlens never runs your shell profile to find them, and warns when a resolved program sits where other users could replace it. A login URL that a plugin prints is shown for you to copy, never opened by orlens.
 - **Resource views** for workloads, network, config, storage and cluster kinds, backed by watches: filter, sort, group, and a details drawer with metadata, labels, owners, conditions, events and YAML (with or without `managedFields`).
 - **Custom filters** in their own sidebar tab: the objects matching Kubernetes label and field selectors, namespaces and a name pattern, across the kinds you pick or all of them (see [Custom filters](#custom-filters)).
+- **Custom namespaces**: group objects by the value of a label (e.g. `team`) and pick a group, such as `Team: payments`, from the namespace picker as if it were a namespace (see [Custom namespaces](#custom-namespaces)).
 - **YAML editing** with a diff against the server's dry-run result, and ConfigMap / Secret editors that mask secret values until you ask.
 - **Pod logs** in their own dock tabs: timestamps, follow with reconnect, ring-buffered and downloadable without a size limit.
 - **Shells** into containers, and node shells through a temporary pod that is cleaned up when the tab closes. Besides the built-in privileged pod, you can define your own node-shell pods in Settings (any Pod manifest, with an optional container and command), or local commands that reach the node without a pod (e.g. `ssh`, see [Node-shell commands](#node-shell-commands)), and pick a default. Right-click a node's Shell button to start another one.
@@ -99,6 +100,26 @@ kind = "Deployment"
 ```
 
 In demo mode, demo pods have no labels: only a filter's namespaces and name pattern apply to them.
+
+### Custom namespaces
+
+A custom namespace groups objects by a label instead of by their namespace: objects with the same value of the label belong together, whatever namespace they are in. Each custom namespace has a **name** and a **grouping label**. Every value of the label found in the cluster is offered at the bottom of the namespace picker as `name: value`. For example, a custom namespace named `Team` with label `team` offers `Team: payments` and `Team: search`.
+
+Picking one shows the objects labelled `team=payments` across every namespace. The label selector is sent to the API server, and it narrows cluster-scoped kinds (Nodes, PersistentVolumes, ClusterRoles…) too. With a custom filter open, both label selectors apply. The overview pages show all namespaces while a custom namespace is picked.
+
+orlens finds the values by listing, metadata only, the objects that have the label among Namespaces, Pods, Services, ConfigMaps, Secrets, PersistentVolumeClaims, Deployments, StatefulSets, DaemonSets, ReplicaSets, Jobs and CronJobs. It looks again when you connect and every 30 seconds after that. Kinds you may not list are skipped.
+
+Edit custom namespaces with the tag button next to the namespace picker, or under Settings → Sidebar. Each one is offered in every cluster or only in the current one, like filters. In `settings.toml`:
+
+```toml
+[[custom_namespaces]]
+name = "Team"
+label = "team"
+
+[[context_custom_namespaces.my-context]]
+name = "App"
+label = "app.kubernetes.io/part-of"
+```
 
 ## Install
 
