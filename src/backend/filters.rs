@@ -17,6 +17,12 @@ use crate::settings::FilterSection;
 
 /// Kinds probed at once.
 const PROBE_CONCURRENCY: usize = 8;
+/// How long one kind's list may take before it counts as failed.
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// API groups a filter that names no kinds leaves out: their objects are
+/// live readings of other objects (e.g. a pod's metrics, which copy its
+/// labels), not objects of their own. Naming them still looks in them.
+const DERIVED_GROUPS: &[&str] = &["metrics.k8s.io"];
 
 /// What objects a filter keeps: the selectors go to the API server; the
 /// namespace set (when more than one) and the name pattern are applied as
@@ -159,7 +165,11 @@ pub struct CompiledFilter {
 impl CompiledFilter {
     /// Whether the filter looks in kind `r`.
     pub fn looks_in(&self, r: &ApiResourceInfo) -> bool {
-        self.matchers.is_empty() || self.matchers.iter().any(|m| m.matches(r))
+        if self.matchers.is_empty() {
+            !DERIVED_GROUPS.contains(&r.group.as_str())
+        } else {
+            self.matchers.iter().any(|m| m.matches(r))
+        }
     }
 
     /// Whether the filter names no kinds, so looks in every kind.
@@ -251,12 +261,16 @@ pub async fn probe(
             async move {
                 let api = dynamic_api(client, &r.api_resource(), r.namespaced, ns.as_deref());
                 let lp = filter.selectors.list_params().limit(1);
-                let found = match api.list_metadata(&lp).await {
-                    Ok(list) => Ok(!list.items.is_empty()),
-                    Err(kube::Error::Api(e)) if matches!(e.code, 400 | 403 | 404 | 405) => {
+                // A slow API (e.g. an aggregated one not ready yet) must
+                // not hold up the other kinds.
+                let found = match tokio::time::timeout(PROBE_TIMEOUT, api.list_metadata(&lp)).await
+                {
+                    Ok(Ok(list)) => Ok(!list.items.is_empty()),
+                    Ok(Err(kube::Error::Api(e))) if matches!(e.code, 400 | 403 | 404 | 405) => {
                         Ok(false)
                     }
-                    Err(e) => Err(e.to_string()),
+                    Ok(Err(e)) => Err(e.to_string()),
+                    Err(_) => Err(format!("listing {} timed out", r.kind)),
                 };
                 (r.nav_id(), found)
             }
@@ -533,10 +547,22 @@ mod tests {
 
     #[test]
     fn kinds_with_and_without_matchers() {
-        let list = [res("", "Pod"), res("apps", "Deployment")];
+        let list = [
+            res("", "Pod"),
+            res("apps", "Deployment"),
+            res("metrics.k8s.io", "PodMetrics"),
+        ];
         let (out, _) = compile(&[filter("All")]);
         assert!(out[0].all_kinds());
+        // Metrics are left out of "every kind", but can be named.
         assert_eq!(out[0].kinds(&list).len(), 2);
+        let mut metrics = filter("Metrics");
+        metrics.resources = vec![ResourceMatcher {
+            group: Some("metrics.k8s.io".into()),
+            ..ResourceMatcher::default()
+        }];
+        let (out, _) = compile(&[metrics]);
+        assert_eq!(out[0].kinds(&list).len(), 1);
         let mut f = filter("Apps");
         f.resources = vec![ResourceMatcher {
             group: Some("apps".into()),
