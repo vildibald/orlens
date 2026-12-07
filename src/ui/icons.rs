@@ -9,6 +9,7 @@ use gpui_kit::*;
 gpui_kit::assets::icon_assets!(
     ExtraIcons,
     [
+        Boxes,
         CircleQuestionMark,
         Container,
         Funnel,

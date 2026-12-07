@@ -589,9 +589,13 @@ fn tabs(shell: &AppShell, cx: &Context<AppShell>) -> Div {
                 d.text_color(t.text_muted)
                     .hover(|d| d.bg(t.island_bg_hover))
             })
-            .when(which == SidebarTab::Filters, |d| {
-                d.child(Icon::new(IconName::Funnel).xsmall())
-            })
+            .child(
+                Icon::new(match which {
+                    SidebarTab::Resources => IconName::Boxes,
+                    SidebarTab::Filters => IconName::Funnel,
+                })
+                .xsmall(),
+            )
             .child(div().truncate().child(label))
             .on_click(cx.listener(move |this, _, _, cx| this.set_sidebar_tab(which, cx)))
     };
@@ -616,6 +620,16 @@ fn tabs(shell: &AppShell, cx: &Context<AppShell>) -> Div {
 /// The Resources tab: built-in views, custom sections, port forwards and
 /// discovered resources.
 fn resources(mut list: Stateful<Div>, shell: &AppShell, cx: &Context<AppShell>) -> Stateful<Div> {
+    list = list.child(tab_button(
+        "add-section",
+        IconName::Plus,
+        "Add Custom Section…",
+        |this, window, cx| {
+            let start = Start::New(ResourceMatcher::default());
+            this.open_sections_editor(start, window, cx);
+        },
+        cx,
+    ));
     // Resources of each custom section; none until discovery is done.
     let placed = match &shell.api_resources {
         ApiResources::Loaded(resources) => sections::assign(resources, &shell.custom_sections),
@@ -727,38 +741,34 @@ fn builtin_matcher(nav: &str, shell: &AppShell) -> Option<ResourceMatcher> {
 /// The Custom Filters tab: each filter, with a leaf per kind that holds
 /// objects it passes.
 fn filter_rows(shell: &AppShell, cx: &Context<AppShell>) -> Vec<AnyElement> {
-    let weak = cx.entity().downgrade();
-    let edit_button = |label: &'static str| {
-        let weak = weak.clone();
-        h_flex().px_2().pt_1().child(
-            Button::new("edit-filters")
-                .small()
-                .ghost()
-                .icon(IconName::Plus)
-                .label(label)
-                .on_click(move |_, window, cx| {
-                    weak.update(cx, |this, cx| {
-                        this.open_filters_editor(filters_editor::Start::All, window, cx);
-                    })
-                    .ok();
-                }),
+    let mut rows = vec![
+        tab_button(
+            "add-filter",
+            IconName::Plus,
+            "Add Filter…",
+            |this, window, cx| {
+                let start = filters_editor::Start::New(ResourceMatcher::default());
+                this.open_filters_editor(start, window, cx);
+            },
+            cx,
         )
-    };
+        .into_any_element(),
+    ];
     if shell.custom_filters.is_empty() {
         let t = tokens(cx);
-        return vec![
+        rows.push(
             div()
                 .px_3()
                 .py_2()
                 .text_color(t.text_muted)
                 .child(
-                    "No custom filters yet. A filter lists the objects that match label and field selectors, across the kinds you pick or all of them.",
+                    "No custom filters yet. A filter lists the objects that match label \
+                     and field selectors, across the kinds you pick or all of them.",
                 )
                 .into_any_element(),
-            edit_button("Add Filter…").into_any_element(),
-        ];
+        );
+        return rows;
     }
-    let mut rows = Vec::new();
     for (i, f) in shell.custom_filters.iter().enumerate() {
         let (header, open) = filter_header(f, shell, cx);
         rows.push(header);
@@ -766,8 +776,37 @@ fn filter_rows(shell: &AppShell, cx: &Context<AppShell>) -> Vec<AnyElement> {
             rows.extend(filter_leaves(i, f, shell, cx));
         }
     }
-    rows.push(edit_button("Edit Filters…").into_any_element());
+    rows.push(
+        tab_button(
+            "edit-filters",
+            IconName::Settings,
+            "Edit Filters…",
+            |this, window, cx| {
+                this.open_filters_editor(filters_editor::Start::All, window, cx);
+            },
+            cx,
+        )
+        .into_any_element(),
+    );
     rows
+}
+
+/// A small ghost button in a sidebar tab, e.g. "+ Add Filter…".
+fn tab_button(
+    id: &'static str,
+    icon: IconName,
+    label: &'static str,
+    on_click: fn(&mut AppShell, &mut Window, &mut Context<AppShell>),
+    cx: &Context<AppShell>,
+) -> Div {
+    h_flex().px_2().py(px(2.)).child(
+        Button::new(id)
+            .small()
+            .ghost()
+            .icon(icon)
+            .label(label)
+            .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx))),
+    )
 }
 
 /// A filter's collapsible header; its tooltip says what the filter keeps.
