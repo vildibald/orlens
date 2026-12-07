@@ -26,6 +26,7 @@ pub mod port_forwards;
 pub mod resource_table;
 pub mod secret_prompt;
 pub mod sections_editor;
+pub mod selector_builder;
 pub mod settings_dialog;
 pub mod sidebar;
 pub mod status_bar;

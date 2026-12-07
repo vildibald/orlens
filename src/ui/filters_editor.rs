@@ -16,6 +16,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::sections_editor::{MatcherRow, Scope, matches_text, value};
+use super::selector_builder::{SelectorBuilder, SelectorChanged, SelectorKind};
 use super::theme::{ICON_BUTTON, dpx, tokens, zpx};
 use crate::app::{ApiResources, AppShell};
 use crate::backend::Backend;
@@ -48,8 +49,8 @@ pub enum Start {
 struct FilterRow {
     scope: Scope,
     name: Entity<InputState>,
-    labels: Entity<InputState>,
-    fields: Entity<InputState>,
+    labels: Entity<SelectorBuilder>,
+    fields: Entity<SelectorBuilder>,
     namespaces: Entity<InputState>,
     object_name: Entity<InputState>,
     resources: Vec<MatcherRow>,
@@ -61,8 +62,8 @@ impl FilterRow {
         let text = |input: &Entity<InputState>| value(input, cx).unwrap_or_default();
         FilterSection {
             name: text(&self.name),
-            label_selector: text(&self.labels),
-            field_selector: text(&self.fields),
+            label_selector: self.labels.read(cx).value(cx),
+            field_selector: self.fields.read(cx).value(cx),
             namespaces: split_namespaces(&text(&self.namespaces)),
             object_name: text(&self.object_name),
             resources: self
@@ -167,6 +168,23 @@ impl FiltersEditor {
         input
     }
 
+    /// A selector builder that re-renders the editor as it changes.
+    fn selector(
+        &mut self,
+        kind: SelectorKind,
+        src: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<SelectorBuilder> {
+        let builder = cx.new(|cx| SelectorBuilder::new(kind, src, window, cx));
+        self.subs
+            .push(cx.subscribe(&builder, |this, _, _: &SelectorChanged, cx| {
+                this.error = None;
+                cx.notify();
+            }));
+        builder
+    }
+
     fn matcher_row(
         &mut self,
         m: &ResourceMatcher,
@@ -189,18 +207,8 @@ impl FiltersEditor {
         cx: &mut Context<Self>,
     ) {
         let name = self.input(&f.name, "Filter name", window, cx);
-        let labels = self.input(
-            &f.label_selector,
-            "Label selector, e.g. app=web,tier in (api,db),!canary",
-            window,
-            cx,
-        );
-        let fields = self.input(
-            &f.field_selector,
-            "Field selector, e.g. status.phase!=Succeeded",
-            window,
-            cx,
-        );
+        let labels = self.selector(SelectorKind::Labels, &f.label_selector, window, cx);
+        let fields = self.selector(SelectorKind::Fields, &f.field_selector, window, cx);
         let namespaces = self.input(
             &f.namespaces.join(", "),
             "Namespaces, e.g. prod, staging (blank = picked)",
@@ -269,20 +277,32 @@ impl FiltersEditor {
         problem: Option<String>,
         cx: &Context<Self>,
     ) -> impl IntoElement {
+        Self::labelled(label, Input::new(input).small(), problem, cx)
+    }
+
+    /// `content` with a label to its left and its problem, if any, below.
+    fn labelled(
+        label: &'static str,
+        content: impl IntoElement,
+        problem: Option<String>,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         let t = tokens(cx);
         v_flex()
             .gap_1()
             .child(
                 h_flex()
                     .gap_2()
+                    .items_start()
                     .child(
                         div()
                             .w(zpx(110.))
                             .flex_shrink_0()
+                            .pt_1()
                             .text_color(t.text_muted)
                             .child(label),
                     )
-                    .child(div().flex_1().min_w_0().child(Input::new(input).small())),
+                    .child(div().flex_1().min_w_0().child(content)),
             )
             .when_some(problem, |d, e| {
                 d.child(div().pl(zpx(118.)).text_xs().text_color(t.danger).child(e))
@@ -346,8 +366,6 @@ impl FiltersEditor {
                 .tooltip(tip)
         };
         let text = |input: &Entity<InputState>| value(input, cx);
-        let labels = text(&f.labels).and_then(|s| filters::validate_label_selector(&s).err());
-        let fields = text(&f.fields).and_then(|s| filters::validate_field_selector(&s).err());
         let name = text(&f.object_name).and_then(|s| {
             Pattern::compile(&s)
                 .err()
@@ -413,8 +431,8 @@ impl FiltersEditor {
                         ),
                     ),
             )
-            .child(Self::field("Labels", &f.labels, labels, cx))
-            .child(Self::field("Fields", &f.fields, fields, cx))
+            .child(Self::labelled("Labels", f.labels.clone(), None, cx))
+            .child(Self::labelled("Fields", f.fields.clone(), None, cx))
             .child(Self::field("Namespaces", &f.namespaces, None, cx))
             .child(Self::field("Name", &f.object_name, name, cx))
             .child(div().text_color(t.text_muted).child(if all_kinds {
@@ -458,7 +476,8 @@ impl Render for FiltersEditor {
             .gap_2()
             .child(div().text_color(t.text_muted).child(
                 "A filter lists the objects that match its label and field selectors \
-                 (Kubernetes syntax), namespaces and name, one sidebar item per kind \
+                 (built one requirement per row, or typed in Kubernetes syntax), \
+                 namespaces and name, one sidebar item per kind \
                  that has any. Kinds take wildcard patterns (*, ?) or a /regex/; with \
                  none, every kind is searched. Filters don't move kinds out of the \
                  Resources tab.",

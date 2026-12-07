@@ -293,6 +293,135 @@ pub async fn probe(
     }
 }
 
+/// The operator of one label selector requirement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LabelOp {
+    /// `key`
+    Exists,
+    /// `!key`
+    NotExists,
+    /// `key=value`
+    Eq,
+    /// `key==value`
+    DoubleEq,
+    /// `key!=value`
+    NotEq,
+    /// `key in (v1,v2)`
+    In,
+    /// `key notin (v1,v2)`
+    NotIn,
+    /// `key>n`
+    Gt,
+    /// `key<n`
+    Lt,
+}
+
+impl LabelOp {
+    /// The operators a builder offers (`==` is kept when parsed, not offered).
+    pub const MENU: [Self; 8] = [
+        Self::Exists,
+        Self::NotExists,
+        Self::Eq,
+        Self::NotEq,
+        Self::In,
+        Self::NotIn,
+        Self::Gt,
+        Self::Lt,
+    ];
+
+    /// How a builder names the operator.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Exists => "exists",
+            Self::NotExists => "does not exist",
+            Self::Eq => "=",
+            Self::DoubleEq => "==",
+            Self::NotEq => "!=",
+            Self::In => "in",
+            Self::NotIn => "not in",
+            Self::Gt => ">",
+            Self::Lt => "<",
+        }
+    }
+
+    /// Whether the operator compares against values.
+    #[must_use]
+    pub const fn takes_values(self) -> bool {
+        !matches!(self, Self::Exists | Self::NotExists)
+    }
+
+    /// Whether the operator takes a list of values.
+    #[must_use]
+    pub const fn takes_list(self) -> bool {
+        matches!(self, Self::In | Self::NotIn)
+    }
+
+    /// Whether the operator takes a whole number.
+    #[must_use]
+    pub const fn takes_number(self) -> bool {
+        matches!(self, Self::Gt | Self::Lt)
+    }
+}
+
+/// One requirement of a label selector.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LabelReq {
+    pub key: String,
+    pub op: LabelOp,
+    /// None for `Exists`/`NotExists`, one for a comparison, at least one
+    /// for `In`/`NotIn`.
+    pub values: Vec<String>,
+}
+
+impl LabelReq {
+    /// Check the requirement as a builder holds it.
+    ///
+    /// # Errors
+    /// What is wrong with it.
+    pub fn check(&self) -> Result<(), String> {
+        label_key(&self.key)?;
+        match self.op {
+            LabelOp::Exists | LabelOp::NotExists => Ok(()),
+            LabelOp::In | LabelOp::NotIn => {
+                if self.values.iter().all(String::is_empty) {
+                    return Err(format!("\"{}\" needs at least one value", self.op.label()));
+                }
+                self.values.iter().try_for_each(|v| label_value(v))
+            }
+            LabelOp::Gt | LabelOp::Lt => {
+                let [n] = self.values.as_slice() else {
+                    return Err(format!("\"{}\" needs one whole number", self.op.label()));
+                };
+                n.parse::<i64>()
+                    .map(drop)
+                    .map_err(|_| format!("\"{}\" needs a whole number", self.op.label()))
+            }
+            LabelOp::Eq | LabelOp::DoubleEq | LabelOp::NotEq => match self.values.as_slice() {
+                [v] => label_value(v),
+                _ => Err(format!("\"{}\" needs one value", self.op.label())),
+            },
+        }
+    }
+}
+
+impl std::fmt::Display for LabelReq {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (key, values) = (&self.key, self.values.join(","));
+        match self.op {
+            LabelOp::Exists => write!(f, "{key}"),
+            LabelOp::NotExists => write!(f, "!{key}"),
+            LabelOp::Eq => write!(f, "{key}={values}"),
+            LabelOp::DoubleEq => write!(f, "{key}=={values}"),
+            LabelOp::NotEq => write!(f, "{key}!={values}"),
+            LabelOp::In => write!(f, "{key} in ({values})"),
+            LabelOp::NotIn => write!(f, "{key} notin ({values})"),
+            LabelOp::Gt => write!(f, "{key}>{values}"),
+            LabelOp::Lt => write!(f, "{key}<{values}"),
+        }
+    }
+}
+
 /// Check `src` as a Kubernetes label selector: comma-separated `key`,
 /// `!key`, `key=value`, `key==value`, `key!=value`, `key in (v1,v2)`,
 /// `key notin (v1,v2)`, `key>n` or `key<n`.
@@ -300,14 +429,28 @@ pub async fn probe(
 /// # Errors
 /// What is wrong with the first bad term.
 pub fn validate_label_selector(src: &str) -> Result<(), String> {
-    for term in split_terms(src)? {
-        let term = term.trim();
-        if term.is_empty() {
-            return Err("empty term".to_owned());
-        }
-        label_term(term).map_err(|e| format!("\"{term}\": {e}"))?;
+    parse_label_selector(src).map(drop)
+}
+
+/// Parse `src` as a Kubernetes label selector (see
+/// [`validate_label_selector`]); blank parses to no requirements.
+///
+/// # Errors
+/// What is wrong with the first bad term.
+pub fn parse_label_selector(src: &str) -> Result<Vec<LabelReq>, String> {
+    if src.trim().is_empty() {
+        return Ok(Vec::new());
     }
-    Ok(())
+    split_terms(src)?
+        .into_iter()
+        .map(|term| {
+            let term = term.trim();
+            if term.is_empty() {
+                return Err("empty term".to_owned());
+            }
+            label_term(term).map_err(|e| format!("\"{term}\": {e}"))
+        })
+        .collect()
 }
 
 /// Split `src` at the commas outside parentheses.
@@ -334,44 +477,51 @@ fn split_terms(src: &str) -> Result<Vec<&str>, String> {
     Ok(out)
 }
 
-fn label_term(term: &str) -> Result<(), String> {
+fn label_term(term: &str) -> Result<LabelReq, String> {
+    let req = |key: &str, op, values: Vec<String>| LabelReq {
+        key: key.trim().to_owned(),
+        op,
+        values,
+    };
     if let Some(key) = term.strip_prefix('!') {
-        return label_key(key.trim());
+        let r = req(key, LabelOp::NotExists, Vec::new());
+        return r.check().map(|()| r);
     }
     if let Some(open) = term.find('(') {
         let head = term[..open].trim_end();
         let (key, op) = head
             .rsplit_once(char::is_whitespace)
             .ok_or("expected \"key in (…)\" or \"key notin (…)\"")?;
-        if !matches!(op, "in" | "notin") {
-            return Err(format!("unknown operator \"{op}\""));
-        }
+        let op = match op {
+            "in" => LabelOp::In,
+            "notin" => LabelOp::NotIn,
+            _ => return Err(format!("unknown operator \"{op}\"")),
+        };
         label_key(key.trim())?;
         let inner = term[open + 1..]
             .strip_suffix(')')
             .ok_or("text after \")\"")?;
-        if inner.trim().is_empty() {
-            return Err(format!("\"{op}\" needs at least one value"));
-        }
-        return inner.split(',').try_for_each(|v| label_value(v.trim()));
+        let values = inner.split(',').map(|v| v.trim().to_owned()).collect();
+        let r = req(key, op, values);
+        return r.check().map(|()| r);
     }
-    for op in ["==", "!=", "=", ">", "<"] {
-        if let Some((key, value)) = term.split_once(op) {
-            label_key(key.trim())?;
-            let value = value.trim();
-            if matches!(op, ">" | "<") {
-                return value
-                    .parse::<i64>()
-                    .map(drop)
-                    .map_err(|_| format!("\"{op}\" needs a whole number"));
-            }
-            return label_value(value);
+    for (src, op) in [
+        ("==", LabelOp::DoubleEq),
+        ("!=", LabelOp::NotEq),
+        ("=", LabelOp::Eq),
+        (">", LabelOp::Gt),
+        ("<", LabelOp::Lt),
+    ] {
+        if let Some((key, value)) = term.split_once(src) {
+            let r = req(key, op, vec![value.trim().to_owned()]);
+            return r.check().map(|()| r);
         }
     }
     if term.contains(char::is_whitespace) {
         return Err("unexpected space; did you mean \"in (…)\"?".to_owned());
     }
-    label_key(term)
+    let r = req(term, LabelOp::Exists, Vec::new());
+    r.check().map(|()| r)
 }
 
 /// A label key: an optional DNS subdomain prefix and `/`, then a name.
@@ -423,36 +573,192 @@ fn label_name(s: &str) -> bool {
         && s.ends_with(|c: char| c.is_ascii_alphanumeric())
 }
 
+/// The operator of one field selector requirement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldOp {
+    /// `field=value`
+    Eq,
+    /// `field==value`
+    DoubleEq,
+    /// `field!=value`
+    NotEq,
+}
+
+impl FieldOp {
+    /// The operators a builder offers (`==` is kept when parsed, not offered).
+    pub const MENU: [Self; 2] = [Self::Eq, Self::NotEq];
+
+    /// How the operator is written.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Eq => "=",
+            Self::DoubleEq => "==",
+            Self::NotEq => "!=",
+        }
+    }
+}
+
+/// One requirement of a field selector; `value` is unescaped.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FieldReq {
+    pub field: String,
+    pub op: FieldOp,
+    pub value: String,
+}
+
+impl FieldReq {
+    /// Check the requirement as a builder holds it.
+    ///
+    /// # Errors
+    /// What is wrong with it.
+    pub fn check(&self) -> Result<(), String> {
+        let field = &self.field;
+        if field.is_empty() {
+            return Err("missing field".to_owned());
+        }
+        if !field
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'))
+        {
+            return Err(format!("bad field \"{field}\""));
+        }
+        Ok(())
+    }
+}
+
+impl std::fmt::Display for FieldReq {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}{}", self.field, self.op.label())?;
+        for c in self.value.chars() {
+            if matches!(c, '\\' | ',' | '=') {
+                f.write_str("\\")?;
+            }
+            write!(f, "{c}")?;
+        }
+        Ok(())
+    }
+}
+
 /// Check `src` as a Kubernetes field selector: comma-separated
-/// `field=value`, `field==value` or `field!=value`.
+/// `field=value`, `field==value` or `field!=value`, with `\,`, `\=` and
+/// `\\` escaping those characters in values.
 ///
 /// # Errors
 /// What is wrong with the first bad term.
 pub fn validate_field_selector(src: &str) -> Result<(), String> {
-    for term in src.split(',') {
-        let term = term.trim();
-        if term.is_empty() {
-            return Err("empty term".to_owned());
-        }
-        let field = ["!=", "==", "="]
-            .iter()
-            .find_map(|op| term.split_once(op).map(|(f, _)| f.trim()))
-            .ok_or_else(|| format!("\"{term}\": expected field=value or field!=value"))?;
-        if field.is_empty()
-            || !field
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'))
-        {
-            return Err(format!("\"{term}\": bad field \"{field}\""));
+    parse_field_selector(src).map(drop)
+}
+
+/// Parse `src` as a Kubernetes field selector (see
+/// [`validate_field_selector`]); blank parses to no requirements.
+///
+/// # Errors
+/// What is wrong with the first bad term.
+pub fn parse_field_selector(src: &str) -> Result<Vec<FieldReq>, String> {
+    if src.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    split_escaped(src)
+        .into_iter()
+        .map(|term| {
+            let term = term.trim();
+            if term.is_empty() {
+                return Err("empty term".to_owned());
+            }
+            field_term(term).map_err(|e| format!("\"{term}\": {e}"))
+        })
+        .collect()
+}
+
+/// Split `src` at the commas not escaped with `\`.
+fn split_escaped(src: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let (mut start, mut escaped) = (0, false);
+    for (i, c) in src.char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            ',' => {
+                out.push(&src[start..i]);
+                start = i + 1;
+            }
+            _ => {}
         }
     }
-    Ok(())
+    out.push(&src[start..]);
+    out
+}
+
+fn field_term(term: &str) -> Result<FieldReq, String> {
+    let mut escaped = false;
+    let mut found = None;
+    for (i, c) in term.char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            '!' if term[i + 1..].starts_with('=') => {
+                found = Some((i, FieldOp::NotEq, 2));
+                break;
+            }
+            '=' if term[i + 1..].starts_with('=') => {
+                found = Some((i, FieldOp::DoubleEq, 2));
+                break;
+            }
+            '=' => {
+                found = Some((i, FieldOp::Eq, 1));
+                break;
+            }
+            _ => {}
+        }
+    }
+    let (at, op, len) = found.ok_or("expected field=value or field!=value")?;
+    let req = FieldReq {
+        field: term[..at].trim().to_owned(),
+        op,
+        value: unescape_field_value(term[at + len..].trim())?,
+    };
+    req.check().map(|()| req)
+}
+
+/// `value` with its `\,`, `\=` and `\\` escapes undone.
+fn unescape_field_value(value: &str) -> Result<String, String> {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some(e @ ('\\' | ',' | '=')) => out.push(e),
+                Some(e) => return Err(format!("bad escape \"\\{e}\"")),
+                None => return Err("\"\\\" at the end".to_owned()),
+            }
+        } else if matches!(c, ',' | '=') {
+            return Err(format!("\"{c}\" in a value must be escaped as \"\\{c}\""));
+        } else {
+            out.push(c);
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::settings::ResourceMatcher;
+
+    fn render_label_selector(reqs: &[LabelReq]) -> String {
+        reqs.iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    fn render_field_selector(reqs: &[FieldReq]) -> String {
+        reqs.iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    }
 
     fn res(group: &str, kind: &str) -> ApiResourceInfo {
         ApiResourceInfo {
@@ -489,7 +795,6 @@ mod tests {
             assert_eq!(validate_label_selector(ok), Ok(()), "{ok}");
         }
         for bad in [
-            "",
             "app=web,",
             "a in ()",
             "a in (x",
@@ -515,9 +820,104 @@ mod tests {
         ] {
             assert_eq!(validate_field_selector(ok), Ok(()), "{ok}");
         }
-        for bad in ["", "status.phase", "=x", "a b=c", "a=b,"] {
+        for bad in [
+            "status.phase",
+            "=x",
+            "a b=c",
+            "a=b,",
+            "a=b=c",
+            "a=b\\q",
+            "a=b\\",
+        ] {
             assert!(validate_field_selector(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn label_selectors_round_trip() {
+        assert_eq!(parse_label_selector("  "), Ok(Vec::new()));
+        let reqs = parse_label_selector(
+            "app, !canary,a=b,a==b,a!=,tier in (x, y),env notin (prod),n>2,n<-1",
+        )
+        .unwrap();
+        let ops: Vec<LabelOp> = reqs.iter().map(|r| r.op).collect();
+        assert_eq!(
+            ops,
+            [
+                LabelOp::Exists,
+                LabelOp::NotExists,
+                LabelOp::Eq,
+                LabelOp::DoubleEq,
+                LabelOp::NotEq,
+                LabelOp::In,
+                LabelOp::NotIn,
+                LabelOp::Gt,
+                LabelOp::Lt,
+            ]
+        );
+        assert_eq!(reqs[5].values, ["x", "y"]);
+        assert_eq!(reqs[4].values, [""]);
+        let text = render_label_selector(&reqs);
+        assert_eq!(
+            text,
+            "app,!canary,a=b,a==b,a!=,tier in (x,y),env notin (prod),n>2,n<-1"
+        );
+        assert_eq!(parse_label_selector(&text), Ok(reqs));
+    }
+
+    #[test]
+    fn label_requirements_check() {
+        let req = |key: &str, op, values: &[&str]| LabelReq {
+            key: key.to_owned(),
+            op,
+            values: values.iter().map(|v| (*v).to_owned()).collect(),
+        };
+        assert_eq!(req("app", LabelOp::Exists, &[]).check(), Ok(()));
+        assert_eq!(req("a.io/x", LabelOp::In, &["a", "b"]).check(), Ok(()));
+        assert!(req("", LabelOp::Exists, &[]).check().is_err());
+        assert!(req("app", LabelOp::In, &[""]).check().is_err());
+        assert!(req("app", LabelOp::Gt, &["x"]).check().is_err());
+        assert!(req("app", LabelOp::Eq, &["a b"]).check().is_err());
+        assert!(req("app", LabelOp::Eq, &[]).check().is_err());
+    }
+
+    #[test]
+    fn field_selectors_round_trip() {
+        assert_eq!(parse_field_selector(""), Ok(Vec::new()));
+        let reqs = parse_field_selector("status.phase!=Succeeded, metadata.name==a\\,b\\=c\\\\,x=")
+            .unwrap();
+        assert_eq!(
+            reqs,
+            [
+                FieldReq {
+                    field: "status.phase".into(),
+                    op: FieldOp::NotEq,
+                    value: "Succeeded".into(),
+                },
+                FieldReq {
+                    field: "metadata.name".into(),
+                    op: FieldOp::DoubleEq,
+                    value: "a,b=c\\".into(),
+                },
+                FieldReq {
+                    field: "x".into(),
+                    op: FieldOp::Eq,
+                    value: String::new(),
+                },
+            ]
+        );
+        let text = render_field_selector(&reqs);
+        assert_eq!(
+            text,
+            "status.phase!=Succeeded,metadata.name==a\\,b\\=c\\\\,x="
+        );
+        assert_eq!(parse_field_selector(&text), Ok(reqs));
+        let bad = FieldReq {
+            field: "a b".into(),
+            op: FieldOp::Eq,
+            value: String::new(),
+        };
+        assert!(bad.check().is_err());
     }
 
     #[test]
