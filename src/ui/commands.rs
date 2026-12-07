@@ -225,7 +225,9 @@ impl AppShell {
         theme::sync(Some(window), cx);
         self.dock_open = s.layout.dock_open;
         self.nav_collapsed = s.layout.nav_collapsed.iter().map(Into::into).collect();
+        self.sidebar_tab = s.layout.sidebar_tab;
         self.compile_sections(window, cx);
+        self.compile_filters(window, cx);
         let resize =
             |state: &Entity<_>, ix: usize, size: f32, window: &mut Window, cx: &mut App| {
                 state.update(

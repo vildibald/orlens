@@ -11,6 +11,7 @@ gpui_kit::assets::icon_assets!(
     [
         CircleQuestionMark,
         Container,
+        Funnel,
         Lock,
         ScrollText,
         SquarePen,

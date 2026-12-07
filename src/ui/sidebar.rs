@@ -13,9 +13,11 @@ use crate::ui::theme::ICON_BUTTON;
 use super::{island::island, theme::tokens};
 use crate::app::{ApiResources, AppShell, Contexts};
 use crate::backend::discovery::{ApiResourceInfo, group_label};
+use crate::backend::filters::{self, CompiledFilter};
 use crate::backend::gateway;
 use crate::backend::sections::{self, CompiledSection};
-use crate::settings::{AppSettings, ResourceMatcher};
+use crate::settings::{AppSettings, ResourceMatcher, SidebarTab};
+use crate::ui::filters_editor::{self, FilterHits};
 use crate::ui::resource_table::builtin_nav;
 use crate::ui::sections_editor::{Scope, Start};
 use crate::ui::{guard, port_forwards};
@@ -272,6 +274,35 @@ fn add_to_section_menu(
     })
 }
 
+/// "New Filter for This Kind…": the filters editor with a new filter
+/// looking in the kind `matcher` picks.
+fn new_filter_item(
+    menu: PopupMenu,
+    shell: &WeakEntity<AppShell>,
+    matcher: &ResourceMatcher,
+) -> PopupMenu {
+    let (weak, matcher) = (shell.clone(), matcher.clone());
+    menu.item(
+        PopupMenuItem::new("New Filter for This Kind…").on_click(move |_, window, cx| {
+            let start = filters_editor::Start::New(matcher.clone());
+            weak.update(cx, |this, cx| this.open_filters_editor(start, window, cx))
+                .ok();
+        }),
+    )
+}
+
+/// The context menu of a resource's leaf: add it to a section, or filter it.
+fn resource_menu(
+    menu: PopupMenu,
+    shell: &WeakEntity<AppShell>,
+    matcher: &ResourceMatcher,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let menu = add_to_section_menu(menu, shell, matcher, window, cx);
+    new_filter_item(menu, shell, matcher)
+}
+
 fn muted(label: impl Into<SharedString>, cx: &Context<AppShell>) -> Div {
     let t = tokens(cx);
     div()
@@ -332,7 +363,7 @@ fn api_groups<'a>(
                     cx,
                 )
                 .context_menu(move |menu, window, cx| {
-                    add_to_section_menu(menu, &weak, &matcher, window, cx)
+                    resource_menu(menu, &weak, &matcher, window, cx)
                 })
                 .into_any_element(),
             );
@@ -521,13 +552,70 @@ fn own_sections(
 }
 
 pub fn render(shell: &AppShell, cx: &Context<AppShell>) -> Div {
-    let mut list = v_flex()
+    let list = v_flex()
         .id("nav")
         .flex_1()
         .overflow_y_scroll()
         .py_1()
         .gap(px(1.));
+    let list = match shell.sidebar_tab {
+        SidebarTab::Resources => resources(list, shell, cx),
+        SidebarTab::Filters => list.children(filter_rows(shell, cx)),
+    };
+    island(cx)
+        .child(context_header(shell, cx))
+        .child(tabs(shell, cx))
+        .child(list)
+}
 
+/// The tab bar: Resources and Custom Filters.
+fn tabs(shell: &AppShell, cx: &Context<AppShell>) -> Div {
+    let t = tokens(cx);
+    let tab = |id: &'static str, label: SharedString, which: SidebarTab| {
+        let selected = shell.sidebar_tab == which;
+        h_flex()
+            .id(id)
+            .flex_1()
+            .min_w_0()
+            .h(px(24.))
+            .justify_center()
+            .gap_1()
+            .rounded(px(6.))
+            .cursor_pointer()
+            .when(selected, |d| {
+                d.bg(t.accent_bg).font_weight(FontWeight::MEDIUM)
+            })
+            .when(!selected, |d| {
+                d.text_color(t.text_muted)
+                    .hover(|d| d.bg(t.island_bg_hover))
+            })
+            .when(which == SidebarTab::Filters, |d| {
+                d.child(Icon::new(IconName::Funnel).xsmall())
+            })
+            .child(div().truncate().child(label))
+            .on_click(cx.listener(move |this, _, _, cx| this.set_sidebar_tab(which, cx)))
+    };
+    let filters = match shell.custom_filters.len() {
+        0 => "Custom Filters".to_owned(),
+        n => format!("Custom Filters ({n})"),
+    };
+    h_flex()
+        .flex_shrink_0()
+        .p_1()
+        .gap_1()
+        .border_b_1()
+        .border_color(t.separator)
+        .child(tab(
+            "tab-resources",
+            "Resources".into(),
+            SidebarTab::Resources,
+        ))
+        .child(tab("tab-filters", filters.into(), SidebarTab::Filters))
+}
+
+/// The Resources tab: built-in views, custom sections, port forwards and
+/// discovered resources.
+fn resources(mut list: Stateful<Div>, shell: &AppShell, cx: &Context<AppShell>) -> Stateful<Div> {
     // Resources of each custom section; none until discovery is done.
     let placed = match &shell.api_resources {
         ApiResources::Loaded(resources) => sections::assign(resources, &shell.custom_sections),
@@ -543,7 +631,17 @@ pub fn render(shell: &AppShell, cx: &Context<AppShell>) -> Div {
         list = list.child(header);
         if open {
             for &child in children {
-                list = list.child(leaf(child.into(), child.into(), child.into(), 1, shell, cx));
+                let row = leaf(child.into(), child.into(), child.into(), 1, shell, cx);
+                list = list.child(match builtin_matcher(child, shell) {
+                    Some(matcher) => {
+                        let weak = cx.entity().downgrade();
+                        row.context_menu(move |menu, window, cx| {
+                            resource_menu(menu, &weak, &matcher, window, cx)
+                        })
+                        .into_any_element()
+                    }
+                    None => row.into_any_element(),
+                });
             }
             // Entries the group already lists aren't repeated.
             let mut skip: Vec<String> = children.iter().map(|c| (*c).to_owned()).collect();
@@ -612,8 +710,189 @@ pub fn render(shell: &AppShell, cx: &Context<AppShell>) -> Div {
     if open {
         list = list.children(discovered("api", false, shell, cx));
     }
+    list
+}
 
-    island(cx).child(context_header(shell, cx)).child(list)
+/// The exact matcher of the kind built-in view `nav` lists, once
+/// discovery has found it.
+fn builtin_matcher(nav: &str, shell: &AppShell) -> Option<ResourceMatcher> {
+    let ApiResources::Loaded(list) = &shell.api_resources else {
+        return None;
+    };
+    list.iter()
+        .find(|r| builtin_nav(&r.group, &r.plural) == Some(nav))
+        .map(sections::exact_matcher)
+}
+
+/// The Custom Filters tab: each filter, with a leaf per kind that holds
+/// objects it passes.
+fn filter_rows(shell: &AppShell, cx: &Context<AppShell>) -> Vec<AnyElement> {
+    let weak = cx.entity().downgrade();
+    let edit_button = |label: &'static str| {
+        let weak = weak.clone();
+        h_flex().px_2().pt_1().child(
+            Button::new("edit-filters")
+                .small()
+                .ghost()
+                .icon(IconName::Plus)
+                .label(label)
+                .on_click(move |_, window, cx| {
+                    weak.update(cx, |this, cx| {
+                        this.open_filters_editor(filters_editor::Start::All, window, cx);
+                    })
+                    .ok();
+                }),
+        )
+    };
+    if shell.custom_filters.is_empty() {
+        let t = tokens(cx);
+        return vec![
+            div()
+                .px_3()
+                .py_2()
+                .text_color(t.text_muted)
+                .child(
+                    "No custom filters yet. A filter lists the objects that match label and field selectors, across the kinds you pick or all of them.",
+                )
+                .into_any_element(),
+            edit_button("Add Filter…").into_any_element(),
+        ];
+    }
+    let mut rows = Vec::new();
+    for (i, f) in shell.custom_filters.iter().enumerate() {
+        let (header, open) = filter_header(f, shell, cx);
+        rows.push(header);
+        if open {
+            rows.extend(filter_leaves(i, f, shell, cx));
+        }
+    }
+    rows.push(edit_button("Edit Filters…").into_any_element());
+    rows
+}
+
+/// A filter's collapsible header; its tooltip says what the filter keeps.
+fn filter_header(
+    f: &CompiledFilter,
+    shell: &AppShell,
+    cx: &Context<AppShell>,
+) -> (AnyElement, bool) {
+    let t = tokens(cx);
+    let key: SharedString = format!("filter:{}", f.name).into();
+    let open = !shell.nav_collapsed.contains(&key);
+    let weak = cx.entity().downgrade();
+    let name = f.name.clone();
+    let mut tip = f.filter.summary();
+    if f.all_kinds() {
+        tip.push_str(" · every kind");
+    }
+    let row = h_flex()
+        .id(key.clone())
+        .h(px(26.))
+        .px_2()
+        .mx_1()
+        .gap_1()
+        .rounded(px(6.))
+        .cursor_pointer()
+        .hover(|d| d.bg(t.island_bg_hover))
+        .child(
+            div()
+                .w(px(12.))
+                .text_color(t.text_muted)
+                .child(if open { "▾" } else { "▸" }),
+        )
+        .child(
+            Icon::new(IconName::Funnel)
+                .xsmall()
+                .text_color(t.text_muted),
+        )
+        .child(div().truncate().child(f.name.clone()))
+        .tooltip(move |window, cx| {
+            gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+        })
+        .on_click(cx.listener(move |this, _, _, cx| {
+            if let Some(pos) = this.nav_collapsed.iter().position(|g| *g == key) {
+                this.nav_collapsed.remove(pos);
+            } else {
+                this.nav_collapsed.push(key.clone());
+            }
+            this.persist_layout(cx);
+            cx.notify();
+        }))
+        .context_menu(move |menu, _, _| filter_menu(menu, &weak, &name));
+    (row.into_any_element(), open)
+}
+
+/// Edit, rescan or remove filter `name`.
+fn filter_menu(menu: PopupMenu, shell: &WeakEntity<AppShell>, name: &str) -> PopupMenu {
+    let item = |label: &'static str,
+                f: fn(&mut AppShell, &str, &mut Window, &mut Context<AppShell>)| {
+        let (weak, name) = (shell.clone(), name.to_owned());
+        PopupMenuItem::new(label).on_click(move |_, window, cx| {
+            weak.update(cx, |this, cx| f(this, &name, window, cx)).ok();
+        })
+    };
+    menu.item(item("Edit Filter…", |this, name, window, cx| {
+        this.open_filters_editor(filters_editor::Start::Filter(name.to_owned()), window, cx);
+    }))
+    .item(item("Rescan", |this, name, _, cx| {
+        this.probe_filters(Some(name), cx);
+    }))
+    .separator()
+    .item(item("Remove Filter", |this, name, window, cx| {
+        this.remove_filter(name, window, cx);
+    }))
+}
+
+/// The leaves of filter `index` (`f`): one per kind with objects it passes,
+/// or why there are none.
+fn filter_leaves(
+    index: usize,
+    f: &CompiledFilter,
+    shell: &AppShell,
+    cx: &Context<AppShell>,
+) -> Vec<AnyElement> {
+    let list = match &shell.api_resources {
+        ApiResources::Loaded(list) => list,
+        ApiResources::Idle => return vec![muted("No context selected", cx).into_any_element()],
+        ApiResources::Loading => return vec![muted("Discovering…", cx).into_any_element()],
+        ApiResources::Error(e) => {
+            return vec![muted(format!("Discovery failed: {e}"), cx).into_any_element()];
+        }
+    };
+    let kinds = match shell.filter_hits.get(&f.name) {
+        None | Some(FilterHits::Scanning { .. }) => {
+            return vec![muted("Searching…", cx).into_any_element()];
+        }
+        Some(FilterHits::Failed(e)) => {
+            return vec![muted(format!("Search failed: {e}"), cx).into_any_element()];
+        }
+        Some(FilterHits::Done { kinds, checked }) if kinds.is_empty() => {
+            let msg = match checked {
+                1 => "No matching objects".to_owned(),
+                n => format!("No matching objects in {n} kinds"),
+            };
+            return vec![muted(msg, cx).into_any_element()];
+        }
+        Some(FilterHits::Done { kinds, .. }) => kinds,
+    };
+    let mut items: Vec<&ApiResourceInfo> = list
+        .iter()
+        .filter(|r| kinds.contains(&r.nav_id()))
+        .collect();
+    items.sort_by(|a, b| (&a.kind, &a.group).cmp(&(&b.kind, &b.group)));
+    let weak = cx.entity().downgrade();
+    section_entries(&items)
+        .into_iter()
+        .map(|e| {
+            let id = filters::nav_id(&f.name, &e.id);
+            let key = ElementId::Name(format!("filter-{index}:{}", e.id).into());
+            let title = format!("{} · {}", e.title, f.name);
+            let (weak, name) = (weak.clone(), f.name.clone());
+            keyed_leaf(key, id.into(), e.label.into(), title.into(), 1, shell, cx)
+                .context_menu(move |menu, _, _| filter_menu(menu, &weak, &name))
+                .into_any_element()
+        })
+        .collect()
 }
 
 /// Context picker plus kubeconfig reload button.

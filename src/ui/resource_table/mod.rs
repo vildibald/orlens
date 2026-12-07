@@ -38,6 +38,7 @@ use kube::{Api, Client, Resource};
 use super::theme::Tokens;
 use crate::backend::apply::{ApplyError, ApplyOpts, FIELD_MANAGER};
 use crate::backend::discovery::ApiResourceInfo;
+use crate::backend::filters::ObjectFilter;
 use crate::backend::metrics::{MetricsTarget, Usage, poll_metrics};
 use crate::backend::store::details::{self, EventInfo, ObjectDetails};
 use crate::backend::store::rows::{self, PrinterColumn, qualified};
@@ -528,9 +529,27 @@ async fn list_events(
         .map_err(|e| format!("Cannot list events: {e}"))
 }
 
+/// `rows` narrowed by the parts of `filter` the server can't apply, if any.
+fn filtered<R: RowKey>(
+    rows: impl futures::Stream<Item = store::table::RowEvent<R>> + Send,
+    filter: Option<Arc<ObjectFilter>>,
+) -> impl futures::Stream<Item = store::table::RowEvent<R>> + Send {
+    use futures::StreamExt as _;
+    match filter.filter(|f| f.filters_rows()) {
+        Some(f) => store::filter_rows(rows, move |ns, name| f.keeps(ns, name)).left_stream(),
+        None => rows.right_stream(),
+    }
+}
+
+/// The server-side selectors of `filter`.
+fn selectors(filter: Option<&Arc<ObjectFilter>>) -> store::Selectors {
+    filter.map(|f| f.selectors.clone()).unwrap_or_default()
+}
+
 fn start_table<R: TypedRow>(
     context: &str,
     namespace: Option<&str>,
+    filter: Option<&Arc<ObjectFilter>>,
     window: &mut Window,
     cx: &mut App,
 ) -> ResourceTable<R> {
@@ -553,7 +572,9 @@ fn start_table<R: TypedRow>(
                     .stream(move |pool| store::watch_rows::<NodeRow>(pool, nodes_ctx, None)),
             }
         });
-    let (rx, guard) = Backend::global(cx).stream(move |pool| store::watch_rows::<R>(pool, ctx, ns));
+    let (sel, filter) = (selectors(filter), filter.cloned());
+    let (rx, guard) = Backend::global(cx)
+        .stream(move |pool| filtered(store::watch_rows_with::<R>(pool, ctx, ns, sel), filter));
     delegate::create(
         rx,
         guard,
@@ -597,11 +618,12 @@ macro_rules! resource_views {
             nav_id: &str,
             context: &str,
             namespace: Option<&str>,
+            filter: Option<&Arc<ObjectFilter>>,
             window: &mut Window,
             cx: &mut App,
         ) -> ResourceView {
             match nav_id {
-                $($nav => ResourceView::$variant(start_table::<$row>(context, namespace, window, cx)),)*
+                $($nav => ResourceView::$variant(start_table::<$row>(context, namespace, filter, window, cx)),)*
                 _ => ResourceView::None,
             }
         }
@@ -656,19 +678,23 @@ resource_views! {$
 }
 
 impl ResourceView {
-    /// Start watching the kind behind nav item `nav_id`. `namespace` is
-    /// ignored for cluster-scoped kinds.
+    /// Start watching the kind behind nav item `nav_id`, through `filter`
+    /// if given. `namespace` is ignored for cluster-scoped kinds.
     pub fn start(
         nav_id: &str,
         context: &str,
         namespace: Option<&str>,
+        filter: Option<&Arc<ObjectFilter>>,
         window: &mut Window,
         cx: &mut App,
     ) -> Self {
         if let ("Pods", Some(n)) = (nav_id, demo::demo_pods()) {
             let ns = namespace.map(str::to_owned);
             let metrics_ns = ns.clone();
-            let (rx, guard) = Backend::global(cx).stream(move |_| demo::demo_rows(n, ns));
+            // Demo pods have no labels: only the namespaces and name apply.
+            let filter = filter.cloned();
+            let (rx, guard) =
+                Backend::global(cx).stream(move |_| filtered(demo::demo_rows(n, ns), filter));
             let metrics =
                 Some(Backend::global(cx).stream(move |_| demo::demo_metrics(n, metrics_ns)));
             let spec = ViewSpec::typed::<PodRow>();
@@ -685,7 +711,7 @@ impl ResourceView {
                 cx,
             ));
         }
-        start_view(nav_id, context, namespace, window, cx)
+        start_view(nav_id, context, namespace, filter, window, cx)
     }
 
     /// Start watching discovered resource `info`, showing name, namespace,
@@ -695,14 +721,19 @@ impl ResourceView {
         cols: Vec<PrinterColumn>,
         context: &str,
         namespace: Option<&str>,
+        filter: Option<&Arc<ObjectFilter>>,
         window: &mut Window,
         cx: &mut App,
     ) -> Self {
         let spec = ViewSpec::dynamic(info, &cols);
         let (ctx, ns) = (context.to_owned(), namespace.map(str::to_owned));
         let (ar, namespaced, cols) = (info.api_resource(), info.namespaced, cols.into());
+        let (sel, filter) = (selectors(filter), filter.cloned());
         let (rx, guard) = Backend::global(cx).stream(move |pool| {
-            store::watch_dynamic(pool, ctx, ns, ar, namespaced, cols, store::Selectors::default())
+            filtered(
+                store::watch_dynamic(pool, ctx, ns, ar, namespaced, cols, sel),
+                filter,
+            )
         });
         Self::Dynamic(delegate::create(
             rx,

@@ -2,19 +2,22 @@
 //! instant. Dropping a view (on eviction or invalidation) stops its watch.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use super::ResourceView;
+use crate::backend::filters::ObjectFilter;
 
 /// How many views stay alive besides the shown one.
 pub const WARM_VIEWS: usize = 8;
 
-/// What a view shows: its context, nav item and namespace (`None` for all
-/// namespaces or a cluster-scoped kind).
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+/// What a view shows: its context, nav item, namespace (`None` for all
+/// namespaces or a cluster-scoped kind) and custom filter.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct ViewKey {
     pub context: String,
     pub nav: String,
     pub namespace: Option<String>,
+    pub filter: Option<Arc<ObjectFilter>>,
 }
 
 /// Up to [`WARM_VIEWS`] views, most recently shown first.
@@ -63,7 +66,7 @@ mod tests {
         ViewKey {
             context: ctx.into(),
             nav: nav.into(),
-            namespace: None,
+            ..ViewKey::default()
         }
     }
 
