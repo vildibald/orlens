@@ -7,7 +7,9 @@
 
 mod buffer;
 
+use std::cell::Cell;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -25,6 +27,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use self::buffer::{LogBuffer, Pushed};
+use super::drag_scroll::{DragScroll, edge_speed};
 use super::resource_table::{Extra, ResourceView};
 use super::theme::{Tokens, tokens, zpx};
 use crate::app::{AppShell, DockTab, FullObject};
@@ -82,6 +85,10 @@ pub struct LogsView {
     list: ListState,
     /// Selected lines as `(anchor, head)` sequence numbers, either order.
     selection: Option<(u64, u64)>,
+    /// Scrolls while a drag-selection is held past the top or bottom edge.
+    drag_scroll: DragScroll,
+    /// The part of the rows' area last drawn on screen.
+    viewport: Rc<Cell<Bounds<Pixels>>>,
     focus: FocusHandle,
     _subs: Vec<Subscription>,
 }
@@ -132,6 +139,8 @@ impl LogsView {
             following: true,
             list,
             selection: None,
+            drag_scroll: DragScroll::default(),
+            viewport: Rc::default(),
             focus: cx.focus_handle(),
             _subs: subs,
         }
@@ -346,6 +355,7 @@ impl LogsView {
 
     fn reset_view(&mut self) {
         self.selection = None;
+        self.drag_scroll.stop();
         let len = self.len();
         self.list.reset(len);
         self.scroll = UniformListScrollHandle::new();
@@ -715,6 +725,7 @@ impl LogsView {
                         _ => seq,
                     };
                     this.selection = Some((anchor, seq));
+                    this.drag_scroll.begin();
                     cx.notify();
                 }),
             )
@@ -746,6 +757,133 @@ impl LogsView {
             .into_any_element()
     }
 
+    /// Records where the rows are drawn and, while a selection is dragged,
+    /// follows the pointer window-wide so the drag can go past the edges.
+    fn drag_overlay(&self, cx: &Context<Self>) -> impl IntoElement {
+        let viewport = self.viewport.clone();
+        let dragging = self.drag_scroll.is_held();
+        let view = cx.entity().downgrade();
+        canvas(
+            // Only the part not clipped away: the rows may overflow it.
+            move |b, window, _| viewport.set(b.intersect(&window.content_mask().bounds)),
+            move |_, (), window, _| {
+                if !dragging {
+                    return;
+                }
+                let v = view.clone();
+                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble {
+                        let (pos, held) =
+                            (ev.position, ev.pressed_button == Some(MouseButton::Left));
+                        v.update(cx, |this, cx| this.drag_to(pos, held, cx)).ok();
+                    }
+                });
+                window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble && ev.button == MouseButton::Left {
+                        view.update(cx, Self::end_drag).ok();
+                    }
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+    }
+
+    fn end_drag(&mut self, cx: &mut Context<Self>) {
+        if self.drag_scroll.is_held() {
+            self.drag_scroll.stop();
+            cx.notify();
+        }
+    }
+
+    /// Pointer moved during a drag-selection; rows under it extend the
+    /// selection themselves, this scrolls while it is past an edge.
+    fn drag_to(&mut self, pos: Point<Pixels>, held: bool, cx: &mut Context<Self>) {
+        if !held {
+            self.end_drag(cx);
+            return;
+        }
+        self.drag_scroll.update(pos);
+        if self.drag_speed(cx) != 0 {
+            self.drag_scroll
+                .ensure_running(cx, |v| &mut v.drag_scroll, Self::drag_tick);
+        }
+    }
+
+    fn row_h(cx: &App) -> Pixels {
+        px(ROW_H) * crate::ui::theme::zoom(cx)
+    }
+
+    /// Rows a held drag scrolls per tick (negative: up, to older lines).
+    fn drag_speed(&self, cx: &App) -> i32 {
+        match self.drag_scroll.pos() {
+            Some(pos) if self.drag_scroll.is_held() => {
+                edge_speed(self.viewport.get(), pos.y, Self::row_h(cx))
+            }
+            _ => 0,
+        }
+    }
+
+    /// Extend the selection to the row at the edge being dragged past, then
+    /// scroll on; false once there is nothing more to scroll.
+    fn drag_tick(&mut self, cx: &mut Context<Self>) -> bool {
+        let speed = self.drag_speed(cx);
+        let len = self.len();
+        if speed == 0 || len == 0 {
+            return false;
+        }
+        let row_h = Self::row_h(cx);
+        #[allow(clippy::cast_precision_loss)]
+        let distance = row_h * speed as f32;
+        let (edge, moved) = if self.wrap {
+            let top = self.list.logical_scroll_top();
+            let edge = if speed < 0 {
+                top.item_ix
+            } else {
+                let mut ix = top.item_ix;
+                while ix + 1 < len && self.list.item_is_below_viewport(ix + 1) == Some(false) {
+                    ix += 1;
+                }
+                ix
+            };
+            let moved = if speed < 0 {
+                top.item_ix > 0 || top.offset_in_item > px(0.)
+            } else {
+                self.list.is_scrolled_to_end() != Some(true)
+            };
+            if moved {
+                self.list.scroll_by(distance);
+            }
+            (edge, moved)
+        } else {
+            let base = &self.scroll.0.borrow().base_handle;
+            let mut offset = base.offset();
+            let max = base.max_offset().y;
+            let height = self.viewport.get().size.height;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let edge = if speed < 0 {
+                (-offset.y / row_h) as usize
+            } else {
+                ((((-offset.y + height) / row_h) as usize).max(1) - 1).min(len - 1)
+            };
+            let y = (offset.y - distance).clamp(-max, px(0.));
+            let moved = y != offset.y;
+            offset.y = y;
+            base.set_offset(offset);
+            (edge.min(len - 1), moved)
+        };
+        if speed < 0 {
+            self.set_following(false);
+        }
+        if let (Some(s), Some((anchor, _))) = (&self.session, self.selection) {
+            self.selection = Some((anchor, s.buffer.seq(edge)));
+        }
+        cx.notify();
+        moved
+    }
+
     fn body(&self, t: &Tokens, cx: &Context<Self>) -> AnyElement {
         let len = self.len();
         if len == 0 {
@@ -766,6 +904,7 @@ impl LogsView {
                     )
                     .size_full(),
                 )
+                .child(self.drag_overlay(cx))
                 .vertical_scrollbar(&self.list)
                 .into_any_element()
         } else {
@@ -784,6 +923,7 @@ impl LogsView {
                     .track_scroll(&self.scroll)
                     .size_full(),
                 )
+                .child(self.drag_overlay(cx))
                 .vertical_scrollbar(&self.scroll)
                 .horizontal_scrollbar(&self.scroll)
                 .into_any_element()
@@ -1084,6 +1224,161 @@ mod tests {
     #[gpui::test]
     async fn log_tab_follows_wraps_searches_and_clears(cx: &mut gpui::TestAppContext) {
         use_the_log_tab(cx).await;
+    }
+
+    #[gpui::test]
+    async fn dragging_a_selection_past_an_edge_scrolls(cx: &mut gpui::TestAppContext) {
+        drag_past_edges(cx).await;
+    }
+
+    async fn drag_past_edges(cx: &mut gpui::TestAppContext) {
+        use gpui::{Modifiers, MouseButton, point, px};
+        let script = "i=0; while [ $i -lt 500 ]; do echo \"line $i\"; i=$((i+1)); done; sleep 3600";
+        let Some((mut vcx, app, uid)) = shell_on_pod(cx, "logdrag", "logdrag-pod", script).await
+        else {
+            return;
+        };
+        app.update_in(&mut vcx, |shell, window, cx| {
+            shell.open_logs(&uid, None, false, window, cx)
+        });
+        settle(&mut vcx, 3000).await;
+        let (target, containers) = app.read_with(&vcx, |shell, cx| {
+            let v = shell.logs[0].view.read(cx);
+            let s = v.session.as_ref().expect("log open");
+            (s.target.clone(), s.containers.clone())
+        });
+        // The same log alone in a window, so it shows plenty of rows.
+        let (window, view) = cx.update(|cx| {
+            gpui_kit::open_window(
+                gpui::WindowOptions {
+                    window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds::centered(
+                        None,
+                        gpui::size(px(900.), px(600.)),
+                        cx,
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| gpui::AppContext::new(cx, |cx| super::LogsView::new(window, cx)),
+            )
+            .expect("open log window")
+        });
+        let mut vcx = gpui::VisualTestContext::from_window(window, cx);
+        view.update_in(&mut vcx, |v, window, cx| {
+            v.open(target, containers, false, window, cx);
+        });
+        settle(&mut vcx, 4000).await;
+        // Start from the top, so there is room to scroll down.
+        view.update(&mut vcx, |v, cx| {
+            assert!(v.len() >= 500, "{} lines", v.len());
+            v.set_following(false);
+            let base = &v.scroll.0.borrow().base_handle;
+            base.set_offset(point(px(0.), px(0.)));
+            cx.notify();
+        });
+        settle(&mut vcx, 300).await;
+        let vp = view.read_with(&vcx, |v, _| v.viewport.get());
+        let offset = |vcx: &mut gpui::VisualTestContext| {
+            view.read_with(vcx, |v, _| v.scroll.0.borrow().base_handle.offset().y)
+        };
+        let head = |vcx: &mut gpui::VisualTestContext| {
+            view.read_with(vcx, |v, _| v.selection)
+        };
+        let x = vp.left() + px(40.);
+        let mid = vp.top() + vp.size.height / 2.;
+
+        // A drag inside the view does not scroll.
+        vcx.simulate_mouse_down(point(x, mid), MouseButton::Left, Modifiers::none());
+        vcx.simulate_mouse_move(
+            point(x, vp.top() + px(2.)),
+            Some(MouseButton::Left),
+            Modifiers::none(),
+        );
+        settle(&mut vcx, 300).await;
+        assert_eq!(
+            offset(&mut vcx),
+            px(0.),
+            "scrolled inside the view; vp {vp:?}"
+        );
+        let (anchor, _) = head(&mut vcx).expect("selection");
+
+        // Below the view: scrolls down and the selection follows.
+        vcx.simulate_mouse_move(
+            point(x, vp.bottom() + px(5.)),
+            Some(MouseButton::Left),
+            Modifiers::none(),
+        );
+        settle(&mut vcx, 600).await;
+        let down = offset(&mut vcx);
+        let (_, h) = head(&mut vcx).expect("selection");
+        assert!(down < px(0.), "did not scroll down; vp {vp:?}");
+        assert!(h > anchor + 5, "selection {anchor}..{h} did not follow");
+
+        // Above the view: scrolls back up.
+        vcx.simulate_mouse_move(
+            point(x, vp.top() - px(5.)),
+            Some(MouseButton::Left),
+            Modifiers::none(),
+        );
+        settle(&mut vcx, 300).await;
+        assert!(offset(&mut vcx) > down, "did not scroll up");
+        vcx.simulate_mouse_up(
+            point(x, vp.top() - px(5.)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        settle(&mut vcx, 300).await;
+        let after = offset(&mut vcx);
+        settle(&mut vcx, 300).await;
+        assert_eq!(offset(&mut vcx), after, "kept scrolling after release");
+
+        // Wrapped rows: the same from the top.
+        view.update(&mut vcx, |v, cx| {
+            v.toggle_wrap(cx);
+            v.set_following(false);
+            v.list.scroll_to(gpui::ListOffset::default());
+        });
+        settle(&mut vcx, 300).await;
+        let vp = view.read_with(&vcx, |v, _| v.viewport.get());
+        let top = |vcx: &mut gpui::VisualTestContext| {
+            view.read_with(vcx, |v, _| v.list.logical_scroll_top().item_ix)
+        };
+        let mid = vp.top() + vp.size.height / 2.;
+        vcx.simulate_mouse_down(point(x, mid), MouseButton::Left, Modifiers::none());
+        vcx.simulate_mouse_move(
+            point(x, vp.bottom() - px(2.)),
+            Some(MouseButton::Left),
+            Modifiers::none(),
+        );
+        settle(&mut vcx, 300).await;
+        assert_eq!(top(&mut vcx), 0, "wrapped: scrolled inside the view");
+        let (anchor, _) = head(&mut vcx).expect("selection");
+        vcx.simulate_mouse_move(
+            point(x, vp.bottom() + px(5.)),
+            Some(MouseButton::Left),
+            Modifiers::none(),
+        );
+        settle(&mut vcx, 600).await;
+        let (_, h) = head(&mut vcx).expect("selection");
+        assert!(top(&mut vcx) > 0, "wrapped: did not scroll down");
+        assert!(
+            h > anchor + 5,
+            "wrapped: selection {anchor}..{h} did not follow"
+        );
+        vcx.simulate_mouse_move(
+            point(x, vp.top() - px(5.)),
+            Some(MouseButton::Left),
+            Modifiers::none(),
+        );
+        let down = top(&mut vcx);
+        settle(&mut vcx, 300).await;
+        assert!(top(&mut vcx) < down, "wrapped: did not scroll up");
+        vcx.simulate_mouse_up(
+            point(x, vp.top() - px(5.)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        settle(&mut vcx, 100).await;
     }
 
     async fn use_the_log_tab(cx: &mut gpui::TestAppContext) {

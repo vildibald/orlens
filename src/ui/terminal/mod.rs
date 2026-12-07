@@ -31,6 +31,7 @@ use gpui_kit::*;
 use tokio::sync::mpsc;
 
 use self::element::{Metrics, Palette};
+use super::drag_scroll::{DragScroll, edge_speed};
 use super::guard;
 use super::logs::containers;
 use super::node_shells::NodeShellChoice;
@@ -167,10 +168,14 @@ pub struct TerminalView {
     guard: Option<StreamGuard>,
     /// Where the grid was last drawn, for mouse positions.
     bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// The part of `bounds` last drawn on screen, for dragging past edges.
+    visible: Rc<Cell<Bounds<Pixels>>>,
     metrics: Option<Metrics>,
     /// Wheel movement not yet scrolled (less than a line).
     scroll_px: Pixels,
     selecting: bool,
+    /// Scrolls the history while a selection is dragged past an edge.
+    drag_scroll: DragScroll,
     /// Deletes the node-shell pod, or the local terminal's kubeconfig, on
     /// quit (see [`Backend::on_quit`]).
     quit_cleanup: Option<u64>,
@@ -201,9 +206,11 @@ impl TerminalView {
             stream: Task::ready(()),
             guard: None,
             bounds: Rc::default(),
+            visible: Rc::default(),
             metrics: None,
             scroll_px: px(0.),
             selecting: false,
+            drag_scroll: DragScroll::default(),
             quit_cleanup: None,
         }
     }
@@ -701,20 +708,58 @@ impl TerminalView {
         cx.notify();
     }
 
-    fn on_mouse_move(&mut self, ev: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.selecting || ev.pressed_button != Some(MouseButton::Left) {
+    /// Extend the selection to `pos`, which may be outside the grid (it is
+    /// clamped to it), and scroll the history while `pos` is past the top or
+    /// bottom edge.
+    fn drag_to(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        if !self.selecting {
             return;
         }
-        if let (Some((point, side)), Some(sel)) =
-            (self.grid_point(ev.position), &mut self.term.selection)
-        {
+        if let (Some((point, side)), Some(sel)) = (self.grid_point(pos), &mut self.term.selection) {
             sel.update(point, side);
             cx.notify();
         }
+        self.drag_scroll.update(pos);
+        if self.edge_speed() != 0 {
+            self.drag_scroll
+                .ensure_running(cx, |v| &mut v.drag_scroll, Self::drag_tick);
+        }
     }
 
-    fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+    /// Rows a held drag scrolls per tick (negative: up into the history).
+    fn edge_speed(&self) -> i32 {
+        match (&self.metrics, self.drag_scroll.pos()) {
+            (Some(m), Some(pos)) if !self.term.mode().contains(TermMode::ALT_SCREEN) => {
+                edge_speed(self.visible.get(), pos.y, m.cell.height)
+            }
+            _ => 0,
+        }
+    }
+
+    /// Scroll one step of a held drag and extend the selection to the newly
+    /// shown edge row; false once there is nothing more to scroll.
+    fn drag_tick(&mut self, cx: &mut Context<Self>) -> bool {
+        let speed = self.edge_speed();
+        if !self.selecting || speed == 0 {
+            return false;
+        }
+        let before = self.term.grid().display_offset();
+        self.term.scroll_display(Scroll::Delta(-speed));
+        if self.term.grid().display_offset() == before {
+            return false;
+        }
+        if let Some((point, side)) = self.drag_scroll.pos().and_then(|p| self.grid_point(p))
+            && let Some(sel) = &mut self.term.selection
+        {
+            sel.update(point, side);
+        }
+        cx.notify();
+        true
+    }
+
+    fn on_mouse_up(&mut self, cx: &mut Context<Self>) {
         self.selecting = false;
+        self.drag_scroll.stop();
         if self
             .term
             .selection
@@ -850,16 +895,20 @@ impl Render for TerminalView {
         let frame = element::snapshot(&self.term, &palette, metrics.clone(), focused);
 
         let bounds = self.bounds.clone();
+        let visible = self.visible.clone();
         let size = self.size;
         let entity = cx.entity().downgrade();
         let menu_view = entity.clone();
+        let drag_view = entity.clone();
+        let selecting = self.selecting;
         let has_selection = self
             .term
             .selection_to_string()
             .is_some_and(|s| !s.is_empty());
         let grid = canvas(
-            move |b, _, cx| {
+            move |b, window, cx| {
                 bounds.set(b);
+                visible.set(b.intersect(&window.content_mask().bounds));
                 let fits = metrics.grid_size(b);
                 if fits != size {
                     cx.defer(move |cx| {
@@ -867,7 +916,31 @@ impl Render for TerminalView {
                     });
                 }
             },
-            move |b, (), window, cx| element::paint(b, &frame, window, cx),
+            move |b, (), window, cx| {
+                element::paint(b, &frame, window, cx);
+                if selecting {
+                    // Window-wide, so the drag goes on outside the grid.
+                    let view = drag_view.clone();
+                    window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                        if phase != DispatchPhase::Bubble {
+                            return;
+                        }
+                        let pos = ev.position;
+                        if ev.pressed_button == Some(MouseButton::Left) {
+                            view.update(cx, |v, cx| v.drag_to(pos, cx)).ok();
+                        } else {
+                            // Released where no mouse-up reached us.
+                            view.update(cx, Self::on_mouse_up).ok();
+                        }
+                    });
+                    let view = drag_view.clone();
+                    window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+                        if phase == DispatchPhase::Bubble && ev.button == MouseButton::Left {
+                            view.update(cx, Self::on_mouse_up).ok();
+                        }
+                    });
+                }
+            },
         )
         .size_full();
 
@@ -890,8 +963,6 @@ impl Render for TerminalView {
                 .cursor(CursorStyle::IBeam)
                 .on_key_down(cx.listener(Self::on_key))
                 .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
-                .on_mouse_move(cx.listener(Self::on_mouse_move))
-                .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(|this, _, window, cx| this.focus.focus(window, cx)),

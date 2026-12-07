@@ -5,6 +5,7 @@ pub mod commands;
 pub mod context_tab_editor;
 pub mod details;
 pub mod dock_layout;
+pub mod drag_scroll;
 pub mod fonts;
 pub mod guard;
 pub mod hotbar;
