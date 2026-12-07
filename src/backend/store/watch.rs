@@ -5,12 +5,12 @@ use std::sync::Arc;
 
 use futures::{Stream, StreamExt as _, future};
 use k8s_openapi::serde::de::DeserializeOwned;
-use kube::api::{ApiResource, DynamicObject};
+use kube::api::{ApiResource, DynamicObject, ListParams, WatchParams};
 use kube::runtime::{WatchStreamExt as _, watcher};
 use kube::{Api, Client, Resource};
 
 use super::intern::Interner;
-use super::rows::{DynamicRow, PrinterColumn, Row, Uid};
+use super::rows::{DynamicRow, PrinterColumn, Row, RowKey, Uid};
 use super::table::RowEvent;
 use crate::backend::ClientPool;
 use crate::backend::clients::until_auth_failure;
@@ -18,6 +18,78 @@ use crate::backend::timing;
 
 /// Page size for the initial list; keeps peak memory of a re-list bounded.
 const PAGE_SIZE: u32 = 500;
+
+/// Label and field selectors a watch lists by, passed to the API server.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Selectors {
+    /// Label selector, e.g. `app=web,tier in (a,b)`.
+    pub labels: Option<Arc<str>>,
+    /// Field selector, e.g. `status.phase=Running`.
+    pub fields: Option<Arc<str>>,
+}
+
+impl Selectors {
+    /// Only field selector `fields`.
+    pub fn fields(fields: &str) -> Self {
+        Self {
+            labels: None,
+            fields: Some(fields.into()),
+        }
+    }
+
+    /// List parameters with these selectors.
+    pub fn list_params(&self) -> ListParams {
+        let mut lp = ListParams::default();
+        if let Some(l) = &self.labels {
+            lp = lp.labels(l);
+        }
+        if let Some(f) = &self.fields {
+            lp = lp.fields(f);
+        }
+        lp
+    }
+
+    /// Watch parameters with these selectors.
+    pub fn watch_params(&self) -> WatchParams {
+        let mut wp = WatchParams::default();
+        if let Some(l) = &self.labels {
+            wp = wp.labels(l);
+        }
+        if let Some(f) = &self.fields {
+            wp = wp.fields(f);
+        }
+        wp
+    }
+}
+
+/// `events` keeping only rows `keep` accepts, by namespace and name, for
+/// filters the API server can't apply. Removals pass: the store ignores
+/// uids it doesn't hold.
+pub fn filter_rows<R: RowKey>(
+    events: impl Stream<Item = RowEvent<R>> + Send,
+    keep: impl Fn(&str, &str) -> bool + Send + 'static,
+) -> impl Stream<Item = RowEvent<R>> + Send {
+    let keep_row = move |r: &R| keep(r.namespace(), r.name());
+    events.filter_map(move |ev| {
+        let out = match ev {
+            RowEvent::Reset(mut rows) => {
+                rows.retain(&keep_row);
+                Some(RowEvent::Reset(rows))
+            }
+            RowEvent::Page {
+                mut rows,
+                first,
+                last,
+            } => {
+                rows.retain(&keep_row);
+                Some(RowEvent::Page { rows, first, last })
+            }
+            RowEvent::Upsert(r) => keep_row(&r).then_some(RowEvent::Upsert(r)),
+            ev @ (RowEvent::Remove(_) | RowEvent::Error(_)) => Some(ev),
+        };
+        future::ready(out)
+    })
+}
 
 /// Watch `R::Object`s in `context` (all namespaces when `namespace` is `None`;
 /// ignored for cluster-scoped kinds),
@@ -28,28 +100,28 @@ pub fn watch_rows<R: Row>(
     context: String,
     namespace: Option<String>,
 ) -> impl Stream<Item = RowEvent<R>> + Send {
-    watch_rows_with(pool, context, namespace, None)
+    watch_rows_with(pool, context, namespace, Selectors::default())
 }
 
-/// Like [`watch_rows`], listing only objects that match field selector
-/// `fields` (e.g. `type=Warning`).
+/// Like [`watch_rows`], listing only objects that match `sel` (e.g. field
+/// selector `type=Warning`).
 pub fn watch_rows_with<R: Row>(
     pool: ClientPool,
     context: String,
     namespace: Option<String>,
-    fields: Option<&'static str>,
+    sel: Selectors,
 ) -> impl Stream<Item = RowEvent<R>> + Send {
-    if let (Some(make), None) = (R::TABLE, fields) {
+    if let Some(make) = R::TABLE {
         let ar = ApiResource::erase::<R::Object>(&());
         let namespaced = super::rows::namespaced::<R::Object>();
-        return super::table_watch::watch_conv(pool, context, namespace, ar, namespaced, make)
+        return super::table_watch::watch_conv(pool, context, namespace, ar, namespaced, sel, make)
             .left_stream();
     }
     watch_with(
         pool,
         context,
         move |client| super::rows::api(client, namespace.as_deref()),
-        fields,
+        sel,
         R::from_object,
     )
     .right_stream()
@@ -64,16 +136,19 @@ pub fn watch_dynamic(
     ar: ApiResource,
     namespaced: bool,
     cols: Arc<[PrinterColumn]>,
+    sel: Selectors,
 ) -> impl Stream<Item = RowEvent<DynamicRow>> + Send {
     if cols.iter().any(PrinterColumn::is_table_cell) {
-        return super::table_watch::watch_table(pool, context, namespace, ar, namespaced, cols)
-            .left_stream();
+        return super::table_watch::watch_table(
+            pool, context, namespace, ar, namespaced, cols, sel,
+        )
+        .left_stream();
     }
     watch_with(
         pool,
         context,
         move |client| dynamic_api(client, &ar, namespaced, namespace.as_deref()),
-        None,
+        sel,
         move |o, strings| DynamicRow::from_dynamic(&o, &cols, strings),
     )
     .right_stream()
@@ -98,7 +173,7 @@ fn watch_with<K, R>(
     pool: ClientPool,
     context: String,
     api: impl Fn(Client) -> Api<K> + Send + 'static,
-    fields: Option<&'static str>,
+    sel: Selectors,
     convert: impl FnMut(K, &mut Interner) -> Option<R> + Clone + Send + 'static,
 ) -> impl Stream<Item = RowEvent<R>> + Send
 where
@@ -112,7 +187,10 @@ where
             let mut cfg = watcher::Config::default()
                 .page_size(PAGE_SIZE)
                 .list_semantic(watcher::ListSemantic::Any);
-            if let Some(fields) = fields {
+            if let Some(labels) = &sel.labels {
+                cfg = cfg.labels(labels);
+            }
+            if let Some(fields) = &sel.fields {
                 cfg = cfg.fields(fields);
             }
             let events = until_auth_failure(watcher(api(client), cfg).default_backoff());
@@ -233,6 +311,35 @@ mod tests {
             matches!(&out[1], RowEvent::Page { rows, first: false, last: true } if rows.len() == 1)
         );
         assert!(matches!(&out[2], RowEvent::Reset(v) if v.len() == n + 1));
+    }
+
+    #[test]
+    fn filter_rows_keeps_passing_rows() {
+        let row =
+            |i: usize| PodRow::from_object(fat_pod(i, 1, 1), &mut Interner::default()).unwrap();
+        let (keep, drop) = (row(1), row(2));
+        let (keep_name, keep_uid) = (keep.name().to_owned(), keep.uid.clone());
+        let events = stream::iter(vec![
+            RowEvent::Reset(vec![row(1), row(2)]),
+            RowEvent::Page {
+                rows: vec![row(2)],
+                first: true,
+                last: false,
+            },
+            RowEvent::Upsert(drop),
+            RowEvent::Upsert(keep),
+            RowEvent::Remove(Uid::Uuid(2)),
+            RowEvent::Error("x".into()),
+        ]);
+        let name = keep_name.clone();
+        let out: Vec<RowEvent<PodRow>> =
+            block_on(filter_rows(events, move |_, n| n == name).collect());
+        assert_eq!(out.len(), 5);
+        assert!(matches!(&out[0], RowEvent::Reset(v) if v.len() == 1 && v[0].name() == keep_name));
+        assert!(matches!(&out[1], RowEvent::Page { rows, first: true, .. } if rows.is_empty()));
+        assert!(matches!(&out[2], RowEvent::Upsert(r) if r.uid == keep_uid));
+        assert!(matches!(&out[3], RowEvent::Remove(Uid::Uuid(2))));
+        assert!(matches!(&out[4], RowEvent::Error(_)));
     }
 
     #[test]
@@ -399,12 +506,60 @@ mod tests {
             pool.clone(),
             testutil::CONTEXT.into(),
             Some("default".into()),
-            Some("type=Warning"),
+            Selectors::fields("type=Warning"),
         ));
         let RowEvent::Reset(rows) = warnings.next().await.unwrap() else {
             panic!("expected Reset")
         };
         assert!(rows.iter().any(|r| r.name() == "w-event"));
+    }
+
+    #[tokio::test]
+    async fn label_selectors_narrow_both_watch_paths() {
+        let Some(pool) = testutil::pool().await else {
+            return;
+        };
+        let ar = ApiResource::from_gvk_with_plural(
+            &GroupVersionKind::gvk("", "v1", "Namespace"),
+            "namespaces",
+        );
+        let sel = Selectors {
+            labels: Some("kubernetes.io/metadata.name in (default,kube-system)".into()),
+            fields: Some("metadata.name!=kube-system".into()),
+        };
+        let client = pool.client(Some(testutil::CONTEXT)).await.unwrap();
+        let table: Arc<[PrinterColumn]> =
+            super::super::table_watch::fetch_columns(&client, &ar, false, None)
+                .await
+                .unwrap()
+                .into();
+        let by_object: Arc<[PrinterColumn]> = vec![PrinterColumn::new(
+            "Phase",
+            ".status.phase",
+            ColType::String,
+        )]
+        .into();
+        for cols in [table, by_object] {
+            let mut events = Box::pin(watch_dynamic(
+                pool.clone(),
+                testutil::CONTEXT.into(),
+                None,
+                ar.clone(),
+                false,
+                cols,
+                sel.clone(),
+            ));
+            let RowEvent::Reset(rows) =
+                tokio::time::timeout(Duration::from_secs(60), events.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+            else {
+                panic!("expected Reset")
+            };
+            let names: Vec<&str> = rows.iter().map(|r| r.name()).collect();
+            assert_eq!(names, ["default"]);
+        }
     }
 
     #[tokio::test]
@@ -429,6 +584,7 @@ mod tests {
             ar.clone(),
             false,
             by_object,
+            Selectors::default(),
         ));
         let RowEvent::Reset(rows) = tokio::time::timeout(Duration::from_secs(60), events.next())
             .await
@@ -452,6 +608,7 @@ mod tests {
             ar,
             false,
             cols,
+            Selectors::default(),
         ));
         let RowEvent::Reset(rows) = tokio::time::timeout(Duration::from_secs(60), events.next())
             .await

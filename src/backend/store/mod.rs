@@ -22,4 +22,4 @@ pub use rows::{
     StatefulSetRow, StorageClassRow, Uid,
 };
 pub use table::RowStore;
-pub use watch::{watch_dynamic, watch_rows, watch_rows_with};
+pub use watch::{Selectors, filter_rows, watch_dynamic, watch_rows, watch_rows_with};

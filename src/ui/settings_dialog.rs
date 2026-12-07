@@ -69,11 +69,48 @@ fn row(label: &'static str, control: impl IntoElement) -> Div {
         .child(control)
 }
 
+/// The Sidebar group: buttons opening the sections and filters editors.
+fn sidebar_group(shell: &WeakEntity<AppShell>, cx: &App) -> Div {
+    let (sections_shell, filters_shell) = (shell.clone(), shell.clone());
+    group("Sidebar", cx)
+        .child(row(
+            "Sections of discovered resources",
+            Button::new("settings-sections")
+                .outline()
+                .small()
+                .label("Edit Sidebar Sections…")
+                .on_click(move |_, window, cx| {
+                    // One dialog at a time: this one makes way.
+                    window.close_dialog(cx);
+                    sections_shell
+                        .update(cx, |this, cx| {
+                            this.open_sections_editor(Start::All, window, cx);
+                        })
+                        .ok();
+                }),
+        ))
+        .child(row(
+            "Custom filters of objects",
+            Button::new("settings-filters")
+                .outline()
+                .small()
+                .label("Edit Custom Filters…")
+                .on_click(move |_, window, cx| {
+                    window.close_dialog(cx);
+                    filters_shell
+                        .update(cx, |this, cx| {
+                            let start = crate::ui::filters_editor::Start::All;
+                            this.open_filters_editor(start, window, cx);
+                        })
+                        .ok();
+                }),
+        ))
+}
+
 fn body(shell: &WeakEntity<AppShell>, cx: &App) -> impl IntoElement {
     let double_shift = AppSettings::get(cx).double_shift;
     let t = tokens(cx);
 
-    let sections_shell = shell.clone();
     let node_shells_shell = shell.clone();
     let reload_shell = shell.clone();
     v_flex()
@@ -95,24 +132,7 @@ fn body(shell: &WeakEntity<AppShell>, cx: &App) -> impl IntoElement {
                     }),
             )),
         )
-        .child(
-            group("Sidebar", cx).child(row(
-                "Sections of discovered resources",
-                Button::new("settings-sections")
-                    .outline()
-                    .small()
-                    .label("Edit Sidebar Sections…")
-                    .on_click(move |_, window, cx| {
-                        // One dialog at a time: this one makes way.
-                        window.close_dialog(cx);
-                        sections_shell
-                            .update(cx, |this, cx| {
-                                this.open_sections_editor(Start::All, window, cx);
-                            })
-                            .ok();
-                    }),
-            )),
-        )
+        .child(sidebar_group(shell, cx))
         .child(
             group("Node Shell", cx)
                 .child(row(

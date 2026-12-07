@@ -375,6 +375,7 @@ fn candidates(shell: &AppShell, cx: &App) -> Vec<Candidate> {
             });
         }
     }
+    out.extend(filter_candidates(shell));
     let kind: Option<SharedString> = shell.view.kind(cx).map(Into::into);
     for (uid, ns, name) in shell.view.palette_rows(MAX_OBJECTS, cx) {
         let label = if ns.is_empty() {
@@ -488,6 +489,40 @@ fn score_term(term: &str, text: &str) -> Option<i32> {
         total += 15;
     }
     Some(total)
+}
+
+/// The kinds custom filters found objects in, each opening its filtered view.
+fn filter_candidates(shell: &AppShell) -> Vec<Candidate> {
+    let mut out = Vec::new();
+    let ApiResources::Loaded(list) = &shell.api_resources else {
+        return out;
+    };
+    for f in &shell.custom_filters {
+        let Some(crate::ui::filters_editor::FilterHits::Done { kinds, .. }) =
+            shell.filter_hits.get(&f.name)
+        else {
+            continue;
+        };
+        for r in list.iter().filter(|r| kinds.contains(&r.nav_id())) {
+            let (base, kind) = builtin_nav(&r.group, &r.plural).map_or_else(
+                || (r.nav_id(), crate::ui::sidebar::api_title(r)),
+                |nav| (nav.to_owned(), nav.to_owned()),
+            );
+            let title = format!("{kind} · {}", f.name);
+            out.push(Candidate {
+                group: Group::Kinds,
+                label: title.clone().into(),
+                detail: Some(format!("Custom filter: {}", f.name).into()),
+                hint: None,
+                alt: Some(r.plural.clone()),
+                target: Target::Nav {
+                    id: crate::backend::filters::nav_id(&f.name, &base).into(),
+                    title: title.into(),
+                },
+            });
+        }
+    }
+    out
 }
 
 #[cfg(test)]

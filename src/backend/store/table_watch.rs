@@ -12,13 +12,14 @@ use std::time::Duration;
 use futures::channel::mpsc;
 use futures::{SinkExt as _, Stream, StreamExt as _, TryStreamExt as _, future, stream};
 use k8s_openapi::serde_json::Value;
-use kube::api::{ApiResource, DynamicObject, ListParams, WatchEvent, WatchParams};
+use kube::api::{ApiResource, DynamicObject, ListParams, WatchEvent};
 use kube::core::Request;
 use kube::{Client, Resource};
 
 use super::intern::Interner;
 use super::rows::{DynamicRow, PrinterColumn, table_columns, table_row_ids};
 use super::table::RowEvent;
+use super::watch::Selectors;
 use crate::backend::ClientPool;
 use crate::backend::clients::is_auth_error;
 use crate::backend::timing;
@@ -108,8 +109,9 @@ pub fn watch_table(
     ar: ApiResource,
     namespaced: bool,
     cols: Arc<[PrinterColumn]>,
+    sel: Selectors,
 ) -> impl Stream<Item = RowEvent<DynamicRow>> + Send {
-    watch_conv(pool, context, namespace, ar, namespaced, move || {
+    watch_conv(pool, context, namespace, ar, namespaced, sel, move || {
         Dynamic(cols.clone())
     })
 }
@@ -122,6 +124,7 @@ pub fn watch_conv<R, C>(
     namespace: Option<String>,
     ar: ApiResource,
     namespaced: bool,
+    sel: Selectors,
     make: impl Fn() -> C + Clone + Send + 'static,
 ) -> impl Stream<Item = RowEvent<R>> + Send
 where
@@ -132,7 +135,7 @@ where
         context,
         move |client| {
             let url = url(&ar, namespaced, namespace.as_deref());
-            with_client(client, url, make())
+            with_client(client, url, sel.clone(), make())
         },
         RowEvent::Error,
     ))
@@ -143,12 +146,13 @@ where
 fn with_client<R: Send + 'static, C: TableConv<R> + 'static>(
     client: Client,
     url: String,
+    sel: Selectors,
     conv: C,
 ) -> impl Stream<Item = RowEvent<R>> + Send {
     let (tx, rx) = mpsc::channel(CHANNEL);
     let driver = async move {
         let (mut tx, mut conv) = (tx, conv);
-        run(&client, &url, &mut conv, &mut tx).await;
+        run(&client, &url, &sel, &mut conv, &mut tx).await;
     };
     // The driver runs as part of the stream, so dropping it stops the loop.
     stream::select(
@@ -181,14 +185,20 @@ type Tx<R> = mpsc::Sender<RowEvent<R>>;
 
 /// List then watch, forever, until the receiver is dropped or the
 /// credentials stop working.
-async fn run<R, C: TableConv<R>>(client: &Client, url: &str, conv: &mut C, tx: &mut Tx<R>) {
+async fn run<R, C: TableConv<R>>(
+    client: &Client,
+    url: &str,
+    sel: &Selectors,
+    conv: &mut C,
+    tx: &mut Tx<R>,
+) {
     let mut strings = Interner::default();
     let mut backoff = MIN_BACKOFF;
     // Only the first list goes out page by page; a re-list replaces the rows at once.
     let mut initial = true;
     loop {
         let started = std::time::Instant::now();
-        let end = match list(client, url, conv, &mut strings, tx, initial).await {
+        let end = match list(client, url, sel, conv, &mut strings, tx, initial).await {
             Ok((rows, rv, paged)) => {
                 timing::log(format_args!("{url}: table list done"), started);
                 let ev = if paged {
@@ -205,7 +215,7 @@ async fn run<R, C: TableConv<R>>(client: &Client, url: &str, conv: &mut C, tx: &
                 }
                 initial = false;
                 backoff = MIN_BACKOFF;
-                watch(client, url, conv, rv, &mut strings, tx).await
+                watch(client, url, sel, conv, rv, &mut strings, tx).await
             }
             Err(end) => end,
         };
@@ -233,6 +243,7 @@ async fn run<R, C: TableConv<R>>(client: &Client, url: &str, conv: &mut C, tx: &
 async fn list<R, C: TableConv<R>>(
     client: &Client,
     url: &str,
+    sel: &Selectors,
     conv: &mut C,
     strings: &mut Interner,
     tx: &mut Tx<R>,
@@ -243,7 +254,7 @@ async fn list<R, C: TableConv<R>>(
     let mut token: Option<String> = None;
     let mut paged = false;
     loop {
-        let mut lp = ListParams::default().limit(PAGE_SIZE);
+        let mut lp = sel.list_params().limit(PAGE_SIZE);
         if let Some(t) = &token {
             lp = lp.continue_token(t);
         }
@@ -288,13 +299,14 @@ async fn list<R, C: TableConv<R>>(
 async fn watch<R, C: TableConv<R>>(
     client: &Client,
     url: &str,
+    sel: &Selectors,
     conv: &mut C,
     mut rv: String,
     strings: &mut Interner,
     tx: &mut Tx<R>,
 ) -> End {
     loop {
-        let mut wp = WatchParams::default().timeout(WATCH_TIMEOUT_SECS);
+        let mut wp = sel.watch_params().timeout(WATCH_TIMEOUT_SECS);
         // A bookmark's object would be rendered as a Table too; the resource
         // version of every row event is enough to resume.
         wp.bookmarks = false;
@@ -430,7 +442,12 @@ mod tests {
         assert_eq!(cols.len(), all.len());
 
         let path = url(&ar, true, Some("default"));
-        let mut events = Box::pin(with_client(client.clone(), path, Dynamic(cols.into())));
+        let mut events = Box::pin(with_client(
+            client.clone(),
+            path,
+            Selectors::default(),
+            Dynamic(cols.into()),
+        ));
         match timeout(WAIT, events.next()).await.unwrap().unwrap() {
             RowEvent::Reset(_) => {}
             _ => panic!("first event is the initial list"),

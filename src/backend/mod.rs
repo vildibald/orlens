@@ -8,6 +8,7 @@ pub mod clients;
 pub mod context_tabs;
 pub mod discovery;
 pub mod exec;
+pub mod filters;
 pub mod freelens;
 pub mod gateway;
 pub mod kubeconfig;

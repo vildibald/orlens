@@ -23,6 +23,7 @@ use gpui_kit::*;
 use crate::backend::clients::{KubeconfigSummary, Logins};
 use crate::backend::context_tabs::secret_request;
 use crate::backend::discovery::{self, API_NAV_PREFIX, ApiResourceInfo};
+use crate::backend::filters::{self, CompiledFilter, FILTER_NAV_PREFIX, ObjectFilter};
 use crate::backend::freelens;
 use crate::backend::kubeconfig::{ContextInfo, Source};
 use crate::backend::namespaces::{self, NsEvent};
@@ -33,9 +34,10 @@ use crate::backend::store::{Uid, demo};
 use crate::backend::trust::{self, TrustRequest, TrustScope};
 use crate::backend::volumes::{VolumeTarget, poll_volumes, volume_history};
 use crate::backend::{Backend, StreamGuard, bridge, stats};
-use crate::settings::{AppSettings, WindowGeometry};
+use crate::settings::{AppSettings, SidebarTab, WindowGeometry};
 use crate::ui::clusters::ContextsList;
 use crate::ui::dock_layout::{DockLayout, Pane};
+use crate::ui::filters_editor::FilterHits;
 use crate::ui::guard;
 use crate::ui::keymap::{DoubleShift, KeymapErrors};
 use crate::ui::kubeconfig_manager::KubeconfigManager;
@@ -146,6 +148,14 @@ pub struct AppShell {
     pub api_resources: ApiResources,
     /// The `[[sections]]` of settings.toml, compiled.
     pub custom_sections: Vec<CompiledSection>,
+    /// The `[[filters]]` of settings.toml (and the active context's), compiled.
+    pub custom_filters: Vec<CompiledFilter>,
+    /// Which kinds hold objects each custom filter passes, by filter name.
+    pub filter_hits: HashMap<String, FilterHits>,
+    /// Running probes of `filter_hits`, by filter name; dropping one stops it.
+    pub(crate) filter_probes: HashMap<String, Task<()>>,
+    /// The sidebar tab shown.
+    pub sidebar_tab: SidebarTab,
     /// `None` = all namespaces.
     pub namespace: Option<String>,
     pub namespace_select: Entity<SelectState<SearchableVec<String>>>,
@@ -353,6 +363,10 @@ impl AppShell {
             nav_expanded: vec![],
             api_resources: ApiResources::Idle,
             custom_sections: Vec::new(),
+            custom_filters: Vec::new(),
+            filter_hits: HashMap::new(),
+            filter_probes: HashMap::new(),
+            sidebar_tab: layout.sidebar_tab,
             namespace: None,
             namespace_select,
             namespaces: BTreeSet::new(),
@@ -403,6 +417,7 @@ impl AppShell {
         };
         shell.focus.focus(window, cx);
         shell.compile_sections(window, cx);
+        shell.compile_filters(window, cx);
         shell.reload_kubeconfig(window, cx);
         shell.restart_watch(window, cx);
         shell
@@ -731,6 +746,8 @@ impl AppShell {
         }
         self.conn.insert(name.clone(), ConnState::Connecting);
         self.api_resources = ApiResources::Loading;
+        // After discovery is reset: probes wait for this cluster's kinds.
+        self.compile_filters(window, cx);
         self.ns_watch = None;
         self.namespaces.clear();
         self.refresh_ns_items(window, cx);
@@ -1137,14 +1154,31 @@ impl AppShell {
                     Ok(list) => ApiResources::Loaded(list),
                     Err(e) => ApiResources::Error(format!("{e:#}")),
                 };
+                this.probe_filters(None, cx);
                 // A discovered resource's view waits for discovery to know
                 // what it shows.
-                if this.nav_selected.starts_with(API_NAV_PREFIX) {
+                if this.base_nav().starts_with(API_NAV_PREFIX) {
                     this.restart_watch(window, cx);
                 }
                 cx.notify();
             });
         });
+    }
+
+    /// The nav id of the kind the selected item lists: the selected id,
+    /// or for a custom filter's item the kind's own nav id.
+    pub fn base_nav(&self) -> &str {
+        filters::split_nav(&self.nav_selected).map_or(&self.nav_selected, |(_, base)| base)
+    }
+
+    /// The custom filter the selected item looks through, if it is a
+    /// filter's item and the filter still exists.
+    pub fn active_filter(&self) -> Option<Arc<ObjectFilter>> {
+        let (name, _) = filters::split_nav(&self.nav_selected)?;
+        self.custom_filters
+            .iter()
+            .find(|f| f.name == name)
+            .map(|f| f.filter.clone())
     }
 
     /// The discovered resource behind the selected nav item, if it is one
@@ -1153,37 +1187,44 @@ impl AppShell {
         let ApiResources::Loaded(list) = &self.api_resources else {
             return None;
         };
-        self.nav_selected
-            .starts_with(API_NAV_PREFIX)
-            .then(|| list.iter().find(|r| r.nav_id() == *self.nav_selected))
+        let base = self.base_nav();
+        base.starts_with(API_NAV_PREFIX)
+            .then(|| list.iter().find(|r| r.nav_id() == base))
             .flatten()
     }
 
     /// The resource the selected page lists (a built-in view or a
     /// discovered one), if the active cluster serves it.
     pub fn current_kind_info(&self) -> Option<&ApiResourceInfo> {
-        if self.nav_selected.starts_with(API_NAV_PREFIX) {
+        let base = self.base_nav();
+        if base.starts_with(API_NAV_PREFIX) {
             return self.selected_api_resource();
         }
         let ApiResources::Loaded(list) = &self.api_resources else {
             return None;
         };
-        list.iter().find(|r| {
-            crate::ui::resource_table::builtin_nav(&r.group, &r.plural)
-                == Some(self.nav_selected.as_ref())
-        })
+        list.iter()
+            .find(|r| crate::ui::resource_table::builtin_nav(&r.group, &r.plural) == Some(base))
     }
 
     /// Whether the selected view is namespaced (unknown views count as
     /// namespaced).
     pub fn view_namespaced(&self) -> bool {
-        if self.nav_selected.starts_with(API_NAV_PREFIX) {
+        let base = self.base_nav();
+        if base.starts_with(API_NAV_PREFIX) {
             self.selected_api_resource().is_none_or(|r| r.namespaced)
-        } else if self.nav_selected == port_forwards::NAV_ID {
+        } else if base == port_forwards::NAV_ID {
             false
         } else {
-            nav_namespaced(&self.nav_selected)
+            nav_namespaced(base)
         }
+    }
+
+    /// The namespaces the active custom filter pins the view to, if any.
+    pub fn pinned_namespaces(&self) -> Option<Vec<String>> {
+        self.active_filter()
+            .map(|f| f.namespaces.clone())
+            .filter(|ns| !ns.is_empty() && self.view_namespaced())
     }
 
     /// Keep `logins` up to date.
@@ -1353,15 +1394,28 @@ impl AppShell {
         let ctx = (connected || demo::demo_pods().is_some())
             .then(|| self.active_context.clone().unwrap_or_default());
         if let Some(ctx) = ctx {
-            let ns = self.namespace.clone().filter(|_| self.view_namespaced());
+            let filter = self.active_filter();
+            let through_filter = self.nav_selected.starts_with(FILTER_NAV_PREFIX);
+            let ns = if self.view_namespaced() {
+                match &filter {
+                    Some(f) => f.watch_namespace(self.namespace.as_deref()),
+                    None => self.namespace.clone(),
+                }
+            } else {
+                None
+            };
             let key = ViewKey {
                 context: ctx.to_string(),
                 nav: self.nav_selected.to_string(),
                 namespace: ns.clone(),
+                filter: filter.clone(),
             };
             if let Some(view) = self.warm.take(&key) {
                 self.set_view(key, view, window, cx);
-            } else if self.nav_selected.starts_with(API_NAV_PREFIX) {
+            } else if through_filter && filter.is_none() {
+                // The filter is gone: listing the kind unfiltered would
+                // mislead.
+            } else if self.base_nav().starts_with(API_NAV_PREFIX) {
                 // Until discovery has loaded (or if the cluster doesn't serve
                 // the resource) there is nothing to show.
                 if let Some(info) = self.selected_api_resource().cloned() {
@@ -1382,7 +1436,9 @@ impl AppShell {
                     }
                 }
             } else {
-                let view = ResourceView::start(&self.nav_selected, &ctx, ns.as_deref(), window, cx);
+                let base = self.base_nav().to_owned();
+                let view =
+                    ResourceView::start(&base, &ctx, ns.as_deref(), filter.as_ref(), window, cx);
                 self.set_view(key, view, window, cx);
             }
         }
@@ -1399,9 +1455,17 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(cols) = self.dynamic_columns.get(&key).cloned() {
+        // Columns don't depend on the filter: its views share them.
+        let cols_key = ViewKey {
+            nav: info.nav_id(),
+            filter: None,
+            ..key.clone()
+        };
+        if let Some(cols) = self.dynamic_columns.get(&cols_key).cloned() {
             let (ctx, ns) = (&key.context, key.namespace.as_deref());
-            let view = ResourceView::start_dynamic(&info, cols, ctx, ns, window, cx);
+            let filter = key.filter.clone();
+            let view =
+                ResourceView::start_dynamic(&info, cols, ctx, ns, filter.as_ref(), window, cx);
             self.set_view(key, view, window, cx);
             return;
         }
@@ -1417,10 +1481,12 @@ impl AppShell {
             let _ = this.update_in(cx, |this, window, cx| {
                 // Empty columns may be a failed lookup: try again next time.
                 if !cols.is_empty() {
-                    this.dynamic_columns.insert(key.clone(), cols.clone());
+                    this.dynamic_columns.insert(cols_key, cols.clone());
                 }
                 let (ctx, ns) = (&key.context, key.namespace.as_deref());
-                let view = ResourceView::start_dynamic(&info, cols, ctx, ns, window, cx);
+                let filter = key.filter.clone();
+                let view =
+                    ResourceView::start_dynamic(&info, cols, ctx, ns, filter.as_ref(), window, cx);
                 this.set_view(key, view, window, cx);
                 cx.notify();
             });
@@ -2031,9 +2097,11 @@ impl AppShell {
     pub fn persist_layout(&self, cx: &mut App) {
         let dock_open = self.dock_open;
         let collapsed: Vec<String> = self.nav_collapsed.iter().map(ToString::to_string).collect();
+        let sidebar_tab = self.sidebar_tab;
         AppSettings::set(cx, |s| {
             s.layout.dock_open = dock_open;
             s.layout.nav_collapsed = collapsed;
+            s.layout.sidebar_tab = sidebar_tab;
         });
         let _ = cx.global::<AppSettings>().save();
     }

@@ -105,8 +105,9 @@ pub fn watch<E: 'static, R: Row>(
     after: fn(&mut E, &mut Context<E>),
 ) -> Watch {
     let ctx = context.to_owned();
+    let sel = fields.map(store::Selectors::fields).unwrap_or_default();
     let (rx, guard) = Backend::global(cx)
-        .stream(move |pool| store::watch_rows_with::<R>(pool, ctx, namespace, fields));
+        .stream(move |pool| store::watch_rows_with::<R>(pool, ctx, namespace, sel));
     let task = bridge::spawn_batched(cx, rx, move |this: &mut E, batch, cx| {
         store(this).apply(batch);
         after(this, cx);

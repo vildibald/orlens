@@ -74,16 +74,7 @@ pub fn render(shell: &AppShell, cx: &Context<AppShell>) -> Div {
             d.child(div().text_color(t.text_muted).child(c))
         })
         .child(div().flex_1())
-        .child(
-            div().w(px(200.)).child(
-                Select::new(&shell.namespace_select)
-                    .small()
-                    // Cluster-scoped kinds have no namespace to pick.
-                    .disabled(!namespaced)
-                    .search_placeholder("Filter namespaces…")
-                    .menu_max_h(px(320.)),
-            ),
-        )
+        .child(namespace_picker(shell, namespaced, cx))
         .when(!page, |d| {
             d.child(div().w(px(240.)).child(Input::new(&shell.search).small()))
         });
@@ -254,9 +245,49 @@ fn port_forwards_view(shell: &AppShell, cx: &Context<AppShell>) -> Div {
         .child(port_forwards::render(shell, cx))
 }
 
+/// The namespace selector, or the namespaces the custom filter sets.
+fn namespace_picker(shell: &AppShell, namespaced: bool, cx: &Context<AppShell>) -> AnyElement {
+    let t = tokens(cx);
+    shell.pinned_namespaces().map_or_else(
+        || {
+            div()
+                .w(px(200.))
+                .child(
+                    Select::new(&shell.namespace_select)
+                        .small()
+                        // Cluster-scoped kinds have no namespace to pick.
+                        .disabled(!namespaced)
+                        .search_placeholder("Filter namespaces…")
+                        .menu_max_h(px(320.)),
+                )
+                .into_any_element()
+        },
+        |pinned| {
+            let tip = format!("Namespaces set by the filter: {}", pinned.join(", "));
+            div()
+                .id("pinned-namespaces")
+                .w(px(200.))
+                .px_2()
+                .text_color(t.text_muted)
+                .child(div().truncate().child(pinned.join(", ")))
+                .tooltip(move |window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                })
+                .into_any_element()
+        },
+    )
+}
+
 /// Why the selected nav item shows no table.
 fn no_view_message(shell: &AppShell) -> &'static str {
-    if !shell.nav_selected.starts_with(API_NAV_PREFIX) {
+    if shell
+        .nav_selected
+        .starts_with(crate::backend::filters::FILTER_NAV_PREFIX)
+        && shell.active_filter().is_none()
+    {
+        return "This custom filter no longer exists.";
+    }
+    if !shell.base_nav().starts_with(API_NAV_PREFIX) {
         return "Not implemented yet for this resource.";
     }
     match (&shell.api_resources, shell.selected_api_resource()) {

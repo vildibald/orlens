@@ -44,10 +44,10 @@ pub enum Start {
     New(ResourceMatcher),
 }
 
-struct MatcherRow {
-    group: Entity<InputState>,
-    version: Entity<InputState>,
-    kind: Entity<InputState>,
+pub struct MatcherRow {
+    pub group: Entity<InputState>,
+    pub version: Entity<InputState>,
+    pub kind: Entity<InputState>,
 }
 
 struct SectionRow {
@@ -69,13 +69,13 @@ pub struct SectionsEditor {
 }
 
 /// An input's value; blank = `None`.
-fn value(input: &Entity<InputState>, cx: &App) -> Option<String> {
+pub fn value(input: &Entity<InputState>, cx: &App) -> Option<String> {
     let v = input.read(cx).value().trim().to_owned();
     (!v.is_empty()).then_some(v)
 }
 
 impl MatcherRow {
-    fn matcher(&self, cx: &App) -> ResourceMatcher {
+    pub fn matcher(&self, cx: &App) -> ResourceMatcher {
         ResourceMatcher {
             group: value(&self.group, cx),
             version: value(&self.version, cx),
@@ -289,23 +289,7 @@ impl SectionsEditor {
 
     /// What `m` matches in the active cluster, if discovery is done.
     fn matches_text(&self, m: &CompiledMatcher, cx: &App) -> Option<String> {
-        let shell = self.shell.upgrade()?;
-        let ApiResources::Loaded(list) = &shell.read(cx).api_resources else {
-            return None;
-        };
-        let hits: Vec<String> = list
-            .iter()
-            .filter(|r| m.matches(r))
-            .map(|r| format!("{} ({})", r.kind, group_label(&r.group)))
-            .collect();
-        Some(match hits.len() {
-            0 => "Matches nothing in this cluster".to_owned(),
-            n if n <= SHOWN_MATCHES => format!("Matches {}", hits.join(", ")),
-            n => format!(
-                "Matches {}, … ({n} in all)",
-                hits[..SHOWN_MATCHES].join(", ")
-            ),
-        })
+        matches_text(&self.shell, m, cx)
     }
 
     fn render_section(&self, si: usize, s: &SectionRow, cx: &Context<Self>) -> impl IntoElement {
@@ -396,6 +380,27 @@ impl SectionsEditor {
                 ),
             )
     }
+}
+
+/// What `m` matches in `shell`'s cluster, if discovery is done.
+pub fn matches_text(shell: &WeakEntity<AppShell>, m: &CompiledMatcher, cx: &App) -> Option<String> {
+    let shell = shell.upgrade()?;
+    let ApiResources::Loaded(list) = &shell.read(cx).api_resources else {
+        return None;
+    };
+    let hits: Vec<String> = list
+        .iter()
+        .filter(|r| m.matches(r))
+        .map(|r| format!("{} ({})", r.kind, group_label(&r.group)))
+        .collect();
+    Some(match hits.len() {
+        0 => "Matches nothing in this cluster".to_owned(),
+        n if n <= SHOWN_MATCHES => format!("Matches {}", hits.join(", ")),
+        n => format!(
+            "Matches {}, … ({n} in all)",
+            hits[..SHOWN_MATCHES].join(", ")
+        ),
+    })
 }
 
 impl Render for SectionsEditor {
