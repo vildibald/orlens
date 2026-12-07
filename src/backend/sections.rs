@@ -90,7 +90,7 @@ impl CompiledMatcher {
 
 /// regex errors span several lines (pattern, caret, message): keep the
 /// message.
-fn first_line(e: &str) -> &str {
+pub fn first_line(e: &str) -> &str {
     e.lines()
         .rev()
         .find(|l| !l.trim().is_empty())

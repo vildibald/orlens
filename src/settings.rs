@@ -57,6 +57,14 @@ pub struct Settings {
     /// come after the global `sections`.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub context_sections: BTreeMap<String, Vec<SidebarSection>>,
+    /// Custom filters: sidebar views of the objects that match label and
+    /// field selectors, in the sidebar's Custom Filters tab.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub filters: Vec<FilterSection>,
+    /// Custom filters of one context only, keyed by context name; they come
+    /// after the global `filters`.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub context_filters: BTreeMap<String, Vec<FilterSection>>,
     /// Style of the overview pages and the Cluster page's chart choices.
     pub overview: OverviewSettings,
     /// Where each context's Prometheus is, when auto-detection should not
@@ -482,6 +490,30 @@ pub struct ResourceMatcher {
     pub kind: Option<String>,
 }
 
+/// A custom filter: lists the objects of the kinds `resources` pick (every
+/// kind when empty) that match the selectors. Unlike a [`SidebarSection`],
+/// it does not move those kinds out of the other sidebar groups.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FilterSection {
+    pub name: String,
+    /// Kubernetes label selector, e.g. `app=web,tier in (a,b),!canary`.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub label_selector: String,
+    /// Kubernetes field selector, e.g. `status.phase=Running`.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub field_selector: String,
+    /// Namespaces the objects must be in; empty = any (or the picked one).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub namespaces: Vec<String>,
+    /// Wildcard pattern or `/regex/` the object name must match.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub object_name: String,
+    /// Kinds to look in; empty = every kind the cluster serves.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub resources: Vec<ResourceMatcher>,
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -495,6 +527,8 @@ impl Default for Settings {
             pinned_contexts: Vec::new(),
             sections: Vec::new(),
             context_sections: BTreeMap::new(),
+            filters: Vec::new(),
+            context_filters: BTreeMap::new(),
             overview: OverviewSettings::default(),
             prometheus: BTreeMap::new(),
             node_shell: NodeShellSettings::default(),
@@ -514,6 +548,8 @@ pub struct Layout {
     pub drawer_width: f32,
     /// Static nav groups the user collapsed.
     pub nav_collapsed: Vec<String>,
+    /// The sidebar tab shown.
+    pub sidebar_tab: SidebarTab,
     /// Last window geometry; `None` = centered at the default size.
     pub window: Option<WindowGeometry>,
 }
@@ -527,9 +563,21 @@ impl Default for Layout {
             dock_right_width: None,
             drawer_width: 360.,
             nav_collapsed: Vec::new(),
+            sidebar_tab: SidebarTab::default(),
             window: None,
         }
     }
+}
+
+/// The tabs of the sidebar.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SidebarTab {
+    /// Built-in views, custom sections and discovered resources.
+    #[default]
+    Resources,
+    /// The custom filters.
+    Filters,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -597,6 +645,15 @@ impl Settings {
     pub fn sections_for(&self, context: Option<&str>) -> Vec<SidebarSection> {
         let mut all = self.sections.clone();
         if let Some(own) = context.and_then(|c| self.context_sections.get(c)) {
+            all.extend(own.iter().cloned());
+        }
+        all
+    }
+
+    /// The global filters, then those of `context` only.
+    pub fn filters_for(&self, context: Option<&str>) -> Vec<FilterSection> {
+        let mut all = self.filters.clone();
+        if let Some(own) = context.and_then(|c| self.context_filters.get(c)) {
             all.extend(own.iter().cloned());
         }
         all
@@ -806,6 +863,31 @@ impl AppSettings {
                     s.context_sections.remove(ctx);
                 } else {
                     s.context_sections.insert(ctx.to_owned(), list);
+                }
+            }
+        }) {
+            return Ok(());
+        }
+        Self::save_reporting(cx)
+    }
+
+    /// Replace the global filters and the ones of `context` (when there
+    /// is one) and save at once.
+    ///
+    /// # Errors
+    /// As for [`Self::set_read_only`].
+    pub fn set_all_filters(
+        cx: &mut App,
+        global: Vec<FilterSection>,
+        context: Option<(&str, Vec<FilterSection>)>,
+    ) -> Result<()> {
+        if !Self::set(cx, |s| {
+            s.filters = global;
+            if let Some((ctx, list)) = context {
+                if list.is_empty() {
+                    s.context_filters.remove(ctx);
+                } else {
+                    s.context_filters.insert(ctx.to_owned(), list);
                 }
             }
         }) {
@@ -1133,7 +1215,10 @@ mod tests {
     fn accent_round_trips() {
         assert_eq!(Settings::parse("").unwrap().accent, AccentPref::Orange);
         for a in AccentPref::ALL {
-            let s = Settings { accent: a, ..Settings::default() };
+            let s = Settings {
+                accent: a,
+                ..Settings::default()
+            };
             let text = toml::to_string(&s).unwrap();
             assert_eq!(Settings::parse(&text).unwrap().accent, a);
         }
