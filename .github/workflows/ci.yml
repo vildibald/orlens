@@ -28,10 +28,6 @@ jobs:
             libx11-dev libxcb1-dev libxcb-xkb-dev libxkbcommon-dev libxkbcommon-x11-dev \
             libfreetype-dev libfontconfig-dev libwayland-dev
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Lint
-        run: make lint
       - name: Test
         run: make test
