@@ -543,7 +543,7 @@ fn filtered<R: RowKey>(
 
 /// The server-side selectors of `filter`.
 fn selectors(filter: Option<&Arc<ObjectFilter>>) -> store::Selectors {
-    filter.map(|f| f.selectors.clone()).unwrap_or_default()
+    filter.map_or_else(store::Selectors::default, |f| f.selectors.clone())
 }
 
 fn start_table<R: TypedRow>(
