@@ -1,7 +1,8 @@
 //! "Custom Namespaces" dialog: edit the `[[custom_namespaces]]` of
 //! settings.toml and the active context's `context_custom_namespaces`
-//! (name, grouping label and scope of each), each field checked as it is
-//! typed. Also the custom namespaces' state on [`AppShell`]: loading them,
+//! (name, grouping label, extra kinds to scan and scope of each), each field
+//! checked as it is typed. Also the custom namespaces' state on
+//! [`AppShell`]: loading them,
 //! scanning the cluster for their label values and keeping the namespace
 //! selector's entries and selection in step.
 
@@ -17,13 +18,15 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::main_area::ALL_NAMESPACES;
-use super::sections_editor::{Scope, value};
+use super::sections_editor::{MatcherRow, Scope, matches_text, value};
 use super::theme::{ICON_BUTTON, dpx, tokens, zpx};
-use crate::app::{AppShell, ConnState};
+use crate::app::{ApiResources, AppShell, ConnState};
 use crate::backend::Backend;
-use crate::backend::custom_namespaces::{self, validate, validate_all};
+use crate::backend::custom_namespaces::{self, validate, validate_all, values_for};
+use crate::backend::discovery::ApiResourceInfo;
+use crate::backend::sections::CompiledMatcher;
 use crate::backend::store::demo;
-use crate::settings::{AppSettings, CustomNamespace};
+use crate::settings::{AppSettings, CustomNamespace, ResourceMatcher};
 
 /// Values listed in a row's summary before "…".
 const SHOWN_VALUES: usize = 5;
@@ -32,13 +35,23 @@ struct Row {
     scope: Scope,
     name: Entity<InputState>,
     label: Entity<InputState>,
+    /// Kinds scanned on top of the default ones.
+    resources: Vec<MatcherRow>,
 }
 
 impl Row {
+    /// The custom namespace as edited; kinds with every field blank are
+    /// left out.
     fn value(&self, cx: &App) -> CustomNamespace {
         CustomNamespace {
             name: value(&self.name, cx).unwrap_or_default(),
             label: value(&self.label, cx).unwrap_or_default(),
+            resources: self
+                .resources
+                .iter()
+                .map(|m| m.matcher(cx))
+                .filter(|m| m.group.is_some() || m.version.is_some() || m.kind.is_some())
+                .collect(),
         }
     }
 }
@@ -121,7 +134,31 @@ impl CustomNamespacesEditor {
     ) {
         let name = self.input(&ns.name, "Name, e.g. Team", window, cx);
         let label = self.input(&ns.label, "Label key, e.g. team", window, cx);
-        self.rows.push(Row { scope, name, label });
+        let resources = ns
+            .resources
+            .iter()
+            .map(|m| self.matcher_row(m, window, cx))
+            .collect();
+        self.rows.push(Row {
+            scope,
+            name,
+            label,
+            resources,
+        });
+    }
+
+    fn matcher_row(
+        &mut self,
+        m: &ResourceMatcher,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> MatcherRow {
+        let text = |v: &Option<String>| v.clone().unwrap_or_default();
+        MatcherRow {
+            group: self.input(&text(&m.group), "Group, e.g. *.cert-manager.io", window, cx),
+            version: self.input(&text(&m.version), "Version, e.g. v1*", window, cx),
+            kind: self.input(&text(&m.kind), "Kind, e.g. /route$/", window, cx),
+        }
     }
 
     fn add_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -136,7 +173,7 @@ impl CustomNamespacesEditor {
             .filter(|r| r.scope == scope)
             .map(|r| r.value(cx))
             // An untouched new row is not an entry.
-            .filter(|ns| !(ns.name.is_empty() && ns.label.is_empty()))
+            .filter(|ns| !blank(ns))
             .collect()
     }
 
@@ -162,26 +199,83 @@ impl CustomNamespacesEditor {
         true
     }
 
-    /// What the cluster holds for row `r`: its values, or nothing when it
-    /// was not scanned (yet).
+    /// What the cluster holds for row `r`: its values, or nothing when the
+    /// cluster was not scanned (e.g. it is not connected).
     fn found(&self, r: &CustomNamespace, cx: &App) -> Option<String> {
         let shell = self.shell.upgrade()?;
         let shell = shell.read(cx);
-        let values = shell.custom_ns_values.get(r.label.trim())?;
-        Some(match values.len() {
-            0 => "No values found in this cluster.".to_owned(),
-            n => {
-                let mut shown: Vec<&str> =
-                    values.iter().take(SHOWN_VALUES).map(String::as_str).collect();
-                if n > SHOWN_VALUES {
-                    shown.push("…");
-                }
-                let noun = if n == 1 { "value" } else { "values" };
-                format!("{n} {noun}: {}", shown.join(", "))
-            }
+        if shell.custom_ns_scanned.is_empty() {
+            return None;
+        }
+        let (values, complete) = values_for(r, shell.discovered(), &shell.custom_ns_scanned);
+        let n = values.len();
+        let mut shown: Vec<&str> = values
+            .iter()
+            .take(SHOWN_VALUES)
+            .map(String::as_str)
+            .collect();
+        if n > SHOWN_VALUES {
+            shown.push("…");
+        }
+        let noun = if n == 1 { "value" } else { "values" };
+        Some(match (n, complete) {
+            (0, true) => "No values found in this cluster.".to_owned(),
+            (_, true) => format!("{n} {noun}: {}", shown.join(", ")),
+            (0, false) => "Not scanned yet; save to scan the cluster.".to_owned(),
+            (_, false) => format!(
+                "{n} {noun} so far: {}; save to scan the other kinds.",
+                shown.join(", ")
+            ),
         })
     }
 
+    fn render_matcher(
+        &self,
+        ri: usize,
+        mi: usize,
+        row: &MatcherRow,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let t = tokens(cx);
+        let m = row.matcher(cx);
+        let blank = m.group.is_none() && m.version.is_none() && m.kind.is_none();
+        let status: Option<(String, Hsla)> = if blank {
+            None
+        } else {
+            match CompiledMatcher::compile(&m) {
+                Err(e) => Some((e, t.danger)),
+                Ok(m) => matches_text(&self.shell, &m, cx).map(|s| (s, t.text_muted)),
+            }
+        };
+        let field =
+            |input: &Entity<InputState>| div().flex_1().min_w_0().child(Input::new(input).small());
+        v_flex()
+            .gap_1()
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(field(&row.group))
+                    .child(div().w(zpx(90.)).child(Input::new(&row.version).small()))
+                    .child(field(&row.kind))
+                    .child(
+                        Button::new(("custom-ns-kind-remove", ri * 1000 + mi))
+                            .with_size(ICON_BUTTON)
+                            .ghost()
+                            .icon(IconName::Close)
+                            .tooltip("Remove kind")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.rows[ri].resources.remove(mi);
+                                this.error = None;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .when_some(status, |d, (text, color)| {
+                d.child(div().pl_1().text_xs().text_color(color).child(text))
+            })
+    }
+
+    #[allow(clippy::too_many_lines)]
     fn render_row(&self, ri: usize, row: &Row, cx: &Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
         let last = self.rows.len() - 1;
@@ -193,9 +287,14 @@ impl CustomNamespacesEditor {
                 .tooltip(tip)
         };
         let edited = row.value(cx);
-        let blank = edited.name.is_empty() && edited.label.is_empty();
-        let (problem, found) = match validate(&edited) {
-            Err(e) if !blank => (Some(e), None),
+        let untouched = blank(&edited);
+        // Kinds show their own problems, under each.
+        let own = CustomNamespace {
+            resources: Vec::new(),
+            ..edited.clone()
+        };
+        let (problem, found) = match validate(&own) {
+            Err(e) if !untouched => (Some(e), None),
             Err(_) => (None, None),
             Ok(()) => (None, self.found(&edited, cx)),
         };
@@ -209,10 +308,17 @@ impl CustomNamespacesEditor {
                 h_flex()
                     .gap_1()
                     .child(div().w(zpx(180.)).child(Input::new(&row.name).small()))
-                    .child(div().flex_1().min_w_0().child(Input::new(&row.label).small()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&row.label).small()),
+                    )
                     .when_some(self.context.clone(), |d, ctx| {
                         let (label, tip) = match row.scope {
-                            Scope::Global => ("All clusters", "Offered in every cluster".to_owned()),
+                            Scope::Global => {
+                                ("All clusters", "Offered in every cluster".to_owned())
+                            }
                             Scope::Cluster => ("This cluster", format!("Offered only in {ctx}")),
                         };
                         d.child(
@@ -263,7 +369,44 @@ impl CustomNamespacesEditor {
             .when_some(found, |d, text| {
                 d.child(div().pl_1().text_xs().text_color(t.text_muted).child(text))
             })
+            .when(!row.resources.is_empty(), |d| {
+                d.child(div().pl_1().text_xs().text_color(t.text_muted).child(
+                    "Also scan these kinds: group, version and kind each take a wildcard \
+                     (*, ?) or a /regex/; a blank field matches anything, the core group \
+                     is \"core\".",
+                ))
+            })
+            .children(
+                row.resources
+                    .iter()
+                    .enumerate()
+                    .map(|(mi, m)| self.render_matcher(ri, mi, m, cx)),
+            )
+            .child(
+                h_flex().child(
+                    Button::new(("custom-ns-kind-add", ri))
+                        .small()
+                        .ghost()
+                        .icon(IconName::Plus)
+                        .label("Scan another kind")
+                        .tooltip(
+                            "Namespaces, Pods, Services, ConfigMaps, Secrets, PVCs and \
+                             workloads are always scanned for the label's values",
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            let row = this.matcher_row(&ResourceMatcher::default(), window, cx);
+                            row.kind.update(cx, |s, cx| s.focus(window, cx));
+                            this.rows[ri].resources.push(row);
+                            cx.notify();
+                        })),
+                ),
+            )
     }
+}
+
+/// Whether `ns` is an untouched new row.
+const fn blank(ns: &CustomNamespace) -> bool {
+    ns.name.is_empty() && ns.label.is_empty() && ns.resources.is_empty()
 }
 
 impl Render for CustomNamespacesEditor {
@@ -279,7 +422,9 @@ impl Render for CustomNamespacesEditor {
                  with the same value belong together, whatever namespace they are in. \
                  Each value found in the cluster is offered at the bottom of the \
                  namespace selector as \"name: value\"; picking it shows only the \
-                 objects with that value, cluster-scoped ones included.",
+                 objects with that value, cluster-scoped ones included. Values are \
+                 looked for on namespaces, pods, services, configmaps, secrets, PVCs \
+                 and workloads, and on any other kinds you add.",
             ))
             .child(
                 v_flex()
@@ -353,6 +498,8 @@ impl AppShell {
             self.custom_ns_scan = None;
             self.scan_custom_namespaces(window, cx);
         }
+        // What was scanned already answers for the kinds it covers.
+        self.custom_ns_values = self.values_by_name();
         self.refresh_ns_items(window, cx);
         self.sync_ns_selection(window, cx);
         cx.notify();
@@ -368,12 +515,11 @@ impl AppShell {
         if self.custom_ns_scan.is_some() || demo::demo_pods().is_some() {
             return;
         }
-        let mut labels: Vec<String> = self.custom_ns_defs.iter().map(|d| d.label.clone()).collect();
-        labels.sort();
-        labels.dedup();
-        if labels.is_empty() {
-            if !self.custom_ns_values.is_empty() {
+        let pairs = custom_namespaces::scan_pairs(&self.custom_ns_defs, self.discovered());
+        if pairs.is_empty() {
+            if !self.custom_ns_values.is_empty() || !self.custom_ns_scanned.is_empty() {
                 self.custom_ns_values.clear();
+                self.custom_ns_scanned.clear();
                 self.refresh_ns_items(window, cx);
             }
             return;
@@ -381,7 +527,7 @@ impl AppShell {
         let context = ctx.to_string();
         let scan = Backend::global(cx).request(async move |pool| {
             let client = pool.client(Some(&context)).await?;
-            custom_namespaces::label_values(client, labels)
+            custom_namespaces::label_values(client, pairs)
                 .await
                 .map_err(anyhow::Error::msg)
         });
@@ -393,15 +539,55 @@ impl AppShell {
                     return;
                 }
                 // A failed scan keeps what was found before.
-                if let Ok(values) = res
-                    && values != this.custom_ns_values
-                {
+                let Ok(scanned) = res else {
+                    return;
+                };
+                this.custom_ns_scanned = scanned;
+                let values = this.values_by_name();
+                if values != this.custom_ns_values {
                     this.custom_ns_values = values;
                     this.refresh_ns_items(window, cx);
-                    cx.notify();
                 }
+                cx.notify();
             });
         }));
+    }
+
+    /// The discovered kinds of the active cluster, once discovery is done.
+    pub(crate) fn discovered(&self) -> Option<&[ApiResourceInfo]> {
+        match &self.api_resources {
+            ApiResources::Loaded(list) => Some(list),
+            _ => None,
+        }
+    }
+
+    /// The values found for each custom namespace, by name, from what was
+    /// scanned so far.
+    fn values_by_name(
+        &self,
+    ) -> std::collections::BTreeMap<String, std::collections::BTreeSet<String>> {
+        let discovered = self.discovered();
+        self.custom_ns_defs
+            .iter()
+            .map(|d| {
+                let (values, _) = values_for(d, discovered, &self.custom_ns_scanned);
+                (d.name.clone(), values)
+            })
+            .collect()
+    }
+
+    /// Discovery of the active cluster just finished: scan again when a
+    /// custom namespace adds kinds, which the scan on connect could not
+    /// know yet.
+    pub(crate) fn custom_namespaces_discovered(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.custom_ns_defs.iter().any(|d| !d.resources.is_empty()) {
+            self.custom_ns_scan = None;
+            self.scan_custom_namespaces(window, cx);
+        }
     }
 
     /// Show the picked namespace or custom namespace in the selector.

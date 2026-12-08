@@ -166,8 +166,10 @@ pub struct AppShell {
     /// The usable custom namespaces of settings.toml (and the active
     /// context's).
     pub custom_ns_defs: Vec<CustomNamespace>,
-    /// Values found for each custom namespace label, by label.
+    /// Values found for each custom namespace, by its name.
     pub custom_ns_values: BTreeMap<String, BTreeSet<String>>,
+    /// What the last scan found, by label and kind.
+    pub custom_ns_scanned: custom_namespaces::Scanned,
     /// The selector's custom entries, as last listed.
     custom_ns_items: Vec<custom_namespaces::Pick>,
     /// The running scan of `custom_ns_values`; dropping it stops it.
@@ -378,6 +380,7 @@ impl AppShell {
             custom_ns: None,
             custom_ns_defs: Vec::new(),
             custom_ns_values: BTreeMap::new(),
+            custom_ns_scanned: BTreeMap::new(),
             custom_ns_items: Vec::new(),
             custom_ns_scan: None,
             namespace_select,
@@ -550,6 +553,7 @@ impl AppShell {
         self.namespaces.clear();
         self.custom_ns_scan = None;
         self.custom_ns_values.clear();
+        self.custom_ns_scanned.clear();
         self.refresh_ns_items(window, cx);
         self.context_select.update(cx, |s, cx| {
             s.set_selected_index(None, window, cx);
@@ -768,6 +772,7 @@ impl AppShell {
         self.namespaces.clear();
         self.custom_ns_scan = None;
         self.custom_ns_values.clear();
+        self.custom_ns_scanned.clear();
         self.load_custom_namespaces(window, cx);
         self.refresh_ns_items(window, cx);
         // Starts nothing until the probe succeeds, except in demo mode.
@@ -1171,6 +1176,7 @@ impl AppShell {
                     Err(e) => ApiResources::Error(format!("{e:#}")),
                 };
                 this.probe_filters(None, cx);
+                this.custom_namespaces_discovered(window, cx);
                 // A discovered resource's view waits for discovery to know
                 // what it shows.
                 if this.base_nav().starts_with(API_NAV_PREFIX) {
@@ -1238,7 +1244,12 @@ impl AppShell {
 
     /// Show what selector entry `item` stands for: all namespaces, one
     /// namespace or a custom namespace's value.
-    pub fn pick_ns_item(&mut self, item: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn pick_ns_item(
+        &mut self,
+        item: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let custom = item
             .and_then(|v| self.custom_ns_items.iter().find(|p| p.item() == v))
             .cloned();
@@ -1421,7 +1432,11 @@ impl AppShell {
             self.custom_ns.as_ref(),
         );
         let mut items = ns_items(&self.namespaces, self.namespace.as_deref());
-        items.extend(self.custom_ns_items.iter().map(custom_namespaces::Pick::item));
+        items.extend(
+            self.custom_ns_items
+                .iter()
+                .map(custom_namespaces::Pick::item),
+        );
         self.namespace_select.update(cx, |s, cx| {
             s.set_items(SearchableVec::new(items), window, cx);
         });
@@ -2528,6 +2543,7 @@ mod tests {
                     vec![crate::settings::CustomNamespace {
                         name: "App".into(),
                         label: "app".into(),
+                        ..Default::default()
                     }],
                 )),
             );
@@ -2540,7 +2556,7 @@ mod tests {
             found = app.read_with(&vcx, |shell, _| {
                 shell
                     .custom_ns_values
-                    .get("app")
+                    .get("App")
                     .is_some_and(|v| v.contains("cns-ui"))
             });
             if found {

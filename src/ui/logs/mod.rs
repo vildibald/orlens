@@ -1281,9 +1281,7 @@ mod tests {
         let offset = |vcx: &mut gpui::VisualTestContext| {
             view.read_with(vcx, |v, _| v.scroll.0.borrow().base_handle.offset().y)
         };
-        let head = |vcx: &mut gpui::VisualTestContext| {
-            view.read_with(vcx, |v, _| v.selection)
-        };
+        let head = |vcx: &mut gpui::VisualTestContext| view.read_with(vcx, |v, _| v.selection);
         let x = vp.left() + px(40.);
         let mid = vp.top() + vp.size.height / 2.;
 

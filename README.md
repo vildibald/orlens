@@ -109,12 +109,18 @@ Picking one shows the objects labelled `team=payments` across every namespace. T
 
 orlens finds the values by listing, metadata only, the objects that have the label among Namespaces, Pods, Services, ConfigMaps, Secrets, PersistentVolumeClaims, Deployments, StatefulSets, DaemonSets, ReplicaSets, Jobs and CronJobs. It looks again when you connect and every 30 seconds after that. Kinds you may not list are skipped.
 
+When the label is on other kinds too, such as custom resources, Ingresses or ServiceAccounts, add them as **kinds to scan**. Group, version and kind each take a wildcard (`*`, `?`) or a `/regex/`, the same as in custom sections and filters. A blank field matches anything, and the core group is `core`. These kinds are scanned as well as the default ones, once the cluster's kinds are discovered.
+
 Edit custom namespaces with the tag button next to the namespace picker, or under Settings → Sidebar. Each one is offered in every cluster or only in the current one, like filters. In `settings.toml`:
 
 ```toml
 [[custom_namespaces]]
 name = "Team"
 label = "team"
+resources = [
+  { group = "*.cert-manager.io" },
+  { group = "gateway.networking.k8s.io", kind = "/route$/" },
+]
 
 [[context_custom_namespaces.my-context]]
 name = "App"

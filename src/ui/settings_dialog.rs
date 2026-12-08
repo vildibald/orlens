@@ -232,15 +232,21 @@ fn theme_picker(cx: &App) -> ButtonGroup {
 fn accent_picker(cx: &App) -> impl IntoElement {
     let current = AppSettings::get(cx).accent;
     let t = tokens(cx);
-    h_flex().gap_1p5().flex_wrap().children(AccentPref::ALL.into_iter().enumerate().map(
-        |(i, a)| {
+    h_flex()
+        .gap_1p5()
+        .flex_wrap()
+        .children(AccentPref::ALL.into_iter().enumerate().map(|(i, a)| {
             let selected = a == current;
             div()
                 .id(("accent", i))
                 .size(zpx(20.))
                 .rounded_full()
                 .border_2()
-                .border_color(if selected { t.text } else { gpui_kit::transparent_black() })
+                .border_color(if selected {
+                    t.text
+                } else {
+                    gpui_kit::transparent_black()
+                })
                 .p(px(2.))
                 .cursor_pointer()
                 .tooltip(move |window, cx| {
@@ -248,8 +254,7 @@ fn accent_picker(cx: &App) -> impl IntoElement {
                 })
                 .on_click(move |_, window, cx| theme::set_accent(a, window, cx))
                 .child(div().size_full().rounded_full().bg(gpui_kit::rgb(a.rgb())))
-        },
-    ))
+        }))
 }
 
 /// The default node-shell pod or command, picked from a dropdown.

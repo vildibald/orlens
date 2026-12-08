@@ -506,6 +506,10 @@ pub struct CustomNamespace {
     pub name: String,
     /// The grouping label key, e.g. `app.kubernetes.io/part-of`.
     pub label: String,
+    /// Kinds scanned for the label's values on top of the default ones
+    /// (namespaces, pods, services, configmaps, secrets, PVCs, workloads).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub resources: Vec<ResourceMatcher>,
 }
 
 /// A custom filter: lists the objects of the kinds `resources` pick (every
@@ -1345,9 +1349,15 @@ mod tests {
         let cns = |name: &str, label: &str| CustomNamespace {
             name: name.into(),
             label: label.into(),
+            ..CustomNamespace::default()
         };
+        let mut team = cns("Team", "team");
+        team.resources = vec![ResourceMatcher {
+            group: Some("*.cert-manager.io".into()),
+            ..ResourceMatcher::default()
+        }];
         let mut s = Settings {
-            custom_namespaces: vec![cns("Team", "team")],
+            custom_namespaces: vec![team],
             ..Settings::default()
         };
         s.context_custom_namespaces
