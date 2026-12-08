@@ -69,9 +69,11 @@ fn row(label: &'static str, control: impl IntoElement) -> Div {
         .child(control)
 }
 
-/// The Sidebar group: buttons opening the sections and filters editors.
+/// The Sidebar group: buttons opening the sections, filters and custom
+/// namespaces editors.
 fn sidebar_group(shell: &WeakEntity<AppShell>, cx: &App) -> Div {
     let (sections_shell, filters_shell) = (shell.clone(), shell.clone());
+    let custom_ns_shell = shell.clone();
     group("Sidebar", cx)
         .child(row(
             "Sections of discovered resources",
@@ -101,6 +103,21 @@ fn sidebar_group(shell: &WeakEntity<AppShell>, cx: &App) -> Div {
                         .update(cx, |this, cx| {
                             let start = crate::ui::filters_editor::Start::All;
                             this.open_filters_editor(start, window, cx);
+                        })
+                        .ok();
+                }),
+        ))
+        .child(row(
+            "Custom namespaces (grouped by a label)",
+            Button::new("settings-custom-namespaces")
+                .outline()
+                .small()
+                .label("Edit Custom Namespaces…")
+                .on_click(move |_, window, cx| {
+                    window.close_dialog(cx);
+                    custom_ns_shell
+                        .update(cx, |this, cx| {
+                            this.open_custom_namespaces_editor(window, cx);
                         })
                         .ok();
                 }),
@@ -215,15 +232,21 @@ fn theme_picker(cx: &App) -> ButtonGroup {
 fn accent_picker(cx: &App) -> impl IntoElement {
     let current = AppSettings::get(cx).accent;
     let t = tokens(cx);
-    h_flex().gap_1p5().flex_wrap().children(AccentPref::ALL.into_iter().enumerate().map(
-        |(i, a)| {
+    h_flex()
+        .gap_1p5()
+        .flex_wrap()
+        .children(AccentPref::ALL.into_iter().enumerate().map(|(i, a)| {
             let selected = a == current;
             div()
                 .id(("accent", i))
                 .size(zpx(20.))
                 .rounded_full()
                 .border_2()
-                .border_color(if selected { t.text } else { gpui_kit::transparent_black() })
+                .border_color(if selected {
+                    t.text
+                } else {
+                    gpui_kit::transparent_black()
+                })
                 .p(px(2.))
                 .cursor_pointer()
                 .tooltip(move |window, cx| {
@@ -231,8 +254,7 @@ fn accent_picker(cx: &App) -> impl IntoElement {
                 })
                 .on_click(move |_, window, cx| theme::set_accent(a, window, cx))
                 .child(div().size_full().rounded_full().bg(gpui_kit::rgb(a.rgb())))
-        },
-    ))
+        }))
 }
 
 /// The default node-shell pod or command, picked from a dropdown.

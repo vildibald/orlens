@@ -65,6 +65,14 @@ pub struct Settings {
     /// after the global `filters`.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub context_filters: BTreeMap<String, Vec<FilterSection>>,
+    /// Custom namespaces: groupings of objects by the value of a label,
+    /// offered at the bottom of the namespace selector.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub custom_namespaces: Vec<CustomNamespace>,
+    /// Custom namespaces of one context only, keyed by context name; they
+    /// come after the global `custom_namespaces`.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub context_custom_namespaces: BTreeMap<String, Vec<CustomNamespace>>,
     /// Style of the overview pages and the Cluster page's chart choices.
     pub overview: OverviewSettings,
     /// Where each context's Prometheus is, when auto-detection should not
@@ -490,6 +498,20 @@ pub struct ResourceMatcher {
     pub kind: Option<String>,
 }
 
+/// A custom namespace: objects with the same value of `label` belong to
+/// one namespace, shown as `{name}: {value}` in the namespace selector.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomNamespace {
+    pub name: String,
+    /// The grouping label key, e.g. `app.kubernetes.io/part-of`.
+    pub label: String,
+    /// Kinds scanned for the label's values on top of the default ones
+    /// (namespaces, pods, services, configmaps, secrets, PVCs, workloads).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub resources: Vec<ResourceMatcher>,
+}
+
 /// A custom filter: lists the objects of the kinds `resources` pick (every
 /// kind when empty) that match the selectors. Unlike a [`SidebarSection`],
 /// it does not move those kinds out of the other sidebar groups.
@@ -529,6 +551,8 @@ impl Default for Settings {
             context_sections: BTreeMap::new(),
             filters: Vec::new(),
             context_filters: BTreeMap::new(),
+            custom_namespaces: Vec::new(),
+            context_custom_namespaces: BTreeMap::new(),
             overview: OverviewSettings::default(),
             prometheus: BTreeMap::new(),
             node_shell: NodeShellSettings::default(),
@@ -654,6 +678,15 @@ impl Settings {
     pub fn filters_for(&self, context: Option<&str>) -> Vec<FilterSection> {
         let mut all = self.filters.clone();
         if let Some(own) = context.and_then(|c| self.context_filters.get(c)) {
+            all.extend(own.iter().cloned());
+        }
+        all
+    }
+
+    /// The global custom namespaces, then those of `context` only.
+    pub fn custom_namespaces_for(&self, context: Option<&str>) -> Vec<CustomNamespace> {
+        let mut all = self.custom_namespaces.clone();
+        if let Some(own) = context.and_then(|c| self.context_custom_namespaces.get(c)) {
             all.extend(own.iter().cloned());
         }
         all
@@ -888,6 +921,31 @@ impl AppSettings {
                     s.context_filters.remove(ctx);
                 } else {
                     s.context_filters.insert(ctx.to_owned(), list);
+                }
+            }
+        }) {
+            return Ok(());
+        }
+        Self::save_reporting(cx)
+    }
+
+    /// Replace the global custom namespaces and the ones of `context` (when
+    /// there is one) and save at once.
+    ///
+    /// # Errors
+    /// As for [`Self::set_read_only`].
+    pub fn set_all_custom_namespaces(
+        cx: &mut App,
+        global: Vec<CustomNamespace>,
+        context: Option<(&str, Vec<CustomNamespace>)>,
+    ) -> Result<()> {
+        if !Self::set(cx, |s| {
+            s.custom_namespaces = global;
+            if let Some((ctx, list)) = context {
+                if list.is_empty() {
+                    s.context_custom_namespaces.remove(ctx);
+                } else {
+                    s.context_custom_namespaces.insert(ctx.to_owned(), list);
                 }
             }
         }) {
@@ -1284,6 +1342,40 @@ mod tests {
         assert_eq!(names(Some("prod")), ["All"]);
         assert_eq!(names(None), ["All"]);
         assert!(Settings::default().context_sections.is_empty());
+    }
+
+    #[test]
+    fn custom_namespaces_are_per_context() {
+        let cns = |name: &str, label: &str| CustomNamespace {
+            name: name.into(),
+            label: label.into(),
+            ..CustomNamespace::default()
+        };
+        let mut team = cns("Team", "team");
+        team.resources = vec![ResourceMatcher {
+            group: Some("*.cert-manager.io".into()),
+            ..ResourceMatcher::default()
+        }];
+        let mut s = Settings {
+            custom_namespaces: vec![team],
+            ..Settings::default()
+        };
+        s.context_custom_namespaces
+            .insert("dev".into(), vec![cns("App", "app.kubernetes.io/part-of")]);
+        let text = s.to_toml().unwrap();
+        assert!(text.contains("[[custom_namespaces]]"), "{text}");
+        let back = Settings::parse(&text).unwrap();
+        assert_eq!(back, s);
+        let names = |ctx| -> Vec<String> {
+            s.custom_namespaces_for(ctx)
+                .into_iter()
+                .map(|x| x.name)
+                .collect()
+        };
+        assert_eq!(names(Some("dev")), ["Team", "App"]);
+        assert_eq!(names(Some("prod")), ["Team"]);
+        let empty = Settings::default().to_toml().unwrap();
+        assert!(!empty.contains("custom_namespaces"), "{empty}");
     }
 
     #[test]

@@ -245,9 +245,27 @@ fn port_forwards_view(shell: &AppShell, cx: &Context<AppShell>) -> Div {
         .child(port_forwards::render(shell, cx))
 }
 
-/// The namespace selector, or the namespaces the custom filter sets.
-fn namespace_picker(shell: &AppShell, namespaced: bool, cx: &Context<AppShell>) -> AnyElement {
+/// The namespace selector (or the namespaces the custom filter sets) and
+/// the button editing custom namespaces.
+fn namespace_picker(shell: &AppShell, namespaced: bool, cx: &Context<AppShell>) -> Div {
+    let edit = Button::new("custom-namespaces")
+        .with_size(ICON_BUTTON)
+        .ghost()
+        .icon(Icon::new(IconName::Tags))
+        .tooltip("Custom namespaces…")
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.open_custom_namespaces_editor(window, cx);
+        }));
+    h_flex()
+        .gap_1()
+        .child(namespace_select(shell, namespaced, cx))
+        .child(edit)
+}
+
+fn namespace_select(shell: &AppShell, namespaced: bool, cx: &Context<AppShell>) -> AnyElement {
     let t = tokens(cx);
+    // A custom namespace narrows cluster-scoped kinds too.
+    let enabled = namespaced || !shell.custom_ns_defs.is_empty();
     shell.pinned_namespaces().map_or_else(
         || {
             div()
@@ -256,7 +274,7 @@ fn namespace_picker(shell: &AppShell, namespaced: bool, cx: &Context<AppShell>) 
                     Select::new(&shell.namespace_select)
                         .small()
                         // Cluster-scoped kinds have no namespace to pick.
-                        .disabled(!namespaced)
+                        .disabled(!enabled)
                         .search_placeholder("Filter namespaces…")
                         .menu_max_h(px(320.)),
                 )

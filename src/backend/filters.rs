@@ -16,9 +16,9 @@ use crate::backend::store::watch::dynamic_api;
 use crate::settings::FilterSection;
 
 /// Kinds probed at once.
-const PROBE_CONCURRENCY: usize = 8;
+pub const PROBE_CONCURRENCY: usize = 8;
 /// How long one kind's list may take before it counts as failed.
-const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+pub const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// API groups a filter that names no kinds leaves out: their objects are
 /// live readings of other objects (e.g. a pod's metrics, which copy its
 /// labels), not objects of their own. Naming them still looks in them.
@@ -103,6 +103,32 @@ impl ObjectFilter {
             name_src,
             name,
         })
+    }
+
+    /// A filter of only label selector `labels` (e.g. a custom namespace's).
+    pub fn labels_only(labels: &str) -> Self {
+        Self {
+            selectors: Selectors {
+                labels: Some(labels.into()),
+                fields: None,
+            },
+            namespaces: Vec::new(),
+            name_src: None,
+            name: None,
+        }
+    }
+
+    /// This filter also requiring label selector `extra`.
+    #[must_use]
+    pub fn with_extra_labels(&self, extra: &str) -> Self {
+        let labels = self
+            .selectors
+            .labels
+            .as_ref()
+            .map_or_else(|| extra.to_owned(), |l| format!("{l},{extra}"));
+        let mut out = self.clone();
+        out.selectors.labels = Some(labels.into());
+        out
     }
 
     /// The namespace to watch: the filter's only namespace, all of them
@@ -525,7 +551,7 @@ fn label_term(term: &str) -> Result<LabelReq, String> {
 }
 
 /// A label key: an optional DNS subdomain prefix and `/`, then a name.
-fn label_key(key: &str) -> Result<(), String> {
+pub fn label_key(key: &str) -> Result<(), String> {
     if key.is_empty() {
         return Err("missing key".to_owned());
     }
@@ -776,6 +802,32 @@ mod tests {
             name: name.to_owned(),
             ..FilterSection::default()
         }
+    }
+
+    #[test]
+    fn extra_labels_join_the_filter() {
+        use std::collections::hash_map::DefaultHasher;
+        let hash = |f: &ObjectFilter| {
+            let mut h = DefaultHasher::new();
+            f.hash(&mut h);
+            h.finish()
+        };
+        let f = ObjectFilter::compile(&FilterSection {
+            label_selector: "app=web".into(),
+            ..filter("f")
+        })
+        .unwrap();
+        let a = f.with_extra_labels("team=a");
+        assert_eq!(a.selectors.labels.as_deref(), Some("app=web,team=a"));
+        let b = f.with_extra_labels("team=b");
+        assert_ne!(a, b);
+        assert_ne!(hash(&a), hash(&b));
+        let only = ObjectFilter::labels_only("team=a");
+        assert_eq!(only.selectors.labels.as_deref(), Some("team=a"));
+        assert_eq!(only.selectors.fields, None);
+        assert!(!only.filters_rows());
+        let none = ObjectFilter::compile(&filter("g")).unwrap();
+        assert_eq!(none.with_extra_labels("team=a"), only);
     }
 
     #[test]
