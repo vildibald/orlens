@@ -9,6 +9,7 @@
 
 mod element;
 mod keys;
+mod mouse;
 
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -31,6 +32,7 @@ use gpui_kit::*;
 use tokio::sync::mpsc;
 
 use self::element::{Metrics, Palette};
+use self::mouse::{Button as Pointer, Kind};
 use super::drag_scroll::{DragScroll, edge_speed};
 use super::guard;
 use super::logs::containers;
@@ -176,6 +178,11 @@ pub struct TerminalView {
     selecting: bool,
     /// Scrolls the history while a selection is dragged past an edge.
     drag_scroll: DragScroll,
+    /// The button held while mouse events go to the program (it turned on
+    /// mouse tracking), and the cell last reported, so motion within a
+    /// cell is not reported again.
+    reporting: Option<Pointer>,
+    report_cell: Option<(usize, usize)>,
     /// Deletes the node-shell pod, or the local terminal's kubeconfig, on
     /// quit (see [`Backend::on_quit`]).
     quit_cleanup: Option<u64>,
@@ -211,6 +218,8 @@ impl TerminalView {
             scroll_px: px(0.),
             selecting: false,
             drag_scroll: DragScroll::default(),
+            reporting: None,
+            report_cell: None,
             quit_cleanup: None,
         }
     }
@@ -693,8 +702,64 @@ impl TerminalView {
         Some((GridPoint::new(line, Column(col)), side))
     }
 
+    /// Whether mouse events go to the program rather than selecting text:
+    /// it turned on mouse tracking and Shift (the bypass) is not held.
+    fn forwards_mouse(&self, mods: Modifiers) -> bool {
+        mouse::tracking(*self.term.mode()) && !mods.shift
+    }
+
+    /// Report `kind` of `button` at `pos` (clamped to the grid) to the
+    /// program; motion is reported only when it reaches another cell.
+    fn report_mouse(&mut self, button: Pointer, kind: Kind, pos: Point<Pixels>, mods: Modifiers) {
+        let Some(m) = &self.metrics else {
+            return;
+        };
+        let (col, row, _) = m.cell_at(self.bounds.get(), pos, self.size);
+        let cell = (col, row);
+        if matches!(kind, Kind::Drag | Kind::Move) && self.report_cell == Some(cell) {
+            return;
+        }
+        self.report_cell = Some(cell);
+        if let Some(bytes) = mouse::report(button, kind, cell, mods, *self.term.mode()) {
+            self.send(bytes);
+        }
+    }
+
+    /// A button went down over the grid with mouse tracking on: tell the
+    /// program, and keep reporting until it goes up.
+    fn press_reported(&mut self, ev: &MouseDownEvent, cx: &mut Context<Self>) -> bool {
+        let Some(button) = Pointer::from_gpui(ev.button) else {
+            return false;
+        };
+        if !self.forwards_mouse(ev.modifiers) {
+            return false;
+        }
+        self.term.selection = None;
+        self.report_cell = None;
+        self.report_mouse(button, Kind::Press, ev.position, ev.modifiers);
+        self.reporting = Some(button);
+        cx.notify();
+        true
+    }
+
+    /// The held button moved (anywhere in the window) or went up.
+    fn reported_drag(&mut self, pos: Point<Pixels>, mods: Modifiers, released: bool) {
+        let Some(button) = self.reporting else {
+            return;
+        };
+        if released {
+            self.reporting = None;
+            self.report_mouse(button, Kind::Release, pos, mods);
+        } else {
+            self.report_mouse(button, Kind::Drag, pos, mods);
+        }
+    }
+
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.focus.focus(window, cx);
+        if self.press_reported(ev, cx) {
+            return;
+        }
         let Some((point, side)) = self.grid_point(ev.position) else {
             return;
         };
@@ -791,7 +856,18 @@ impl TerminalView {
         let used = lh * lines as f32;
         self.scroll_px -= used;
         let mode = *self.term.mode();
-        if mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL) {
+        if self.forwards_mouse(ev.modifiers) {
+            let button = if lines > 0 {
+                Pointer::WheelUp
+            } else {
+                Pointer::WheelDown
+            };
+            self.report_cell = None;
+            for _ in 0..lines.unsigned_abs() {
+                self.report_mouse(button, Kind::Press, ev.position, ev.modifiers);
+                self.report_cell = None;
+            }
+        } else if mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL) {
             let key = match (lines > 0, mode.contains(TermMode::APP_CURSOR)) {
                 (true, true) => "\x1bOA",
                 (true, false) => "\x1b[A",
@@ -803,6 +879,82 @@ impl TerminalView {
             self.term.scroll_display(Scroll::Delta(lines));
         }
         cx.notify();
+    }
+
+    /// While a selection is dragged, follow the pointer window-wide, so the
+    /// drag goes on outside the grid.
+    fn follow_selection_drag(drag_view: &WeakEntity<Self>, window: &mut Window) {
+        let view = drag_view.clone();
+        window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+            if phase != DispatchPhase::Bubble {
+                return;
+            }
+            let pos = ev.position;
+            if ev.pressed_button == Some(MouseButton::Left) {
+                view.update(cx, |v, cx| v.drag_to(pos, cx)).ok();
+            } else {
+                // Released where no mouse-up reached us.
+                view.update(cx, Self::on_mouse_up).ok();
+            }
+        });
+        let view = drag_view.clone();
+        window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+            if phase == DispatchPhase::Bubble && ev.button == MouseButton::Left {
+                view.update(cx, Self::on_mouse_up).ok();
+            }
+        });
+    }
+
+    /// Right or middle button down: reported to a program that tracks the
+    /// mouse (instead of opening the context menu), else just focus.
+    fn on_other_mouse_down(
+        &mut self,
+        ev: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus.focus(window, cx);
+        if self.press_reported(ev, cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    /// Any-motion tracking: the pointer moved with no button held.
+    fn on_hover_move(&mut self, ev: &MouseMoveEvent, _: &mut Window, _: &mut Context<Self>) {
+        if ev.pressed_button.is_none()
+            && self.reporting.is_none()
+            && self.forwards_mouse(ev.modifiers)
+        {
+            self.report_mouse(Pointer::Left, Kind::Move, ev.position, ev.modifiers);
+        }
+    }
+
+    /// While a button is reported as held, follow the pointer window-wide,
+    /// so the program hears of drags past the grid's edges (and scrolls its
+    /// own view) and of the button going up anywhere.
+    fn follow_reported_drag(drag_view: &WeakEntity<Self>, window: &mut Window) {
+        let view = drag_view.clone();
+        window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+            if phase == DispatchPhase::Bubble {
+                let (pos, mods) = (ev.position, ev.modifiers);
+                let released = ev.pressed_button.is_none();
+                view.update(cx, |v, _| v.reported_drag(pos, mods, released))
+                    .ok();
+            }
+        });
+        let view = drag_view.clone();
+        window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+            if phase == DispatchPhase::Bubble {
+                let (pos, mods, button) = (ev.position, ev.modifiers, ev.button);
+                view.update(cx, |v, cx| {
+                    if v.reporting == Pointer::from_gpui(button) {
+                        v.reported_drag(pos, mods, true);
+                        cx.notify();
+                    }
+                })
+                .ok();
+            }
+        });
     }
 
     fn toolbar(&self, t: &Tokens, cx: &Context<Self>) -> Div {
@@ -901,6 +1053,7 @@ impl Render for TerminalView {
         let menu_view = entity.clone();
         let drag_view = entity.clone();
         let selecting = self.selecting;
+        let reporting = self.reporting.is_some();
         let has_selection = self
             .term
             .selection_to_string()
@@ -919,26 +1072,10 @@ impl Render for TerminalView {
             move |b, (), window, cx| {
                 element::paint(b, &frame, window, cx);
                 if selecting {
-                    // Window-wide, so the drag goes on outside the grid.
-                    let view = drag_view.clone();
-                    window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
-                        if phase != DispatchPhase::Bubble {
-                            return;
-                        }
-                        let pos = ev.position;
-                        if ev.pressed_button == Some(MouseButton::Left) {
-                            view.update(cx, |v, cx| v.drag_to(pos, cx)).ok();
-                        } else {
-                            // Released where no mouse-up reached us.
-                            view.update(cx, Self::on_mouse_up).ok();
-                        }
-                    });
-                    let view = drag_view.clone();
-                    window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
-                        if phase == DispatchPhase::Bubble && ev.button == MouseButton::Left {
-                            view.update(cx, Self::on_mouse_up).ok();
-                        }
-                    });
+                    Self::follow_selection_drag(&drag_view, window);
+                }
+                if reporting {
+                    Self::follow_reported_drag(&drag_view, window);
                 }
             },
         )
@@ -963,10 +1100,9 @@ impl Render for TerminalView {
                 .cursor(CursorStyle::IBeam)
                 .on_key_down(cx.listener(Self::on_key))
                 .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(|this, _, window, cx| this.focus.focus(window, cx)),
-                )
+                .on_mouse_down(MouseButton::Right, cx.listener(Self::on_other_mouse_down))
+                .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_other_mouse_down))
+                .on_mouse_move(cx.listener(Self::on_hover_move))
                 .on_scroll(cx.listener(Self::on_scroll))
                 .context_menu(move |menu, _, _| {
                     let item =
@@ -1196,6 +1332,66 @@ mod tests {
         clippy::doc_markdown
     )]
     use crate::ui::testutil::{settle, shell_on_pod};
+
+    /// A program that turned on mouse tracking gets press, drag, release
+    /// and wheel reports instead of a local selection; Shift bypasses it.
+    #[gpui::test]
+    fn mouse_goes_to_a_program_that_tracks_it(cx: &mut gpui::TestAppContext) {
+        use gpui::{Modifiers, MouseButton, ScrollDelta, ScrollEvent, point};
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(crate::settings::AppSettings::load(Some(
+                crate::ui::testutil::settings_dir("term-mouse"),
+            )));
+            crate::ui::theme::init(cx);
+            super::init(cx);
+        });
+        let (view, vcx) = cx.add_window_view(|_, cx| {
+            super::TerminalView::new(super::ShellKind::Pod, "ctx".into(), cx)
+        });
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        view.update(vcx, |v, cx| {
+            v.input = Some(tx);
+            v.parser.advance(&mut v.term, b"\x1b[?1002h\x1b[?1006h");
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        let at = |vcx: &mut gpui::VisualTestContext, col: f32, row: f32| {
+            view.read_with(vcx, |v, _| {
+                let cell = v.metrics.as_ref().expect("drawn").cell;
+                v.bounds.get().origin + point(cell.width * (col + 0.5), cell.height * (row + 0.5))
+            })
+        };
+        let mut sent = || {
+            let mut out = Vec::new();
+            while let Ok(b) = rx.try_recv() {
+                out.push(String::from_utf8(b).unwrap());
+            }
+            out
+        };
+
+        let (a, b) = (at(vcx, 2., 1.), at(vcx, 5., 3.));
+        let none = Modifiers::none();
+        vcx.simulate_mouse_down(a, MouseButton::Left, none);
+        vcx.simulate_mouse_move(b, Some(MouseButton::Left), none);
+        vcx.simulate_mouse_up(b, MouseButton::Left, none);
+        assert_eq!(sent(), ["\x1b[<0;3;2M", "\x1b[<32;6;4M", "\x1b[<0;6;4m"]);
+        view.read_with(vcx, |v, _| assert!(v.term.selection.is_none()));
+
+        vcx.simulate_event(ScrollEvent {
+            position: a,
+            delta: ScrollDelta::Lines(point(0., 1.)),
+            ..Default::default()
+        });
+        assert_eq!(sent(), ["\x1b[<64;3;2M"]);
+
+        let shift = Modifiers::shift();
+        vcx.simulate_mouse_down(a, MouseButton::Left, shift);
+        vcx.simulate_mouse_move(b, Some(MouseButton::Left), shift);
+        vcx.simulate_mouse_up(b, MouseButton::Left, shift);
+        assert_eq!(sent(), Vec::<String>::new());
+        view.read_with(vcx, |v, _| assert!(v.term.selection.is_some()));
+    }
 
     // The scenario is a plain fn: `#[gpui::test]` overflows rustc's stack on
     // long bodies.
