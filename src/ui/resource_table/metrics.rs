@@ -178,7 +178,7 @@ impl Capacity {
 
     /// The maximum for pod `uid` on `node`; `None` until its limits are
     /// known. A resource with no limit gets the node's allocatable, or 0
-    /// (no percentage) if that is unknown too.
+    /// (no maximum shown) if that is unknown too.
     pub fn pod_max(&self, uid: &Uid, node: Option<&str>) -> Option<Usage> {
         let l = self.limits.get(uid)?;
         let alloc = node.and_then(|n| self.by_node.get(n)).copied();
@@ -189,32 +189,16 @@ impl Capacity {
     }
 }
 
-/// `used` as a whole percentage of `total`; `None` if `total` is 0.
-pub fn percent(used: u32, total: u32) -> Option<u32> {
-    (total > 0).then(|| {
-        let p = u64::from(used) * 100 / u64::from(total);
-        u32::try_from(p).unwrap_or(u32::MAX)
-    })
-}
-
-/// One usage column's value: `-` without a sample; with `allocatable`
-/// known, its percentage too (`1.25 (31%)`).
-pub fn cell(u: Option<Usage>, col: UsageCol, allocatable: Option<Usage>) -> String {
-    let Some(u) = u else {
-        return "-".to_owned();
+/// A usage value against its maximum, like volume usage: `250m / 1.00`;
+/// only the value while the maximum is unknown or 0.
+pub fn amount(u: Usage, col: UsageCol, max: Option<Usage>) -> String {
+    let (fmt, used, total): (fn(u32) -> String, _, _) = match col {
+        UsageCol::Cpu => (fmt_cpu, u.cpu_m, max.map(|m| m.cpu_m)),
+        UsageCol::Mem => (fmt_mem, u.mem_kib, max.map(|m| m.mem_kib)),
     };
-    let (text, used, total) = match col {
-        UsageCol::Cpu => (fmt_cpu(u.cpu_m), u.cpu_m, allocatable.map(|a| a.cpu_m)),
-        UsageCol::Mem => (
-            fmt_mem(u.mem_kib),
-            u.mem_kib,
-            allocatable.map(|a| a.mem_kib),
-        ),
-    };
-    match total.and_then(|t| percent(used, t)) {
-        Some(p) => format!("{text} ({p}%)"),
-        None => text,
-    }
+    total
+        .filter(|&t| t > 0)
+        .map_or_else(|| fmt(used), |t| format!("{} / {}", fmt(used), fmt(t)))
 }
 
 #[cfg(test)]
@@ -308,19 +292,13 @@ mod tests {
         assert_eq!(fmt_mem(512), "512Ki");
         assert_eq!(fmt_mem(128 * 1024), "128Mi");
         assert_eq!(fmt_mem(1536 * 1024), "1.5Gi");
-        assert_eq!(percent(1, 0), None);
-        assert_eq!(percent(950, 3800), Some(25));
         let alloc = Usage {
             cpu_m: 4000,
             mem_kib: 0,
         };
-        assert_eq!(cell(None, UsageCol::Cpu, Some(alloc)), "-");
-        assert_eq!(
-            cell(Some(u(1000)), UsageCol::Cpu, Some(alloc)),
-            "1.00 (25%)"
-        );
-        assert_eq!(cell(Some(u(1000)), UsageCol::Mem, Some(alloc)), "1000Mi");
-        assert_eq!(cell(Some(u(300)), UsageCol::Cpu, None), "300m");
+        assert_eq!(amount(u(250), UsageCol::Cpu, Some(alloc)), "250m / 4.00");
+        assert_eq!(amount(u(250), UsageCol::Mem, Some(alloc)), "250Mi");
+        assert_eq!(amount(u(250), UsageCol::Cpu, None), "250m");
     }
 
     fn limits_row(n: u128, cpu_m: Option<u32>, mem_kib: Option<u32>) -> PodLimitsRow {

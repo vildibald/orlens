@@ -51,8 +51,9 @@ Closing the view, or switching namespace or context, drops the poller.
 - If metrics-server is missing (404/503) or reading metrics is forbidden
   (403), the columns show `-`, the drawer says why, and the poller re-checks
   every 5 minutes. Other errors keep the last values and the 15 s cadence.
-- Node cells add a percentage of the node's allocatable CPU or memory, read
-  from the node watch (8 bytes per `NodeRow`).
+- Cells show usage against its maximum (`250m / 4.00`): a node's allocatable
+  CPU or memory, read from the node watch (8 bytes per `NodeRow`), or a pod's
+  limits, falling back to its node's allocatable.
 - Demo mode: `ORLENS_DEMO_PODS=<n>` also streams synthetic usage for the
   demo pods every 2 s.
 

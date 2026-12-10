@@ -124,7 +124,7 @@ pub trait TableRow: RowKey {
     fn matches(&self, q: &str) -> bool {
         contains_ci(self.name(), q) || contains_ci(self.namespace(), q)
     }
-    /// Capacity that usage is shown as a percentage of: a node's allocatable,
+    /// Maximum that usage is shown against: a node's allocatable,
     /// a pod's limits.
     fn allocatable(&self, _caps: &Capacity) -> Option<Usage> {
         None

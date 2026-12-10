@@ -86,6 +86,7 @@ pub fn render(shell: &AppShell, uid: &Uid, cx: &Context<AppShell>) -> Option<Div
     let writable = !guard::is_read_only(shell.active_context.as_deref(), cx);
     let namespace = shell.view.namespace(uid, cx).unwrap_or_default();
     let toolbar = actions(shell, uid, &name, &namespace, writable, cx);
+    let title = qualified_name(&namespace, &name);
     let volumes = shell
         .volume_usage
         .as_ref()
@@ -115,7 +116,7 @@ pub fn render(shell: &AppShell, uid: &Uid, cx: &Context<AppShell>) -> Option<Div
                             .min_w_0()
                             .truncate()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(name),
+                            .child(sel(title)),
                     )
                     .child(
                         Button::new("close-details")
@@ -141,6 +142,15 @@ pub fn render(shell: &AppShell, uid: &Uid, cx: &Context<AppShell>) -> Option<Div
                     .child(lazy),
             ),
     )
+}
+
+/// `namespace/name`, or just `name` for a cluster-scoped object.
+fn qualified_name(namespace: &str, name: &str) -> String {
+    if namespace.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{namespace}/{name}")
+    }
 }
 
 /// Shell for pod or node `uid`; a node's opens its default pod, and has a
@@ -368,7 +378,7 @@ fn usage_chart(t: &Tokens, col: UsageCol, u: &UsageView) -> Div {
     let current = u
         .samples
         .last()
-        .map_or_default(|&(_, x)| metrics::cell(Some(x), col, u.allocatable));
+        .map_or_default(|&(_, x)| metrics::amount(x, col, u.allocatable));
     let max = u.samples.iter().map(|&(_, x)| value(x)).max().unwrap_or(0);
     let points: Vec<(i64, f64, u32)> = u
         .samples
@@ -878,7 +888,13 @@ fn data_section(data: &Data, reveal: bool, cx: &Context<AppShell>) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use super::{Data, MASK, condition_ok, shown_value};
+    use super::{Data, MASK, condition_ok, qualified_name, shown_value};
+
+    #[test]
+    fn title_is_namespace_slash_name() {
+        assert_eq!(qualified_name("default", "web-0"), "default/web-0");
+        assert_eq!(qualified_name("", "node-1"), "node-1");
+    }
 
     #[test]
     fn secret_values_are_masked_until_revealed() {

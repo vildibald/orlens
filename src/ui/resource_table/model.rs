@@ -26,7 +26,7 @@ pub struct TableModel<R> {
     pub store: RowStore<R>,
     /// Usage history, for tables with usage columns.
     pub metrics: Option<MetricsState>,
-    /// What usage is a percentage of, for pods.
+    /// The maximum usage is shown against, for pods.
     pub caps: Capacity,
     /// The usage columns, if the table has them.
     usage: Option<UsageSpec>,
@@ -91,10 +91,9 @@ impl<R: TableRow> TableModel<R> {
     /// Text of usage column `col` of `r`; `None` if `col` is not one.
     pub fn usage_text(&self, r: &R, col: usize) -> Option<String> {
         let which = self.usage?.col(col)?;
-        Some(metrics::cell(
-            self.latest(r),
-            which,
-            r.allocatable(&self.caps),
+        Some(self.latest(r).map_or_else(
+            || "-".to_owned(),
+            |u| metrics::amount(u, which, r.allocatable(&self.caps)),
         ))
     }
 

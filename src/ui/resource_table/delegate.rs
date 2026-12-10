@@ -105,14 +105,14 @@ pub struct ResourceTableDelegate<R> {
     _events: Subscription,
 }
 
-/// The watches that tell a pods table what usage is a percentage of.
+/// The watches that tell a pods table the maximum its usage is shown against.
 pub struct CapacityStreams {
     pub limits: (mpsc::Receiver<RowEvent<PodLimitsRow>>, StreamGuard),
     pub nodes: (mpsc::Receiver<RowEvent<NodeRow>>, StreamGuard),
 }
 
 /// What feeds a table's usage columns: the metrics poller and the
-/// capacities their percentages are of.
+/// maximums their usage is shown against.
 #[derive(Default)]
 pub struct UsageStreams {
     pub metrics: Option<(mpsc::Receiver<MetricsEvent>, StreamGuard)>,
