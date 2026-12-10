@@ -128,7 +128,7 @@ impl Tokens {
 }
 
 /// Avatar colors for contexts; picked by a stable hash of the context name.
-const AVATAR_PALETTE: [u32; 8] = [
+pub const AVATAR_PALETTE: [u32; 8] = [
     0x0035_74f0,
     0x005f_b865,
     0x00c7_7dff,
@@ -145,6 +145,43 @@ pub fn avatar_color(name: &str) -> Rgba {
         (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
     });
     rgb(AVATAR_PALETTE[hash as usize % AVATAR_PALETTE.len()])
+}
+
+/// `#rgb` or `#rrggbb` (the `#` optional) as a colour.
+pub fn parse_hex_color(text: &str) -> Option<Rgba> {
+    let hex = text.trim();
+    let hex = hex.strip_prefix('#').unwrap_or(hex);
+    if !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let value = match hex.len() {
+        3 => hex.chars().try_fold(0_u32, |acc, c| {
+            let d = c.to_digit(16)?;
+            Some((acc << 8) | (d << 4) | d)
+        })?,
+        6 => u32::from_str_radix(hex, 16).ok()?,
+        _ => return None,
+    };
+    Some(rgb(value))
+}
+
+/// `color` as `#rrggbb`.
+pub fn hex_color(color: u32) -> String {
+    format!("#{:06x}", color & 0x00ff_ffff)
+}
+
+/// The initials and colour context `name`'s avatar shows: the user's
+/// choice, else derived from the name.
+pub fn avatar_look(name: &str, cx: &App) -> (String, Rgba) {
+    let own = AppSettings::get(cx).context_avatars.get(name);
+    let initials = own
+        .and_then(|a| a.initials.clone())
+        .unwrap_or_else(|| super::hotbar::initials(name));
+    let color = own
+        .and_then(|a| a.color.as_deref())
+        .and_then(parse_hex_color)
+        .unwrap_or_else(|| avatar_color(name));
+    (initials, color)
 }
 
 /// Read the active tokens from any context.
@@ -317,5 +354,22 @@ fn apply(mode: ThemeMode, cx: &mut App) {
     if let Some(settings) = cx.try_global::<AppSettings>() {
         let zoom = crate::settings::clamp_zoom(settings.value.zoom);
         apply_zoom(zoom, cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{hex_color, parse_hex_color, rgb};
+
+    #[test]
+    fn hex_colors_parse_and_format() {
+        assert_eq!(parse_hex_color("#e06c6c"), Some(rgb(0x00e0_6c6c)));
+        assert_eq!(parse_hex_color(" E06C6C "), Some(rgb(0x00e0_6c6c)));
+        assert_eq!(parse_hex_color("#f80"), Some(rgb(0x00ff_8800)));
+        assert_eq!(parse_hex_color("#e06c6"), None);
+        assert_eq!(parse_hex_color("#gggggg"), None);
+        assert_eq!(parse_hex_color("+12345"), None);
+        assert_eq!(parse_hex_color(""), None);
+        assert_eq!(hex_color(0x0035_74f0), "#3574f0");
     }
 }

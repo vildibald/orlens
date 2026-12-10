@@ -12,11 +12,12 @@ use gpui_kit::*;
 
 use super::{
     island::island,
-    theme::{Tokens, avatar_color, tokens, zpx},
+    theme::{Tokens, avatar_look, tokens, zpx},
 };
 use crate::app::{AppShell, ConnState, Contexts, KubeconfigUse};
 use crate::backend::kubeconfig::ContextInfo;
 use crate::settings::AppSettings;
+use crate::ui::clusters::{KUBECONFIGS_TAB, selected_tab};
 use crate::ui::guard;
 
 pub fn initials(name: &str) -> String {
@@ -63,17 +64,21 @@ pub fn tooltip_text(c: &ContextInfo, conn: Option<&ConnState>, read_only: bool) 
     s
 }
 
-/// Drag payload of a hotbar avatar: the context being moved.
+/// Drag payload of a hotbar avatar: the context being moved, with its
+/// initials and colour.
 #[derive(Clone)]
-struct DraggedContext(String);
+struct DraggedContext {
+    name: String,
+    initials: String,
+    color: Rgba,
+}
 
 impl Render for DraggedContext {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let name = &self.0;
         div()
             .size(px(32.))
             .rounded(px(8.))
-            .bg(avatar_color(name))
+            .bg(self.color)
             .opacity(0.85)
             .flex()
             .items_center()
@@ -81,7 +86,7 @@ impl Render for DraggedContext {
             .text_size(zpx(12.))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(white())
-            .child(initials(name))
+            .child(self.initials.clone())
     }
 }
 
@@ -94,7 +99,12 @@ fn avatar(i: usize, c: &ContextInfo, shell: &AppShell, cx: &Context<AppShell>) -
     let tip: SharedString = tooltip_text(c, conn, read_only).into();
     let name: SharedString = c.name.clone().into();
     let menu_name = c.name.clone();
-    let drag_name = c.name.clone();
+    let (initials, color) = avatar_look(&c.name, cx);
+    let dragged = DraggedContext {
+        name: c.name.clone(),
+        initials: initials.clone(),
+        color,
+    };
     let drop_target = c.name.clone();
     let t_accent = t.accent;
     let weak = cx.entity().downgrade();
@@ -119,7 +129,7 @@ fn avatar(i: usize, c: &ContextInfo, shell: &AppShell, cx: &Context<AppShell>) -
                 .relative()
                 .size(px(32.))
                 .rounded(px(8.))
-                .bg(avatar_color(&c.name))
+                .bg(color)
                 .flex()
                 .items_center()
                 .justify_center()
@@ -128,7 +138,7 @@ fn avatar(i: usize, c: &ContextInfo, shell: &AppShell, cx: &Context<AppShell>) -
                 .text_color(white())
                 .when(!active, |d| d.opacity(0.6))
                 .hover(|d| d.opacity(1.))
-                .child(initials(&c.name))
+                .child(initials)
                 .when(read_only, |d| {
                     d.child(
                         div()
@@ -159,12 +169,10 @@ fn avatar(i: usize, c: &ContextInfo, shell: &AppShell, cx: &Context<AppShell>) -
                 }),
         )
         .cursor_pointer()
-        .on_drag(DraggedContext(drag_name), |d, _, _, cx| {
-            cx.new(|_| d.clone())
-        })
+        .on_drag(dragged, |d, _, _, cx| cx.new(|_| d.clone()))
         .drag_over::<DraggedContext>(move |d, _, _, _| d.border_t_2().border_color(t_accent))
         .on_drop(cx.listener(move |_, d: &DraggedContext, window, cx| {
-            AppShell::move_pinned(&d.0, &drop_target, window, cx);
+            AppShell::move_pinned(&d.name, &drop_target, window, cx);
         }))
         .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
         .on_click(cx.listener(move |this, _, window, cx| {
@@ -192,6 +200,15 @@ pub fn context_menu_items(
                     .ok();
             }),
     );
+    let (weak, name) = (shell.clone(), context.to_owned());
+    let menu = menu.item(PopupMenuItem::new("Edit initials and color…").on_click(
+        move |_, window, cx| {
+            weak.update(cx, |_, cx| {
+                AppShell::edit_context_avatar(name.clone(), window, cx);
+            })
+            .ok();
+        },
+    ));
     let (weak, name) = (shell.clone(), context.to_owned());
     let menu =
         menu.item(PopupMenuItem::new("Read-only").checked(read_only).on_click(
@@ -375,9 +392,13 @@ pub fn render(shell: &AppShell, cx: &Context<AppShell>) -> Div {
         Contexts::Loading => avatars.child(status_avatar("…", "Loading kubeconfig…".into(), cx)),
         Contexts::Error(e) => avatars.child(status_avatar("!", e.clone().into(), cx)),
         Contexts::Loaded(list) => avatars.children(
-            pinned(list, &AppSettings::get(cx).pinned_contexts)
-                .enumerate()
-                .map(|(i, c)| avatar(i, c, shell, cx)),
+            pinned(
+                list,
+                &AppSettings::get(cx).pinned_contexts,
+                selected_tab(AppSettings::get(cx)).map(|t| t.name.as_str()),
+            )
+            .enumerate()
+            .map(|(i, c)| avatar(i, c, shell, cx)),
         ),
     };
     let t = tokens(cx);
@@ -387,6 +408,9 @@ pub fn render(shell: &AppShell, cx: &Context<AppShell>) -> Div {
         .py_2()
         .gap_2()
         .child(clusters_button(shell, cx))
+        .when(!AppSettings::get(cx).context_tabs.is_empty(), |d| {
+            d.child(tab_switcher(cx))
+        })
         .child(div().flex_shrink_0().w(px(24.)).h(px(1.)).bg(t.separator))
         .child(avatars)
         .child(add_button(cx))
@@ -427,18 +451,77 @@ fn add_button(cx: &Context<AppShell>) -> impl IntoElement {
         })
 }
 
-/// The pinned contexts that exist in `list`, in pinned order.
+/// The pinned contexts that exist in `list` and come from tab `tab`
+/// (`None`: "Kubeconfigs"), in pinned order.
 fn pinned<'a>(
     list: &'a [ContextInfo],
     pins: &'a [String],
+    tab: Option<&'a str>,
 ) -> impl Iterator<Item = &'a ContextInfo> {
     pins.iter()
         .filter_map(move |p| list.iter().find(|c| &c.name == p))
+        .filter(move |c| c.tab.as_ref().map(|o| o.tab.as_str()) == tab)
+}
+
+/// Below "All contexts": which tab's pins the hotbar shows (also the
+/// contexts window's tab), with a menu to switch.
+fn tab_switcher(cx: &Context<AppShell>) -> impl IntoElement {
+    let t = tokens(cx);
+    let settings = AppSettings::get(cx);
+    let current = selected_tab(settings).map(|t| t.name.clone());
+    let shown = current.as_deref().unwrap_or(KUBECONFIGS_TAB);
+    let label: SharedString = tab_label(shown).into();
+    let tip: SharedString = format!("Hotbar shows the {shown} tab").into();
+    let mut names: Vec<Option<String>> = vec![None];
+    names.extend(settings.context_tabs.iter().map(|t| Some(t.name.clone())));
+    let shell = cx.entity();
+    Button::new("hotbar-tab")
+        .ghost()
+        .flex_shrink_0()
+        .size(px(32.))
+        .rounded(px(8.))
+        .border_1()
+        .border_color(t.separator)
+        .text_size(zpx(11.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(t.text_muted)
+        .label(label)
+        .tooltip(tip)
+        .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, window, _| {
+            menu = menu.label("Hotbar tab");
+            for name in &names {
+                let label: SharedString =
+                    name.as_deref().unwrap_or(KUBECONFIGS_TAB).to_owned().into();
+                let pick = name.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(label)
+                        .checked(*name == current)
+                        .on_click(window.listener_for(&shell, move |this, _, window, cx| {
+                            this.select_context_tab(pick.clone(), window, cx);
+                        })),
+                );
+            }
+            menu
+        })
+}
+
+/// Up to two letters standing for tab `name`.
+fn tab_label(name: &str) -> String {
+    let i = initials(name);
+    if i.chars().count() >= 2 {
+        return i;
+    }
+    name.chars()
+        .filter(|c| c.is_alphanumeric())
+        .take(2)
+        .collect::<String>()
+        .to_uppercase()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ContextInfo, pinned};
+    use super::{ContextInfo, pinned, tab_label};
+    use crate::backend::kubeconfig::TabOrigin;
 
     fn ctx(name: &str) -> ContextInfo {
         ContextInfo {
@@ -451,7 +534,33 @@ mod tests {
     fn pinned_keeps_pin_order_and_skips_missing() {
         let list = [ctx("a"), ctx("b"), ctx("c")];
         let pins = ["c".to_owned(), "gone".to_owned(), "a".to_owned()];
-        let names: Vec<_> = pinned(&list, &pins).map(|c| c.name.as_str()).collect();
+        let names: Vec<_> = pinned(&list, &pins, None)
+            .map(|c| c.name.as_str())
+            .collect();
         assert_eq!(names, ["c", "a"]);
+    }
+
+    #[test]
+    fn pinned_shows_the_tab_only() {
+        let mut lab = ctx("lab-1");
+        lab.tab = Some(TabOrigin {
+            tab: "lab".into(),
+            file: "/lab/kubeconfig".into(),
+            item: None,
+        });
+        let list = [ctx("a"), lab, ctx("b")];
+        let pins = ["a".to_owned(), "lab-1".to_owned(), "b".to_owned()];
+        let names =
+            |tab| -> Vec<String> { pinned(&list, &pins, tab).map(|c| c.name.clone()).collect() };
+        assert_eq!(names(None), ["a", "b"]);
+        assert_eq!(names(Some("lab")), ["lab-1"]);
+        assert_eq!(names(Some("other")), Vec::<String>::new());
+    }
+
+    #[test]
+    fn tab_labels() {
+        assert_eq!(tab_label("Kubeconfigs"), "KU");
+        assert_eq!(tab_label("team-a"), "TA");
+        assert_eq!(tab_label("x"), "X");
     }
 }

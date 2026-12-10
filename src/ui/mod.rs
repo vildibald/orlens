@@ -1,4 +1,5 @@
 pub mod actions;
+pub mod avatar_editor;
 pub mod bottom_dock;
 pub mod clusters;
 pub mod commands;

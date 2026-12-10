@@ -25,3 +25,16 @@ folder = "~/lab/kubeconfigs"
 ```
 
 The node shell's `{kubeconfig_source}` and `{kubeconfig_dir}` point at the fetched file, so a tool's files kept next to its kubeconfigs (such as an SSH config) can be used.
+
+## Hotbar
+
+The hotbar shows the pinned contexts of the selected tab only. Once you have tabs of your own, the button under **All contexts** switches between them. It is the same selection as the contexts window's tabs, and orlens remembers it across restarts. Right-click a context (in the hotbar or the contexts window) and pick **Edit initials and color…** to choose its avatar's letters (up to three) and color. Leave a field blank to keep the default.
+
+```toml
+pinned_contexts = ["prod-eu", "lab-1"]
+context_tab = "lab"
+
+[context_avatars."prod-eu"]
+initials = "PR"
+color = "#e06c6c"
+```

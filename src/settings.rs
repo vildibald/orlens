@@ -48,8 +48,13 @@ pub struct Settings {
     /// Contexts where nothing may be changed: no delete, edit, scale,
     /// restart, cordon/drain, port-forward or shell.
     pub read_only_contexts: BTreeSet<String>,
-    /// Contexts shown in the hotbar, in the order they were pinned.
+    /// Contexts shown in the hotbar, in the order they were pinned; the
+    /// hotbar shows those of the selected tab.
     pub pinned_contexts: Vec<String>,
+    /// The selected tab of the contexts window and the hotbar; `None` is
+    /// "Kubeconfigs".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_tab: Option<String>,
     /// Sidebar sections of discovered resources, in sidebar order; a
     /// resource goes to the first section that matches it.
     pub sections: Vec<SidebarSection>,
@@ -87,6 +92,28 @@ pub struct Settings {
     /// a folder or by commands.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub context_tabs: Vec<ContextTab>,
+    /// Initials and colour of contexts' avatars chosen by the user, keyed
+    /// by context name.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub context_avatars: BTreeMap<String, ContextAvatar>,
+}
+
+/// A context's avatar as the user chose it; unset parts are derived from
+/// the context's name.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ContextAvatar {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub initials: Option<String>,
+    /// `#rrggbb`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+}
+
+impl ContextAvatar {
+    pub const fn is_empty(&self) -> bool {
+        self.initials.is_none() && self.color.is_none()
+    }
 }
 
 /// A tab of the contexts window: its contexts come from `folder`, or from
@@ -549,6 +576,7 @@ impl Default for Settings {
             keymap: BTreeMap::new(),
             read_only_contexts: BTreeSet::new(),
             pinned_contexts: Vec::new(),
+            context_tab: None,
             sections: Vec::new(),
             context_sections: BTreeMap::new(),
             filters: Vec::new(),
@@ -559,6 +587,7 @@ impl Default for Settings {
             prometheus: BTreeMap::new(),
             node_shell: NodeShellSettings::default(),
             context_tabs: Vec::new(),
+            context_avatars: BTreeMap::new(),
         }
     }
 }
@@ -746,6 +775,18 @@ impl Settings {
             self.pinned_contexts.len() != before
         }
     }
+
+    /// Set `context`'s avatar (an empty one removes it); returns whether
+    /// that changed.
+    pub fn set_avatar(&mut self, context: &str, avatar: ContextAvatar) -> bool {
+        if avatar.is_empty() {
+            self.context_avatars.remove(context).is_some()
+        } else {
+            self.context_avatars
+                .insert(context.to_owned(), avatar.clone())
+                != Some(avatar)
+        }
+    }
 }
 
 /// The settings in use and where they live.
@@ -862,6 +903,19 @@ impl AppSettings {
     pub fn set_pinned(cx: &mut App, context: &str, on: bool) -> Result<()> {
         if !Self::set(cx, |s| {
             s.set_pinned(context, on);
+        }) {
+            return Ok(());
+        }
+        Self::save_reporting(cx)
+    }
+
+    /// Set `context`'s avatar (an empty one removes it) and save at once.
+    ///
+    /// # Errors
+    /// As for [`Self::set_read_only`].
+    pub fn set_avatar(cx: &mut App, context: &str, avatar: ContextAvatar) -> Result<()> {
+        if !Self::set(cx, |s| {
+            s.set_avatar(context, avatar);
         }) {
             return Ok(());
         }
@@ -1297,6 +1351,26 @@ mod tests {
         assert!(s.set_read_only("prod", false));
         assert!(!s.is_read_only("prod"));
         assert!(s.is_read_only("dev"));
+    }
+
+    #[test]
+    fn context_tab_and_avatars_round_trip() {
+        let mut s = Settings {
+            context_tab: Some("lab".into()),
+            ..Settings::default()
+        };
+        let avatar = ContextAvatar {
+            initials: Some("PR".into()),
+            color: Some("#e06c6c".into()),
+        };
+        assert!(s.set_avatar("prod/eu", avatar.clone()));
+        assert!(!s.set_avatar("prod/eu", avatar.clone()));
+        let back = Settings::parse(&s.to_toml().unwrap()).unwrap();
+        assert_eq!(back.context_tab.as_deref(), Some("lab"));
+        assert_eq!(back.context_avatars.get("prod/eu"), Some(&avatar));
+        assert!(s.set_avatar("prod/eu", ContextAvatar::default()));
+        assert!(s.context_avatars.is_empty());
+        assert!(!s.set_avatar("prod/eu", ContextAvatar::default()));
     }
 
     #[test]

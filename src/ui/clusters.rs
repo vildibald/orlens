@@ -21,16 +21,16 @@ use gpui_kit::*;
 
 use crate::ui::theme::ICON_BUTTON;
 
-use super::hotbar::{conn_color, context_menu_items, initials, load_menu_items, tooltip_text};
+use super::hotbar::{conn_color, context_menu_items, load_menu_items, tooltip_text};
 use super::{
     island::island,
-    theme::{avatar_color, tokens, zpx},
+    theme::{avatar_look, tokens, zpx},
 };
 use crate::app::{AppShell, ConnState, Contexts};
 use crate::backend::Backend;
 use crate::backend::context_tabs::secret_request;
 use crate::backend::kubeconfig::ContextInfo;
-use crate::settings::AppSettings;
+use crate::settings::{AppSettings, ContextTab, Settings};
 use crate::ui::guard;
 use crate::ui::secret_prompt::Retry;
 
@@ -72,7 +72,8 @@ pub struct TabItems {
 }
 
 impl ContextsList {
-    /// Open, so the list shows until a context is picked.
+    /// Open, so the list shows until a context is picked, on the tab
+    /// selected last.
     pub fn new(window: &mut Window, cx: &mut Context<AppShell>) -> Self {
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter contexts…"));
         let filter_sub = cx.observe(&filter, |_, _, cx| cx.notify());
@@ -80,10 +81,17 @@ impl ContextsList {
             open: true,
             filter,
             _filter_sub: filter_sub,
-            tab: None,
+            tab: selected_tab(AppSettings::get(cx)).map(|t| t.name.clone()),
             items: HashMap::new(),
         }
     }
+}
+
+/// The selected tab of the contexts window and the hotbar, if it is one
+/// of the user's that still exists; `None` is "Kubeconfigs".
+pub fn selected_tab(settings: &Settings) -> Option<&ContextTab> {
+    let name = settings.context_tab.as_ref()?;
+    settings.context_tabs.iter().find(|t| &t.name == name)
 }
 
 /// Whether `c` matches the filter `query` (name, cluster or server,
@@ -369,7 +377,7 @@ fn item_row(
         .rounded(px(6.))
         .hover(|d| d.bg(t.island_bg_hover))
         .cursor_pointer()
-        .child(avatar_square(item).opacity(0.5))
+        .child(avatar_square(item, cx).opacity(0.5))
         .child(
             v_flex()
                 .flex_1()
@@ -415,6 +423,7 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         self.contexts_list.tab.clone_from(&tab);
+        AppSettings::update(cx, |s| s.context_tab.clone_from(&tab));
         if let Some(name) = tab {
             let is_command = AppSettings::get(cx)
                 .context_tabs
@@ -622,7 +631,7 @@ fn row(i: usize, c: &ContextInfo, shell: &AppShell, cx: &Context<AppShell>) -> i
         .when(active, |d| d.bg(t.island_bg_hover))
         .hover(|d| d.bg(t.island_bg_hover))
         .cursor_pointer()
-        .child(avatar_square(&c.name))
+        .child(avatar_square(&c.name, cx))
         .child(
             v_flex()
                 .flex_1()
@@ -691,19 +700,20 @@ fn row(i: usize, c: &ContextInfo, shell: &AppShell, cx: &Context<AppShell>) -> i
 }
 
 /// The context's initials on its colour, as in the hotbar.
-fn avatar_square(name: &str) -> Div {
+fn avatar_square(name: &str, cx: &App) -> Div {
+    let (initials, color) = avatar_look(name, cx);
     div()
         .flex_shrink_0()
         .size(px(32.))
         .rounded(px(8.))
-        .bg(avatar_color(name))
+        .bg(color)
         .flex()
         .items_center()
         .justify_center()
         .text_size(zpx(12.))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(white())
-        .child(initials(name))
+        .child(initials)
 }
 
 /// Cluster, user, namespace and server of `c` on one line.
