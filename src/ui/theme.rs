@@ -230,7 +230,9 @@ pub fn sync(window: Option<&Window>, cx: &mut App) {
 fn tokens_accent(cx: &App) -> Option<u32> {
     cx.try_global::<Tokens>().map(|t| {
         let c = t.accent.to_rgb();
-        let ch = |v: f32| (v * 255.0).round() as u32;
+        // Channels are in 0..=1, so the result fits in a byte.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let ch = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
         (ch(c.r) << 16) | (ch(c.g) << 8) | ch(c.b)
     })
 }

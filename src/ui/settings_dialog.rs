@@ -399,7 +399,7 @@ mod tests {
         vcx.run_until_parked();
         vcx.update(|window, cx| {
             theme::set_accent(AccentPref::Purple, window, cx);
-            let want: gpui::Hsla = gpui::rgb(0x7764d8).into();
+            let want: gpui::Hsla = gpui::rgb(0x0077_64d8).into();
             assert_eq!(tokens(cx).accent, want);
             assert_eq!(Theme::global(cx).colors.primary, want);
             let saved = AppSettings::load(

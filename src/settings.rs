@@ -363,11 +363,13 @@ impl AccentPref {
         Self::Indigo,
     ];
 
+    // serde's `skip_serializing_if` passes a reference.
+    #[allow(clippy::trivially_copy_pass_by_ref)]
     pub fn is_default(&self) -> bool {
         *self == Self::default()
     }
 
-    pub fn label(self) -> &'static str {
+    pub const fn label(self) -> &'static str {
         match self {
             Self::Indigo => "Indigo",
             Self::Orange => "Orange",
@@ -384,19 +386,19 @@ impl AccentPref {
     }
 
     /// The accent as 0xRRGGBB.
-    pub fn rgb(self) -> u32 {
+    pub const fn rgb(self) -> u32 {
         match self {
-            Self::Indigo => 0x5b5bd6,
-            Self::Orange => 0xe95420,
-            Self::Bark => 0x787859,
-            Self::Gold => 0xd4a017,
-            Self::Burgundy => 0x9b1b3a,
-            Self::Viridian => 0x03875b,
-            Self::PrussianGreen => 0x308280,
-            Self::Blue => 0x0073e5,
-            Self::Purple => 0x7764d8,
-            Self::Magenta => 0xb34cb3,
-            Self::Red => 0xda3450,
+            Self::Indigo => 0x005b_5bd6,
+            Self::Orange => 0x00e9_5420,
+            Self::Bark => 0x0078_7859,
+            Self::Gold => 0x00d4_a017,
+            Self::Burgundy => 0x009b_1b3a,
+            Self::Viridian => 0x0003_875b,
+            Self::PrussianGreen => 0x0030_8280,
+            Self::Blue => 0x0000_73e5,
+            Self::Purple => 0x0077_64d8,
+            Self::Magenta => 0x00b3_4cb3,
+            Self::Red => 0x00da_3450,
         }
     }
 }
