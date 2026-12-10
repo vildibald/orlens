@@ -1,5 +1,10 @@
 # Agent instructions
 
+## Code changes
+
+- Every code change must be verified locally by running `make lint` and `make test`.
+- Both `make lint` and `make test` must pass before any commit. Do not commit if either fails; fix the problem first.
+
 ## Git commits and pull requests
 
 - Do NOT add `Co-Authored-By:` trailers, `Generated with ...` footers, or any other AI, assistant, or tool attribution to commit messages, PR titles, or PR bodies.
