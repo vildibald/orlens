@@ -3,6 +3,7 @@
 
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
 use gpui_kit::component::dialog::{DialogAction, DialogClose, DialogFooter};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::notification::Notification;
@@ -29,28 +30,47 @@ impl AppShell {
             .unwrap_or_default();
         let default_initials = initials(&context);
         let default_color = avatar_color(&context);
-        let letters = cx.new(|cx| {
-            let mut s = InputState::new(window, cx).placeholder(default_initials.clone());
-            if let Some(i) = &own.initials {
-                s.set_value(i.clone(), window, cx);
-            }
-            s
-        });
-        let hex = cx.new(|cx| {
-            let mut s = InputState::new(window, cx).placeholder(hex_of(default_color));
-            if let Some(c) = &own.color {
-                s.set_value(c.clone(), window, cx);
-            }
-            s
-        });
-        // The preview and the Save button follow what is typed.
-        let subs = [&letters, &hex].map(|input| {
-            cx.subscribe_in(input, window, |_, _, ev: &InputEvent, window, _| {
+        let letters = field(own.initials.clone(), default_initials.clone(), window, cx);
+        let hex = field(own.color.clone(), hex_of(default_color), window, cx);
+        let start: Hsla = own
+            .color
+            .as_deref()
+            .and_then(parse_hex_color)
+            .unwrap_or(default_color)
+            .into();
+        let picker = cx.new(|cx| ColorPickerState::new(window, cx).default_value(start));
+        // The preview and the Save button follow what is typed; the picker
+        // and the colour field follow each other.
+        let picker_follows = picker.clone();
+        let hex_follows = hex.clone();
+        let subs = [
+            cx.subscribe_in(&letters, window, |_, _, ev: &InputEvent, window, _| {
                 if matches!(ev, InputEvent::Change) {
                     window.refresh();
                 }
-            })
-        });
+            }),
+            cx.subscribe_in(&hex, window, move |_, hex, ev: &InputEvent, window, cx| {
+                if !matches!(ev, InputEvent::Change) {
+                    return;
+                }
+                if let Some(c) = parse_hex_color(&hex.read(cx).value()) {
+                    picker_follows.update(cx, |p, cx| p.set_value(c, window, cx));
+                }
+                window.refresh();
+            }),
+            cx.subscribe_in(
+                &picker,
+                window,
+                move |_, _, ev: &ColorPickerEvent, window, cx| {
+                    let ColorPickerEvent::Change(Some(c)) = ev else {
+                        return;
+                    };
+                    let text = hex_of(c.to_rgb());
+                    hex_follows.update(cx, |s, cx| s.set_value(text, window, cx));
+                    window.refresh();
+                },
+            ),
+        ];
         let first = std::cell::Cell::new(true);
         window.open_dialog(cx, move |dialog, window, cx| {
             let _ = &subs;
@@ -60,10 +80,15 @@ impl AppShell {
             let typed = typed_avatar(&letters, &hex, cx);
             let valid = typed.is_some();
             let (letters, hex, context) = (letters.clone(), hex.clone(), context.clone());
+            let colors = Colors {
+                hex: &hex,
+                picker: &picker,
+                default: default_color,
+            };
             dialog
                 .title(format!("Initials and color of {context}"))
                 .w(dpx(420., window, cx))
-                .child(body(&letters, &hex, &default_initials, default_color, cx))
+                .child(body(&letters, &colors, &default_initials, cx))
                 .footer(
                     DialogFooter::new()
                         .child(
@@ -90,6 +115,22 @@ impl AppShell {
                 })
         });
     }
+}
+
+/// A text field holding `value`, showing `placeholder` when blank.
+fn field(
+    value: Option<String>,
+    placeholder: String,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<InputState> {
+    cx.new(|cx| {
+        let mut s = InputState::new(window, cx).placeholder(placeholder);
+        if let Some(v) = value {
+            s.set_value(v, window, cx);
+        }
+        s
+    })
 }
 
 /// The avatar as typed; `None` while the colour is not one.
@@ -124,16 +165,24 @@ fn hex_of(color: Rgba) -> String {
     hex_color((byte(color.r) << 16) | (byte(color.g) << 8) | byte(color.b))
 }
 
-/// Preview, initials field, colour swatches and field, and a way back to
-/// the defaults.
+/// The colour field, the picker that follows it, and the colour a blank
+/// field stands for.
+struct Colors<'a> {
+    hex: &'a Entity<InputState>,
+    picker: &'a Entity<ColorPickerState>,
+    default: Rgba,
+}
+
+/// Preview, initials field, colour swatches, field and picker, and a way
+/// back to the defaults.
 fn body(
     letters: &Entity<InputState>,
-    hex: &Entity<InputState>,
+    colors: &Colors<'_>,
     default_initials: &str,
-    default_color: Rgba,
     cx: &App,
 ) -> impl IntoElement {
     let t = tokens(cx);
+    let (hex, default_color) = (colors.hex, colors.default);
     let typed_letters = letters.read(cx).value().trim().to_owned();
     let typed_hex = hex.read(cx).value().to_string();
     let parsed = parse_hex_color(&typed_hex);
@@ -151,8 +200,10 @@ fn body(
             .text_color(t.text_muted)
             .child(text)
     };
-    let swatches = swatches(hex, color, cx);
-    let (reset_letters, reset_hex) = (letters.clone(), hex.clone());
+    let swatches = swatches(hex, colors.picker, color, cx);
+    let featured: Vec<Hsla> = AVATAR_PALETTE.iter().map(|&v| rgb(v).into()).collect();
+    let (reset_letters, reset_hex, reset_picker) =
+        (letters.clone(), hex.clone(), colors.picker.clone());
     v_flex()
         .gap_3()
         .child(
@@ -199,7 +250,13 @@ fn body(
                 .gap_2()
                 .items_center()
                 .child(label(""))
-                .child(div().flex_1().child(Input::new(hex))),
+                .child(div().flex_1().child(Input::new(hex)))
+                .child(
+                    ColorPicker::new(colors.picker)
+                        .featured_colors(featured)
+                        .anchor(Anchor::TopRight)
+                        .accessibility_label("Pick a color"),
+                ),
         )
         .when(bad_hex, |d| {
             d.child(
@@ -218,6 +275,7 @@ fn body(
                     .on_click(move |_, window, cx| {
                         reset_letters.update(cx, |s, cx| s.set_value("", window, cx));
                         reset_hex.update(cx, |s, cx| s.set_value("", window, cx));
+                        reset_picker.update(cx, |p, cx| p.set_value(default_color, window, cx));
                         window.refresh();
                     }),
             ),
@@ -225,14 +283,19 @@ fn body(
 }
 
 /// The palette's colours as round swatches, `current` ringed; a click
-/// types the colour into `hex`.
-fn swatches(hex: &Entity<InputState>, current: Rgba, cx: &App) -> impl IntoElement {
+/// types the colour into `hex` and shows it in `picker`.
+fn swatches(
+    hex: &Entity<InputState>,
+    picker: &Entity<ColorPickerState>,
+    current: Rgba,
+    cx: &App,
+) -> impl IntoElement {
     let t = tokens(cx);
     h_flex()
         .gap_1p5()
         .flex_wrap()
         .children(AVATAR_PALETTE.into_iter().enumerate().map(|(i, value)| {
-            let hex = hex.clone();
+            let (hex, picker) = (hex.clone(), picker.clone());
             div()
                 .id(("avatar-color", i))
                 .size(zpx(20.))
@@ -247,6 +310,7 @@ fn swatches(hex: &Entity<InputState>, current: Rgba, cx: &App) -> impl IntoEleme
                 .cursor_pointer()
                 .on_click(move |_, window, cx| {
                     hex.update(cx, |s, cx| s.set_value(hex_color(value), window, cx));
+                    picker.update(cx, |p, cx| p.set_value(rgb(value), window, cx));
                     window.refresh();
                 })
                 .child(div().size_full().rounded_full().bg(rgb(value)))
@@ -312,6 +376,11 @@ mod tests {
             assert_eq!(saved_tab().as_deref(), Some("lab"));
 
             AppShell::edit_context_avatar("prod-eu".into(), window, cx);
+            assert!(window.has_active_dialog(cx));
+        });
+        // The dialog, its picker included, renders.
+        vcx.run_until_parked();
+        app.update_in(&mut vcx, |_, window, cx| {
             assert!(window.has_active_dialog(cx));
             window.close_dialog(cx);
             assert_eq!(theme::avatar_look("prod-eu", cx).0, "PE");
