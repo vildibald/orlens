@@ -195,6 +195,23 @@ async fn wait_for_logins(cx: &mut TestAppContext) {
     settle(&mut vcx, 11_000).await;
 }
 
+/// Whether `node` reaches the cordoned state `on` within 60 s.
+async fn until_cordoned(
+    vcx: &mut VisualTestContext,
+    nodes: &kube::Api<Node>,
+    node: &str,
+    on: bool,
+) -> bool {
+    for _ in 0..120 {
+        let n = cluster::block_on(nodes.get(node)).unwrap();
+        if (n.spec.and_then(|s| s.unschedulable) == Some(true)) == on {
+            return true;
+        }
+        settle(vcx, 500).await;
+    }
+    false
+}
+
 #[gpui::test]
 async fn drain_node_shell_and_local_terminal(cx: &mut TestAppContext) {
     drain_and_shells(cx).await;
@@ -229,7 +246,12 @@ async fn drain_and_shells(cx: &mut TestAppContext) {
     });
     settle(&mut vcx, 500).await;
     vcx.simulate_keystrokes("enter");
-    settle(&mut vcx, 5000).await;
+    // Under the load of the whole suite the drain can take well over a few
+    // seconds; uncordoning before it cordons would leave the node cordoned.
+    assert!(
+        until_cordoned(&mut vcx, &nodes, &node, true).await,
+        "the drain never cordoned {node}"
+    );
     // The drain cordoned the node before refusing; open it again for the
     // other tests.
     app.update_in(&mut vcx, |shell, window, cx| {
@@ -237,9 +259,10 @@ async fn drain_and_shells(cx: &mut TestAppContext) {
     });
     settle(&mut vcx, 500).await;
     vcx.simulate_keystrokes("enter");
-    settle(&mut vcx, 2000).await;
-    let n = cluster::block_on(nodes.get(&node)).unwrap();
-    assert_ne!(n.spec.unwrap().unschedulable, Some(true));
+    assert!(
+        until_cordoned(&mut vcx, &nodes, &node, false).await,
+        "uncordoning left {node} cordoned"
+    );
 
     // A shell on the node, through a privileged pod.
     app.update_in(&mut vcx, |shell, window, cx| {
