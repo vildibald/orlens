@@ -776,18 +776,6 @@ fn filter_rows(shell: &AppShell, cx: &Context<AppShell>) -> Vec<AnyElement> {
             rows.extend(filter_leaves(i, f, shell, cx));
         }
     }
-    rows.push(
-        tab_button(
-            "edit-filters",
-            IconName::Settings,
-            "Edit Filters…",
-            |this, window, cx| {
-                this.open_filters_editor(filters_editor::Start::All, window, cx);
-            },
-            cx,
-        )
-        .into_any_element(),
-    );
     rows
 }
 
