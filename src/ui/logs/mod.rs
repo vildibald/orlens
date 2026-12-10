@@ -6,6 +6,7 @@
 //! rows (`uniform_list`, scrolls sideways) or wrapped rows (`list`).
 
 mod buffer;
+mod selection;
 
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -26,7 +27,8 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use self::buffer::{LogBuffer, Pushed};
+use self::buffer::{LogBuffer, LogLine, Pushed};
+use self::selection::Pos;
 use super::drag_scroll::{DragScroll, edge_speed};
 use super::resource_table::{Extra, ResourceView};
 use super::theme::{Tokens, tokens, zpx};
@@ -83,8 +85,8 @@ pub struct LogsView {
     following: bool,
     /// Wrapped rows.
     list: ListState,
-    /// Selected lines as `(anchor, head)` sequence numbers, either order.
-    selection: Option<(u64, u64)>,
+    /// The selection's `(anchor, head)` carets, either order.
+    selection: Option<(Pos, Pos)>,
     /// Scrolls while a drag-selection is held past the top or bottom edge.
     drag_scroll: DragScroll,
     /// The part of the rows' area last drawn on screen.
@@ -408,15 +410,36 @@ impl LogsView {
         cx.notify();
     }
 
-    /// Buffer indices of the selected lines that are still held.
-    fn selected(&self) -> Option<std::ops::RangeInclusive<usize>> {
+    /// The selection's ends in order, clipped to the lines still held;
+    /// None when it selects nothing.
+    fn selection_span(&self) -> Option<(Pos, Pos)> {
         let s = self.session.as_ref()?;
-        let (a, b) = self.selection?;
-        let (lo, hi) = (a.min(b), a.max(b));
+        let (lo, hi) = selection::ordered(self.selection?.0, self.selection?.1);
         let first = s.buffer.seq(0);
-        let last = first + s.buffer.len() as u64;
-        let (lo, hi) = (lo.max(first), hi.min(last.checked_sub(1)?));
-        (lo <= hi).then(|| s.buffer.index_of(lo).unwrap_or(0)..=s.buffer.index_of(hi).unwrap_or(0))
+        let last = (first + s.buffer.len() as u64).checked_sub(1)?;
+        let lo = if lo.seq < first {
+            Pos::new(first, 0)
+        } else {
+            lo
+        };
+        let hi = if hi.seq > last {
+            Pos::new(last, usize::MAX)
+        } else {
+            hi
+        };
+        (lo < hi).then_some((lo, hi))
+    }
+
+    /// Row `line`'s selectable text: its timestamp and a space when shown,
+    /// then the line; and where the line starts in it.
+    fn selectable(&self, line: &LogLine) -> (String, usize) {
+        if self.timestamps {
+            let ts = ts_label(line);
+            let offset = ts.len() + 1;
+            (format!("{ts} {}", line.text), offset)
+        } else {
+            (line.text.to_string(), 0)
+        }
     }
 
     /// Select every line still held.
@@ -426,23 +449,25 @@ impl LogsView {
         };
         if s.buffer.len() > 0 {
             let first = s.buffer.seq(0);
-            self.selection = Some((first, first + s.buffer.len() as u64 - 1));
+            let last = first + s.buffer.len() as u64 - 1;
+            self.selection = Some((Pos::new(first, 0), Pos::new(last, usize::MAX)));
             cx.notify();
         }
     }
 
-    /// Put the selected lines on the clipboard.
+    /// Put the selected text on the clipboard.
     fn copy_selection(&self, cx: &App) {
-        let (Some(s), Some(range)) = (&self.session, self.selected()) else {
+        let (Some(s), Some((lo, hi))) = (&self.session, self.selection_span()) else {
             return;
         };
-        let lines: Vec<String> = range
-            .filter_map(|ix| s.buffer.get(ix))
-            .map(|l| {
-                l.ts.filter(|_| self.timestamps).map_or_else(
-                    || l.text.to_string(),
-                    |ts| format!("{} {}", ts.strftime("%Y-%m-%dT%H:%M:%S%.3fZ"), l.text),
-                )
+        let lines: Vec<String> = (lo.seq..=hi.seq)
+            .filter_map(|seq| s.buffer.get(s.buffer.index_of(seq)?))
+            .zip(lo.seq..)
+            .map(|(line, seq)| {
+                let (text, _) = self.selectable(line);
+                let r = selection::row_span(lo, hi, seq, text.len()).unwrap_or_default();
+                let start = selection::floor_boundary(&text, r.start);
+                text[start..selection::floor_boundary(&text, r.end).max(start)].to_owned()
             })
             .collect();
         cx.write_to_clipboard(ClipboardItem::new_string(lines.join("\n")));
@@ -620,6 +645,8 @@ impl LogsView {
                     .checked(self.timestamps)
                     .on_click(cx.listener(|this, on: &bool, _, cx| {
                         this.timestamps = *on;
+                        // Carets count the timestamp in.
+                        this.selection = None;
                         cx.notify();
                     })),
             )
@@ -695,7 +722,6 @@ impl LogsView {
         };
         let seq = s.buffer.seq(ix);
         let active = s.active == Some(seq);
-        let selected = self.selected().is_some_and(|r| r.contains(&ix));
         let hl = HighlightStyle {
             background_color: Some(if active {
                 t.warning.opacity(0.6)
@@ -704,9 +730,44 @@ impl LogsView {
             }),
             ..HighlightStyle::default()
         };
-        let ranges = s.buffer.query().ranges(&line.text);
-        let text =
-            StyledText::new(line.text.clone()).with_highlights(ranges.into_iter().map(|r| (r, hl)));
+        let sel_style = HighlightStyle {
+            background_color: Some(t.accent.opacity(0.45)),
+            ..HighlightStyle::default()
+        };
+        let ts = self.timestamps.then(|| ts_label(line));
+        let offset = ts.as_ref().map_or(0, |ts| ts.len() + 1);
+        let full_len = offset + line.text.len();
+        let span = self
+            .selection_span()
+            .and_then(|(lo, hi)| selection::row_span(lo, hi, seq, full_len));
+        let part =
+            |start: usize, len: usize| span.as_ref().and_then(|r| selection::clip(r, start, len));
+        let search = s
+            .buffer
+            .query()
+            .ranges(&line.text)
+            .into_iter()
+            .map(|r| (r, hl))
+            .collect();
+        let text = StyledText::new(line.text.clone()).with_highlights(selection::overlay(
+            search,
+            part(offset, line.text.len()),
+            sel_style,
+        ));
+        let ts = ts.map(|ts| {
+            let sel = part(0, ts.len());
+            StyledText::new(ts).with_highlights(selection::overlay(Vec::new(), sel, sel_style))
+        });
+        // Turns a pointer position into a caret in the row's selectable text.
+        let (text_layout, ts_layout) = (
+            text.layout().clone(),
+            ts.as_ref().map(|t| t.layout().clone()),
+        );
+        let caret = move |p: Point<Pixels>| match &ts_layout {
+            Some(tl) if p.x < text_layout.bounds().left() => selection::hit(tl, p),
+            _ => offset + selection::hit(&text_layout, p),
+        };
+        let caret_move = caret.clone();
         h_flex()
             .id(("log-row", ix))
             .items_start()
@@ -714,40 +775,28 @@ impl LogsView {
             .gap_3()
             .when(!self.wrap, |r| r.h(zpx(ROW_H)).whitespace_nowrap())
             .when(active, |r| r.bg(t.island_bg_hover))
-            .when(selected, |r| r.bg(t.accent_bg))
             .cursor(CursorStyle::IBeam)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                     this.focus.focus(window, cx);
-                    let anchor = match this.selection {
-                        Some((a, _)) if ev.modifiers.shift => a,
-                        _ => seq,
-                    };
-                    this.selection = Some((anchor, seq));
-                    this.drag_scroll.begin();
-                    cx.notify();
+                    this.press(seq, caret(ev.position), ev, cx);
                 }),
             )
             .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
                 if ev.pressed_button == Some(MouseButton::Left)
+                    && this.drag_scroll.is_held()
                     && let Some((a, h)) = this.selection
-                    && h != seq
                 {
-                    this.selection = Some((a, seq));
-                    cx.notify();
+                    let head = Pos::new(seq, caret_move(ev.position));
+                    if h != head {
+                        this.selection = Some((a, head));
+                        cx.notify();
+                    }
                 }
             }))
-            .when(self.timestamps, |r| {
-                r.child(
-                    div()
-                        .flex_shrink_0()
-                        .text_color(t.text_muted)
-                        .child(line.ts.map_or_else(
-                            || " ".repeat(24),
-                            |ts| ts.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
-                        )),
-                )
+            .when_some(ts, |r, ts| {
+                r.child(div().flex_shrink_0().text_color(t.text_muted).child(ts))
             })
             .child(if self.wrap {
                 div().flex_1().min_w_0().child(text)
@@ -755,6 +804,31 @@ impl LogsView {
                 div().flex_shrink_0().child(text)
             })
             .into_any_element()
+    }
+
+    /// A left press at caret `col` of row `seq`: a click places the caret
+    /// (Shift extends the selection to it), a double-click selects the word
+    /// and a triple-click the row.
+    fn press(&mut self, seq: u64, col: usize, ev: &MouseDownEvent, cx: &mut Context<Self>) {
+        let at = Pos::new(seq, col);
+        let row = || {
+            let s = self.session.as_ref()?;
+            let line = s.buffer.get(s.buffer.index_of(seq)?)?;
+            Some(self.selectable(line).0)
+        };
+        self.selection = match ev.click_count {
+            2 => row().map(|text| {
+                let w = selection::word_at(&text, col);
+                (Pos::new(seq, w.start), Pos::new(seq, w.end))
+            }),
+            n if n >= 3 => Some((Pos::new(seq, 0), Pos::new(seq, usize::MAX))),
+            _ => match self.selection {
+                Some((a, _)) if ev.modifiers.shift => Some((a, at)),
+                _ => Some((at, at)),
+            },
+        };
+        self.drag_scroll.begin();
+        cx.notify();
     }
 
     /// Records where the rows are drawn and, while a selection is dragged,
@@ -878,7 +952,10 @@ impl LogsView {
             self.set_following(false);
         }
         if let (Some(s), Some((anchor, _))) = (&self.session, self.selection) {
-            self.selection = Some((anchor, s.buffer.seq(edge)));
+            // Past the top edge the row is taken from its start, past the
+            // bottom to its end.
+            let col = if speed < 0 { 0 } else { usize::MAX };
+            self.selection = Some((anchor, Pos::new(s.buffer.seq(edge), col)));
         }
         cx.notify();
         moved
@@ -929,7 +1006,7 @@ impl LogsView {
                 .into_any_element()
         };
         let view = cx.entity().downgrade();
-        let has_selection = self.selected().is_some();
+        let has_selection = self.selection_span().is_some();
         div()
             .id("log-body")
             .track_focus(&self.focus)
@@ -1149,6 +1226,14 @@ fn status(t: &Tokens, s: &Status) -> Div {
         .child(text)
 }
 
+/// Line `line`'s timestamp as shown, or blanks as wide when it has none.
+fn ts_label(line: &LogLine) -> String {
+    line.ts.map_or_else(
+        || " ".repeat(24),
+        |ts| ts.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
+    )
+}
+
 fn centered(t: &Tokens, msg: SharedString, color: Hsla) -> AnyElement {
     v_flex()
         .flex_1()
@@ -1224,6 +1309,121 @@ mod tests {
     #[gpui::test]
     async fn log_tab_follows_wraps_searches_and_clears(cx: &mut gpui::TestAppContext) {
         use_the_log_tab(cx).await;
+    }
+
+    #[gpui::test]
+    fn drags_and_clicks_select_characters(cx: &mut gpui::TestAppContext) {
+        use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, point, px};
+
+        use crate::backend::ClientPool;
+        use crate::backend::logs::RawLine;
+        use crate::ui::testutil;
+
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            testutil::init(cx, ClientPool::default(), testutil::settings_dir("logsel"));
+        });
+        let (window, view) = cx.update(|cx| {
+            gpui_kit::open_window(
+                gpui::WindowOptions {
+                    window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds::centered(
+                        None,
+                        gpui::size(px(900.), px(400.)),
+                        cx,
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| gpui::AppContext::new(cx, |cx| super::LogsView::new(window, cx)),
+            )
+            .expect("open log window")
+        });
+        let mut vcx = gpui::VisualTestContext::from_window(window, cx);
+        view.update(&mut vcx, |v, cx| {
+            let mut buffer = super::LogBuffer::new(100, 1 << 20);
+            buffer.push(
+                ["alpha beta gamma", "second line here"]
+                    .map(|t| RawLine {
+                        ts: None,
+                        text: t.into(),
+                    })
+                    .into(),
+            );
+            v.session = Some(super::LogSession {
+                target: crate::backend::logs::LogTarget {
+                    context: String::new(),
+                    namespace: String::new(),
+                    pod: String::new(),
+                    container: None,
+                },
+                containers: Vec::new(),
+                previous: false,
+                buffer,
+                status: super::Status::Ended,
+                active: None,
+                backoff: super::MIN_BACKOFF,
+                downloading: false,
+                stream: gpui::Task::ready(()),
+                guard: None,
+                reconnect: gpui::Task::ready(()),
+                download_task: gpui::Task::ready(()),
+            });
+            v.reset_view();
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        let vp = view.read_with(&vcx, |v, _| v.viewport.get());
+        let row_y = |row: f32| vp.top() + px(super::ROW_H) * (row + 0.5);
+        let copied = |vcx: &mut gpui::VisualTestContext| {
+            view.update(vcx, |v, cx| v.copy_selection(cx));
+            vcx.read_from_clipboard()
+                .and_then(|c| c.text())
+                .unwrap_or_default()
+        };
+        let press = |vcx: &mut gpui::VisualTestContext, x, row, clicks| {
+            let position = point(x, row_y(row));
+            vcx.simulate_event(MouseDownEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers: Modifiers::none(),
+                click_count: clicks,
+                first_mouse: false,
+            });
+            vcx.simulate_event(MouseUpEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers: Modifiers::none(),
+                click_count: clicks,
+            });
+        };
+
+        // From the row's left edge into the middle of the next row.
+        let left = vp.left() + px(2.);
+        let mid = vp.left() + px(60.);
+        vcx.simulate_mouse_down(point(left, row_y(0.)), MouseButton::Left, Modifiers::none());
+        vcx.simulate_mouse_move(
+            point(mid, row_y(1.)),
+            Some(MouseButton::Left),
+            Modifiers::none(),
+        );
+        vcx.simulate_mouse_up(point(mid, row_y(1.)), MouseButton::Left, Modifiers::none());
+        let text = copied(&mut vcx);
+        let (first, second) = text.split_once('\n').expect("two lines");
+        assert_eq!(first, "alpha beta gamma");
+        assert!(
+            !second.is_empty() && "second line here".starts_with(second) && second.len() < 16,
+            "partial second line: {second:?}"
+        );
+
+        // A click alone selects nothing.
+        press(&mut vcx, mid, 0., 1);
+        assert_eq!(view.read_with(&vcx, |v, _| v.selection_span()), None);
+
+        // A double-click selects the word under it, a triple-click the row.
+        press(&mut vcx, vp.left() + px(20.), 0., 2);
+        assert_eq!(copied(&mut vcx), "alpha");
+        press(&mut vcx, mid, 1., 3);
+        assert_eq!(copied(&mut vcx), "second line here");
     }
 
     #[gpui::test]
@@ -1310,7 +1510,10 @@ mod tests {
         let down = offset(&mut vcx);
         let (_, h) = head(&mut vcx).expect("selection");
         assert!(down < px(0.), "did not scroll down; vp {vp:?}");
-        assert!(h > anchor + 5, "selection {anchor}..{h} did not follow");
+        assert!(
+            h.seq > anchor.seq + 5,
+            "selection {anchor:?}..{h:?} did not follow"
+        );
 
         // Above the view: scrolls back up.
         vcx.simulate_mouse_move(
@@ -1360,8 +1563,8 @@ mod tests {
         let (_, h) = head(&mut vcx).expect("selection");
         assert!(top(&mut vcx) > 0, "wrapped: did not scroll down");
         assert!(
-            h > anchor + 5,
-            "wrapped: selection {anchor}..{h} did not follow"
+            h.seq > anchor.seq + 5,
+            "wrapped: selection {anchor:?}..{h:?} did not follow"
         );
         vcx.simulate_mouse_move(
             point(x, vp.top() - px(5.)),
