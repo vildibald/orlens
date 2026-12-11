@@ -11,6 +11,7 @@ use std::sync::OnceLock;
 use anyhow::{Context as _, Result};
 use kube::config::{ExecConfig, Kubeconfig, KubeconfigError};
 
+use super::path_pattern;
 use super::trust::{self, Gates, Origin, SourceRef};
 
 /// What the UI needs to know about one kubeconfig context.
@@ -41,7 +42,9 @@ pub struct TabSource {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TabSourceKind {
-    /// Every kubeconfig file directly inside a folder.
+    /// Every kubeconfig file directly inside a folder; or, for a path with
+    /// wildcards or regexes (see [`path_pattern`]), every file it matches
+    /// and every kubeconfig file directly inside each folder it matches.
     Folder(PathBuf),
     /// A kubeconfig fetched for one item of the tab's list. Its names are
     /// scoped to the item (see [`scope_kubeconfig`]) so that items' users
@@ -52,6 +55,9 @@ pub enum TabSourceKind {
 impl TabSource {
     fn describe(&self) -> String {
         match &self.kind {
+            TabSourceKind::Folder(p) if is_tab_pattern(p) => {
+                format!("tab {}: paths {}", self.tab, p.display())
+            }
             TabSourceKind::Folder(p) => format!("tab {}: folder {}", self.tab, p.display()),
             TabSourceKind::Fetched { item, path } => {
                 format!("tab {}: {item} ({})", self.tab, path.display())
@@ -292,10 +298,21 @@ fn read_parts(src: &Source) -> Result<(Kubeconfig, Parts)> {
     Ok((kc, parts))
 }
 
-/// Read one tab source: a folder as [`Source::Folder`] does, or a fetched
-/// kubeconfig with its names scoped to its item.
+/// Whether a folder tab's `path` is a pattern to resolve: it has
+/// wildcards or regexes, and does not name an existing folder or file (so
+/// that a folder named `kube[old]` still loads as one).
+fn is_tab_pattern(path: &Path) -> bool {
+    path_pattern::is_pattern(path) && !path.exists()
+}
+
+/// Read one tab source: a folder as [`Source::Folder`] does (or each path a
+/// pattern matches, see [`read_pattern_parts`]), or a fetched kubeconfig
+/// with its names scoped to its item.
 fn read_tab_parts(t: &TabSource) -> Result<(Kubeconfig, Parts)> {
     match &t.kind {
+        TabSourceKind::Folder(pattern) if is_tab_pattern(pattern) => {
+            read_pattern_parts(pattern).with_context(|| t.describe())
+        }
         TabSourceKind::Folder(dir) => read_parts(&Source::Folder(dir.clone())),
         TabSourceKind::Fetched { item, path } => {
             let kc = Kubeconfig::read_from(path)
@@ -309,6 +326,55 @@ fn read_tab_parts(t: &TabSource) -> Result<(Kubeconfig, Parts)> {
             Ok((kc.clone(), vec![(kc, origin)]))
         }
     }
+}
+
+/// Merge the kubeconfigs `pattern` matches, in path order: each matched
+/// file, and every kubeconfig file directly inside each matched folder
+/// (as [`Source::Folder`] reads it). Files that are not kubeconfigs, hold
+/// no contexts, or do not merge are skipped.
+///
+/// # Errors
+/// [`EmptyFolder`] if nothing with contexts matches; else if a `re:`
+/// component of `pattern` is not a valid regex.
+fn read_pattern_parts(pattern: &Path) -> Result<(Kubeconfig, Parts)> {
+    let mut merged: Option<Kubeconfig> = None;
+    let mut parts = Parts::new();
+    for path in path_pattern::resolve(pattern)? {
+        let found: Parts = if path.is_dir() {
+            let Ok((_, files)) = read_folder_parts(&path) else {
+                continue;
+            };
+            files
+                .into_iter()
+                .map(|(file, kc)| {
+                    let source = SourceRef::Folder(path.clone());
+                    (kc, Origin::File { file, source })
+                })
+                .collect()
+        } else {
+            match Kubeconfig::read_from(&path) {
+                Ok(kc) if !kc.contexts.is_empty() => {
+                    let source = SourceRef::File(path.clone());
+                    vec![(kc, Origin::File { file: path, source })]
+                }
+                _ => continue,
+            }
+        };
+        for (kc, origin) in found {
+            let next = match &merged {
+                None => kc.clone(),
+                Some(m) => match m.clone().merge(kc.clone()) {
+                    Ok(n) => n,
+                    Err(_) => continue,
+                },
+            };
+            merged = Some(next);
+            parts.push((kc, origin));
+        }
+    }
+    merged
+        .map(|kc| (kc, parts))
+        .ok_or_else(|| EmptyFolder.into())
 }
 
 /// Rename the contexts of tab `tab`'s `kc` (and its `parts`) that `raw`
@@ -1447,5 +1513,74 @@ contexts:
             .collect();
         assert_eq!(names, [("b", None), ("local/b", Some("local"))]);
         assert_eq!(clash.warnings, Vec::<String>::new());
+    }
+
+    #[test]
+    fn pattern_tabs_load_every_match() {
+        let dir = tmp_dir("pattern-tab");
+        let write = |rel: &str, yaml: &str| {
+            let p = dir.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, yaml).unwrap();
+        };
+        write("reg-eu/oidc-a.yaml", A);
+        write("reg-eu/static.yaml", &B.replace("name: b", "name: static"));
+        write("reg-us/oidc-b.yaml", B);
+        write("reg-us/oidc-notes.txt", "not a kubeconfig");
+        write("other/oidc-o.yaml", OIDC);
+        let tab = |pattern: &str| TabSource {
+            tab: "regs".into(),
+            kind: TabSourceKind::Folder(dir.join(pattern)),
+        };
+        let names = |loaded: &LoadedKubeconfig| {
+            loaded
+                .contexts
+                .iter()
+                .map(|c| (c.name.clone(), c.tab.as_ref().map(|t| t.file.clone())))
+                .collect::<Vec<_>>()
+        };
+
+        let loaded = assemble(
+            Err(KubeconfigError::FindPath),
+            &[],
+            &[tab("reg-*/oidc-*")],
+            None,
+        );
+        assert_eq!(
+            names(&loaded),
+            [
+                ("a".to_owned(), Some(dir.join("reg-eu/oidc-a.yaml"))),
+                ("b".to_owned(), Some(dir.join("reg-us/oidc-b.yaml"))),
+            ]
+        );
+        assert_eq!(loaded.warnings, Vec::<String>::new());
+
+        // A matched folder loads every kubeconfig directly in it.
+        let loaded = assemble(
+            Err(KubeconfigError::FindPath),
+            &[],
+            &[tab("re:reg-(eu|xx)")],
+            None,
+        );
+        let got: Vec<_> = loaded.contexts.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(got, ["a", "static"]);
+
+        // Nothing matching adds nothing, quietly; a bad regex is a warning.
+        let loaded = assemble(
+            Err(KubeconfigError::FindPath),
+            &[],
+            &[tab("nope-*/*")],
+            None,
+        );
+        assert_eq!(loaded.contexts, []);
+        assert_eq!(loaded.warnings, Vec::<String>::new());
+        let loaded = assemble(
+            Err(KubeconfigError::FindPath),
+            &[],
+            &[tab("re:reg-(")],
+            None,
+        );
+        assert_eq!(loaded.warnings.len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

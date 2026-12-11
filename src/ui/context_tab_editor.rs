@@ -1,5 +1,6 @@
 //! The dialog adding or editing a tab of the contexts window: its name,
-//! where its contexts come from (a folder, or a list and a fetch command),
+//! where its contexts come from (a folder or a path pattern, or a list and
+//! a fetch command),
 //! and the node shell its contexts start by default.
 
 use gpui_kit::assets::IconName;
@@ -20,7 +21,7 @@ use super::clusters::KUBECONFIGS_TAB;
 use super::node_shells;
 use super::theme::{dpx, tokens, zpx};
 use crate::app::AppShell;
-use crate::backend::context_tabs;
+use crate::backend::{context_tabs, path_pattern};
 use crate::settings::{AppSettings, ContextTab, Secret, TabCommand};
 
 /// "Use the global default" in the node-shell dropdown.
@@ -76,7 +77,11 @@ impl ContextTabEditor {
             input
         };
         let name = input(Some(&tab.name), "Tab name", cx);
-        let folder = input(tab.folder.as_deref(), "~/path/to/kubeconfigs", cx);
+        let folder = input(
+            tab.folder.as_deref(),
+            "~/path/to/kubeconfigs or ~/kubeconfigs/reg-*/oidc-*",
+            cx,
+        );
         let list = input(tab.list_command.as_deref(), "my-tool list {tab}", cx);
         let fetch = input(tab.fetch_command.as_deref(), "my-tool fetch {name}", cx);
         let list_password = input(tab.password(TabCommand::List), "Asked for when needed", cx);
@@ -149,8 +154,15 @@ impl ContextTabEditor {
             if let Err(e) = context_tabs::validate(list, fetch) {
                 return Some(format!("{e:#}."));
             }
-        } else if tab.folder.as_deref().is_none_or(str::is_empty) {
-            return Some("A folder tab needs a folder.".into());
+        } else {
+            match tab.folder.as_deref() {
+                None | Some("") => return Some("A folder tab needs a folder.".into()),
+                Some(f) => {
+                    if let Err(e) = path_pattern::validate(f) {
+                        return Some(format!("{e:#}."));
+                    }
+                }
+            }
         }
         None
     }
@@ -284,15 +296,20 @@ fn apply(
 /// A "?" icon whose tooltip explains the tab commands.
 fn command_help(cx: &App) -> impl IntoElement {
     use std::fmt::Write as _;
-    let t = tokens(cx);
     let mut text = String::from("Placeholders:\n");
     for (name, about) in context_tabs::PLACEHOLDERS {
         let _ = writeln!(text, "{{{name}}}  {about}");
     }
     text.push('\n');
     text.push_str(context_tabs::CONTRACT);
+    help_icon("context-tab-help", text, cx)
+}
+
+/// A question mark showing `text` when hovered.
+fn help_icon(id: &'static str, text: String, cx: &App) -> impl IntoElement {
+    let t = tokens(cx);
     div()
-        .id("context-tab-help")
+        .id(id)
         .child(
             Icon::new(IconName::CircleQuestionMark)
                 .size(zpx(14.))
@@ -351,7 +368,16 @@ impl Render for ContextTabEditor {
             .child(field(text("Contexts from"), kind.into_any_element()))
             .when(!self.command, |d| {
                 d.child(field(
-                    text("Folder"),
+                    h_flex()
+                        .gap_1()
+                        .items_center()
+                        .child("Folder")
+                        .child(help_icon(
+                            "context-tab-folder-help",
+                            path_pattern::HELP.to_owned(),
+                            cx,
+                        ))
+                        .into_any_element(),
                     h_flex()
                         .gap_2()
                         .child(
@@ -514,5 +540,15 @@ mod tests {
             ..folder
         };
         assert_eq!(ContextTabEditor::problem(&folder, &others), None);
+        let pattern = ContextTab {
+            folder: Some("~/kube/reg-*/oidc-*".into()),
+            ..folder.clone()
+        };
+        assert_eq!(ContextTabEditor::problem(&pattern, &others), None);
+        let bad = ContextTab {
+            folder: Some("~/kube/re:reg-(".into()),
+            ..folder
+        };
+        assert!(ContextTabEditor::problem(&bad, &others).is_some());
     }
 }

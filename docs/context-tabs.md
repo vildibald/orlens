@@ -22,7 +22,29 @@ node_shell = "ssh"
 [[context_tabs]]
 name = "lab"
 folder = "~/lab/kubeconfigs"
+
+[[context_tabs]]
+name = "regions"
+folder = "~/kubeconfigs/reg-*/oidc-*"
 ```
+
+## Folder paths with wildcards and regexes
+
+A folder tab's **folder** can also be a path pattern. Each matching file is loaded, and each matching folder loads every kubeconfig directly in it. For example, `~/kubeconfigs/reg-*/oidc-*` loads every `oidc-*` kubeconfig in every `reg-*` folder.
+
+Each path component is matched on its own:
+
+| Pattern | Matches |
+|---|---|
+| `*` | any characters (or none) |
+| `?` | one character |
+| `[abc]`, `[a-z]`, `[!abc]` | one character of the set, or not of it |
+| `{eu,us}` | either alternative (they can be nested) |
+| `**` (a whole component) | any number of folders, none included |
+| `re:<regex>` (a whole component) | names the whole regex matches, e.g. `re:reg-(eu\|us)-\d+` |
+| `\*` | a literal `*` (works for any character) |
+
+Like a shell, wildcards skip names starting with `.` unless the component starts with `.` too. A `re:` regex can match them. `**` doesn't go into hidden folders or follow symlinked folders, and it stops 16 levels down. Files that aren't kubeconfigs are skipped. If a path with wildcard characters names an existing folder, it is loaded as that folder.
 
 The node shell's `{kubeconfig_source}` and `{kubeconfig_dir}` point at the fetched file, so a tool's files kept next to its kubeconfigs (such as an SSH config) can be used.
 
