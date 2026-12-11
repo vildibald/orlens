@@ -66,6 +66,59 @@ impl AppShell {
         cx.notify();
     }
 
+    /// Apply `change` to the hotbar settings, saving them; a failed save is
+    /// reported.
+    pub fn edit_hotbars(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut Settings),
+    ) {
+        if let Err(e) = AppSettings::edit_hotbars(cx, change) {
+            window.push_notification(
+                Notification::error(format!("{e:#}")).title("Hotbars not saved"),
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    /// Add `context` to the selected custom hotbar, or remove it; with the
+    /// default hotbar selected, say how to pick one.
+    pub fn toggle_in_hotbar(context: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(name) = AppSettings::get(cx).active_hotbar.clone() else {
+            window.push_notification(
+                Notification::info("Select a custom hotbar in the hotbar's switcher first."),
+                cx,
+            );
+            return;
+        };
+        let on = !AppSettings::get(cx).in_hotbar(&name, context);
+        Self::edit_hotbars(window, cx, |s| {
+            s.set_in_hotbar(&name, context, on);
+        });
+    }
+
+    /// Show custom hotbar `name`, or the default hotbar for `None`.
+    pub fn select_hotbar(name: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        Self::edit_hotbars(window, cx, |s| s.active_hotbar = name);
+    }
+
+    /// Move `context` to the slot of `target` in the hotbar shown: the
+    /// selected custom hotbar, or else the default one.
+    pub fn move_in_shown_hotbar(
+        context: &str,
+        target: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match AppSettings::get(cx).active_hotbar.clone() {
+            Some(h) => Self::edit_hotbars(window, cx, |s| {
+                s.move_in_hotbar(&h, context, target);
+            }),
+            None => Self::move_pinned(context, target, window, cx),
+        }
+    }
+
     /// Move pinned `context` to the hotbar slot of `target`.
     pub fn move_pinned(context: &str, target: &str, window: &mut Window, cx: &mut Context<Self>) {
         if let Err(e) = AppSettings::move_pinned(cx, context, target) {

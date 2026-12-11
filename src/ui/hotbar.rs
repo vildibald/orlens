@@ -172,7 +172,7 @@ fn avatar(i: usize, c: &ContextInfo, shell: &AppShell, cx: &Context<AppShell>) -
         .on_drag(dragged, |d, _, _, cx| cx.new(|_| d.clone()))
         .drag_over::<DraggedContext>(move |d, _, _, _| d.border_t_2().border_color(t_accent))
         .on_drop(cx.listener(move |_, d: &DraggedContext, window, cx| {
-            AppShell::move_pinned(&d.name, &drop_target, window, cx);
+            AppShell::move_in_shown_hotbar(&d.name, &drop_target, window, cx);
         }))
         .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
         .on_click(cx.listener(move |this, _, window, cx| {
@@ -183,6 +183,28 @@ fn avatar(i: usize, c: &ContextInfo, shell: &AppShell, cx: &Context<AppShell>) -
 
 /// Pin and read-only toggles, disconnect and delete for `context`, shared
 /// by the hotbar and the contexts list.
+/// "Add to <hotbar>" when a custom hotbar is selected.
+fn custom_hotbar_item(
+    menu: PopupMenu,
+    shell: &WeakEntity<AppShell>,
+    context: &str,
+    cx: &App,
+) -> PopupMenu {
+    let settings = AppSettings::get(cx);
+    let Some(h) = settings.active_custom_hotbar() else {
+        return menu;
+    };
+    let (weak, name) = (shell.clone(), context.to_owned());
+    menu.item(
+        PopupMenuItem::new(format!("Add to {}", h.name))
+            .checked(settings.in_hotbar(&h.name, context))
+            .on_click(move |_, window, cx| {
+                weak.update(cx, |_, cx| AppShell::toggle_in_hotbar(&name, window, cx))
+                    .ok();
+            }),
+    )
+}
+
 pub fn context_menu_items(
     menu: PopupMenu,
     shell: &WeakEntity<AppShell>,
@@ -200,6 +222,7 @@ pub fn context_menu_items(
                     .ok();
             }),
     );
+    let menu = custom_hotbar_item(menu, shell, context, cx);
     let (weak, name) = (shell.clone(), context.to_owned());
     let menu = menu.item(PopupMenuItem::new("Edit initials and color…").on_click(
         move |_, window, cx| {
@@ -391,15 +414,26 @@ pub fn render(shell: &AppShell, cx: &Context<AppShell>) -> Div {
     let avatars = match &shell.contexts {
         Contexts::Loading => avatars.child(status_avatar("…", "Loading kubeconfig…".into(), cx)),
         Contexts::Error(e) => avatars.child(status_avatar("!", e.clone().into(), cx)),
-        Contexts::Loaded(list) => avatars.children(
-            pinned(
-                list,
-                &AppSettings::get(cx).pinned_contexts,
-                selected_tab(AppSettings::get(cx)).map(|t| t.name.as_str()),
+        Contexts::Loaded(list) => {
+            let settings = AppSettings::get(cx);
+            let shown: Vec<&ContextInfo> = settings.active_custom_hotbar().map_or_else(
+                || {
+                    pinned(
+                        list,
+                        &settings.pinned_contexts,
+                        selected_tab(settings).map(|t| t.name.as_str()),
+                    )
+                    .collect()
+                },
+                |h| in_hotbar(list, &h.contexts).collect(),
+            );
+            avatars.children(
+                shown
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, c)| avatar(i, c, shell, cx)),
             )
-            .enumerate()
-            .map(|(i, c)| avatar(i, c, shell, cx)),
-        ),
+        }
     };
     let t = tokens(cx);
 
@@ -408,9 +442,7 @@ pub fn render(shell: &AppShell, cx: &Context<AppShell>) -> Div {
         .py_2()
         .gap_2()
         .child(clusters_button(shell, cx))
-        .when(!AppSettings::get(cx).context_tabs.is_empty(), |d| {
-            d.child(tab_switcher(cx))
-        })
+        .child(tab_switcher(cx))
         .child(div().flex_shrink_0().w(px(24.)).h(px(1.)).bg(t.separator))
         .child(avatars)
         .child(add_button(cx))
@@ -463,17 +495,41 @@ fn pinned<'a>(
         .filter(move |c| c.tab.as_ref().map(|o| o.tab.as_str()) == tab)
 }
 
-/// Below "All contexts": which tab's pins the hotbar shows (also the
-/// contexts window's tab), with a menu to switch.
+/// The contexts of a custom hotbar that exist in `list`, in hotbar order.
+fn in_hotbar<'a>(
+    list: &'a [ContextInfo],
+    contexts: &'a [String],
+) -> impl Iterator<Item = &'a ContextInfo> {
+    contexts
+        .iter()
+        .filter_map(move |p| list.iter().find(|c| &c.name == p))
+}
+
+/// Below "All contexts": which hotbar the column shows (the default one
+/// with the pins of the selected tab, or a custom one), with a menu to
+/// switch, to manage custom hotbars and to pick the tab.
 fn tab_switcher(cx: &Context<AppShell>) -> impl IntoElement {
     let t = tokens(cx);
     let settings = AppSettings::get(cx);
     let current = selected_tab(settings).map(|t| t.name.clone());
-    let shown = current.as_deref().unwrap_or(KUBECONFIGS_TAB);
-    let label: SharedString = tab_label(shown).into();
-    let tip: SharedString = format!("Hotbar shows the {shown} tab").into();
+    let tab_name = current.as_deref().unwrap_or(KUBECONFIGS_TAB);
+    let active = settings.active_custom_hotbar().map(|h| h.name.clone());
+    let (label, tip): (SharedString, SharedString) = active.as_ref().map_or_else(
+        || {
+            (
+                tab_label(tab_name).into(),
+                format!("Hotbar shows the {tab_name} tab").into(),
+            )
+        },
+        |h| (tab_label(h).into(), format!("Hotbar: {h}").into()),
+    );
     let mut names: Vec<Option<String>> = vec![None];
     names.extend(settings.context_tabs.iter().map(|t| Some(t.name.clone())));
+    let hotbars: Vec<String> = settings
+        .custom_hotbars
+        .iter()
+        .map(|h| h.name.clone())
+        .collect();
     let shell = cx.entity();
     Button::new("hotbar-tab")
         .ghost()
@@ -481,25 +537,74 @@ fn tab_switcher(cx: &Context<AppShell>) -> impl IntoElement {
         .size(px(32.))
         .rounded(px(8.))
         .border_1()
-        .border_color(t.separator)
+        .border_color(if active.is_some() {
+            t.silver
+        } else {
+            t.separator
+        })
         .text_size(zpx(11.))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(t.text_muted)
+        .text_color(if active.is_some() {
+            t.silver
+        } else {
+            t.text_muted
+        })
         .label(label)
         .tooltip(tip)
         .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, window, _| {
-            menu = menu.label("Hotbar tab");
-            for name in &names {
-                let label: SharedString =
-                    name.as_deref().unwrap_or(KUBECONFIGS_TAB).to_owned().into();
-                let pick = name.clone();
+            menu = menu.label("Hotbar");
+            for custom in std::iter::once(None).chain(hotbars.iter().map(Some)) {
+                let label: SharedString = custom
+                    .map_or("Default (by tab)", String::as_str)
+                    .to_owned()
+                    .into();
+                let pick = custom.cloned();
                 menu = menu.item(
                     PopupMenuItem::new(label)
-                        .checked(*name == current)
-                        .on_click(window.listener_for(&shell, move |this, _, window, cx| {
-                            this.select_context_tab(pick.clone(), window, cx);
+                        .checked(custom == active.as_ref())
+                        .on_click(window.listener_for(&shell, move |_, _, window, cx| {
+                            AppShell::select_hotbar(pick.clone(), window, cx);
                         })),
                 );
+            }
+            menu = menu.item(
+                PopupMenuItem::new("New hotbar…").on_click(window.listener_for(
+                    &shell,
+                    |_, _, window, cx| {
+                        AppShell::ask_hotbar_name(None, window, cx);
+                    },
+                )),
+            );
+            if let Some(h) = active.clone() {
+                let old = h.clone();
+                menu = menu.item(PopupMenuItem::new("Rename hotbar…").on_click(
+                    window.listener_for(&shell, move |_, _, window, cx| {
+                        AppShell::ask_hotbar_name(Some(old.clone()), window, cx);
+                    }),
+                ));
+                menu = menu.item(PopupMenuItem::new("Delete hotbar").on_click(
+                    window.listener_for(&shell, move |_, _, window, cx| {
+                        AppShell::edit_hotbars(window, cx, |s| {
+                            s.delete_hotbar(&h);
+                        });
+                    }),
+                ));
+            }
+            if names.len() > 1 {
+                menu = menu.separator().label("Hotbar tab");
+                for name in &names {
+                    let label: SharedString =
+                        name.as_deref().unwrap_or(KUBECONFIGS_TAB).to_owned().into();
+                    let pick = name.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(label)
+                            .checked(active.is_none() && *name == current)
+                            .on_click(window.listener_for(&shell, move |this, _, window, cx| {
+                                AppShell::select_hotbar(None, window, cx);
+                                this.select_context_tab(pick.clone(), window, cx);
+                            })),
+                    );
+                }
             }
             menu
         })
@@ -520,7 +625,7 @@ fn tab_label(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{ContextInfo, pinned, tab_label};
+    use super::{ContextInfo, in_hotbar, pinned, tab_label};
     use crate::backend::kubeconfig::TabOrigin;
 
     fn ctx(name: &str) -> ContextInfo {
@@ -555,6 +660,16 @@ mod tests {
         assert_eq!(names(None), ["a", "b"]);
         assert_eq!(names(Some("lab")), ["lab-1"]);
         assert_eq!(names(Some("other")), Vec::<String>::new());
+    }
+
+    #[test]
+    fn custom_hotbar_keeps_its_order_whatever_the_tab() {
+        let list = [ctx("a"), ctx("b"), ctx("c")];
+        let contexts = ["c".to_owned(), "gone".to_owned(), "a".to_owned()];
+        let names: Vec<_> = in_hotbar(&list, &contexts)
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(names, ["c", "a"]);
     }
 
     #[test]

@@ -293,16 +293,18 @@ fn apply(
         .ok();
 }
 
-/// A "?" icon whose tooltip explains the tab commands.
+/// A "?" icon that opens the dialog explaining the tab commands.
 fn command_help(cx: &App) -> impl IntoElement {
-    use std::fmt::Write as _;
-    let mut text = String::from("Placeholders:\n");
-    for (name, about) in context_tabs::PLACEHOLDERS {
-        let _ = writeln!(text, "{{{name}}}  {about}");
-    }
-    text.push('\n');
-    text.push_str(context_tabs::CONTRACT);
-    help_icon("context-tab-help", text, cx)
+    let t = tokens(cx);
+    div()
+        .id("context-tab-help")
+        .cursor_pointer()
+        .child(
+            Icon::new(IconName::CircleQuestionMark)
+                .size(zpx(14.))
+                .text_color(t.text_muted),
+        )
+        .on_click(|_, window, cx| open_command_help(window, cx))
 }
 
 /// A question mark showing `text` when hovered.
@@ -318,6 +320,41 @@ fn help_icon(id: &'static str, text: String, cx: &App) -> impl IntoElement {
         .tooltip(move |window, cx| {
             gpui_kit::component::tooltip::Tooltip::new(text.clone()).build(window, cx)
         })
+}
+
+/// Explain how a tab's list and fetch commands work.
+fn open_command_help(window: &mut Window, cx: &mut App) {
+    window.open_dialog(cx, |dialog, window, cx| {
+        let t = tokens(cx);
+        let mut body = v_flex()
+            .gap_2()
+            .max_h(dpx(420., window, cx))
+            .id("command-help-body")
+            .overflow_y_scroll();
+        for (heading, text) in context_tabs::HELP {
+            body = body.child(
+                v_flex()
+                    .gap_0p5()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(*heading))
+                    .child(div().text_color(t.text_muted).child(*text)),
+            );
+        }
+        body = body.child(
+            v_flex()
+                .gap_0p5()
+                .child(div().font_weight(FontWeight::SEMIBOLD).child("Example"))
+                .child(div().child(format!("list: {}", context_tabs::EXAMPLE_LIST)))
+                .child(div().child(format!("fetch: {}", context_tabs::EXAMPLE_FETCH))),
+        );
+        dialog
+            .title("List and fetch commands")
+            .w(dpx(520., window, cx))
+            .child(body)
+            .footer(
+                DialogFooter::new()
+                    .child(DialogClose::new().child(Button::new("close").primary().label("Close"))),
+            )
+    });
 }
 
 impl Render for ContextTabEditor {

@@ -20,6 +20,8 @@ pub struct Tokens {
     pub accent_bg: Hsla,
     pub success: Hsla,
     pub warning: Hsla,
+    /// The custom-hotbar star.
+    pub silver: Hsla,
     pub danger: Hsla,
     pub radius: Pixels,
     pub gap: Pixels,
@@ -45,6 +47,7 @@ impl Tokens {
             accent_bg: rgba(0x3574_f040).into(),
             success: rgb(0x005f_b865).into(),
             warning: rgb(0x00e0_a33a).into(),
+            silver: rgb(0x00c0_c4cc).into(),
             danger: rgb(0x00e0_6c6c).into(),
             radius: px(10.),
             gap: px(6.),
@@ -84,6 +87,7 @@ impl Tokens {
             accent_bg: rgba(0x3574_f02e).into(),
             success: rgb(0x0020_8a3c).into(),
             warning: rgb(0x00c2_7d04).into(),
+            silver: rgb(0x008a_909c).into(),
             danger: rgb(0x00db_3b4b).into(),
             ansi: [
                 0x001e_1f22,

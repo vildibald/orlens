@@ -65,6 +65,15 @@ nursery = { level = "deny", priority = -1 }
 # gpui's idiomatic style is `use gpui::*`.
 wildcard_imports = "allow"
 
+[profile.dev]
+# Full debug info made every build and test binary several GB (hundreds of GB of `target/` over
+# time); line tables keep backtraces and panics readable at a fraction of the size.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+# No debug info for dependencies (gpui and friends are huge); orlens' own code keeps line tables.
+debug = false
+
 [profile.release]
 # Smaller binary: whole-program LTO, one codegen unit, no symbols or debug info.
 # `panic` stays `unwind`: the backend turns task panics into errors.

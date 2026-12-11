@@ -1125,6 +1125,7 @@ impl AppShell {
         }
         AppSettings::update(cx, |s| {
             s.context_avatars.remove(name.as_ref());
+            s.remove_from_hotbars(name.as_ref());
         });
         let ctx = name.to_string();
         let delete = Backend::global(cx).request(async move |pool| pool.delete_context(ctx).await);
