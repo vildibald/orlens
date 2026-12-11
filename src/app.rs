@@ -718,9 +718,11 @@ impl AppShell {
         self.switch_context(name, window, cx);
     }
 
-    /// Show the list of all contexts in the main pane.
-    pub fn open_clusters(&mut self, cx: &mut Context<Self>) {
+    /// Show the list of all contexts in the main pane; the details drawer
+    /// belongs to a resource of the active context, so it closes.
+    pub fn open_clusters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.contexts_list.open = true;
+        self.clear_selection(window, cx);
         cx.notify();
     }
 
@@ -2703,7 +2705,7 @@ contexts:
         settle(&mut vcx, 500).await;
         vcx.simulate_keystrokes("escape");
         app.update_in(&mut vcx, |shell, window, cx| {
-            shell.open_clusters(cx);
+            shell.open_clusters(window, cx);
             shell.pick_context(cluster::CONTEXT.into(), window, cx);
         });
         settle(&mut vcx, 4000).await;
