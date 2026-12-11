@@ -96,6 +96,21 @@ pub struct Settings {
     /// by context name.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub context_avatars: BTreeMap<String, ContextAvatar>,
+    /// Hotbars of the user's own, each a named, ordered set of contexts.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub custom_hotbars: Vec<CustomHotbar>,
+    /// The custom hotbar the hotbar shows; `None` is the default one (the
+    /// pinned contexts of the selected tab).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_hotbar: Option<String>,
+}
+
+/// A hotbar of the user's own: a name and its contexts, in order.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomHotbar {
+    pub name: String,
+    pub contexts: Vec<String>,
 }
 
 /// A context's avatar as the user chose it; unset parts are derived from
@@ -588,6 +603,8 @@ impl Default for Settings {
             node_shell: NodeShellSettings::default(),
             context_tabs: Vec::new(),
             context_avatars: BTreeMap::new(),
+            custom_hotbars: Vec::new(),
+            active_hotbar: None,
         }
     }
 }
@@ -776,6 +793,105 @@ impl Settings {
         }
     }
 
+    /// The custom hotbar the hotbar shows, if one is selected and exists.
+    pub fn active_custom_hotbar(&self) -> Option<&CustomHotbar> {
+        let name = self.active_hotbar.as_deref()?;
+        self.custom_hotbars.iter().find(|h| h.name == name)
+    }
+
+    /// Whether `context` is in the custom hotbar `hotbar`.
+    pub fn in_hotbar(&self, hotbar: &str, context: &str) -> bool {
+        self.custom_hotbars
+            .iter()
+            .any(|h| h.name == hotbar && h.contexts.iter().any(|c| c == context))
+    }
+
+    /// Add `context` to the end of custom hotbar `hotbar`, or remove it;
+    /// returns whether that changed.
+    pub fn set_in_hotbar(&mut self, hotbar: &str, context: &str, on: bool) -> bool {
+        let Some(h) = self.custom_hotbars.iter_mut().find(|h| h.name == hotbar) else {
+            return false;
+        };
+        let present = h.contexts.iter().any(|c| c == context);
+        if on && !present {
+            h.contexts.push(context.to_owned());
+            true
+        } else if !on && present {
+            h.contexts.retain(|c| c != context);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Move `context` of custom hotbar `hotbar` to where `target` is;
+    /// returns whether the order changed.
+    pub fn move_in_hotbar(&mut self, hotbar: &str, context: &str, target: &str) -> bool {
+        let Some(h) = self.custom_hotbars.iter_mut().find(|h| h.name == hotbar) else {
+            return false;
+        };
+        let (Some(from), Some(to)) = (
+            h.contexts.iter().position(|c| c == context),
+            h.contexts.iter().position(|c| c == target),
+        ) else {
+            return false;
+        };
+        if from == to {
+            return false;
+        }
+        let c = h.contexts.remove(from);
+        h.contexts.insert(to, c);
+        true
+    }
+
+    /// Add an empty custom hotbar; false if the name is blank or taken.
+    pub fn add_hotbar(&mut self, name: &str) -> bool {
+        let name = name.trim();
+        if name.is_empty() || self.custom_hotbars.iter().any(|h| h.name == name) {
+            return false;
+        }
+        self.custom_hotbars.push(CustomHotbar {
+            name: name.to_owned(),
+            contexts: Vec::new(),
+        });
+        true
+    }
+
+    /// Rename custom hotbar `from` to `to`; false if `from` is unknown or
+    /// `to` is blank or taken.
+    pub fn rename_hotbar(&mut self, from: &str, to: &str) -> bool {
+        let to = to.trim();
+        if to.is_empty() || to == from || self.custom_hotbars.iter().any(|h| h.name == to) {
+            return false;
+        }
+        let Some(h) = self.custom_hotbars.iter_mut().find(|h| h.name == from) else {
+            return false;
+        };
+        to.clone_into(&mut h.name);
+        if self.active_hotbar.as_deref() == Some(from) {
+            self.active_hotbar = Some(to.to_owned());
+        }
+        true
+    }
+
+    /// Delete custom hotbar `name`; the default hotbar is shown if it was
+    /// the selected one.
+    pub fn delete_hotbar(&mut self, name: &str) -> bool {
+        let before = self.custom_hotbars.len();
+        self.custom_hotbars.retain(|h| h.name != name);
+        if self.active_hotbar.as_deref() == Some(name) {
+            self.active_hotbar = None;
+        }
+        self.custom_hotbars.len() != before
+    }
+
+    /// Remove `context` from every custom hotbar.
+    pub fn remove_from_hotbars(&mut self, context: &str) {
+        for h in &mut self.custom_hotbars {
+            h.contexts.retain(|c| c != context);
+        }
+    }
+
     /// Set `context`'s avatar (an empty one removes it); returns whether
     /// that changed.
     pub fn set_avatar(&mut self, context: &str, avatar: ContextAvatar) -> bool {
@@ -917,6 +1033,17 @@ impl AppSettings {
         if !Self::set(cx, |s| {
             s.set_avatar(context, avatar);
         }) {
+            return Ok(());
+        }
+        Self::save_reporting(cx)
+    }
+
+    /// Apply `change` to the settings and save at once, if it changed them.
+    ///
+    /// # Errors
+    /// As for [`Self::set_read_only`].
+    pub fn edit_hotbars(cx: &mut App, change: impl FnOnce(&mut Settings)) -> Result<()> {
+        if !Self::set(cx, change) {
             return Ok(());
         }
         Self::save_reporting(cx)
@@ -1268,6 +1395,51 @@ mod tests {
         assert_eq!(s.sections, Vec::<SidebarSection>::new());
         // Unknown keys (e.g. from a newer version) are ignored.
         assert!(Settings::parse("future = 1\n[layout]\nnew_thing = true\n").is_ok());
+    }
+
+    #[test]
+    fn custom_hotbars_are_managed_by_name() {
+        let mut s = Settings::default();
+        assert!(s.add_hotbar(" Work "));
+        assert!(!s.add_hotbar("Work"));
+        assert!(!s.add_hotbar("  "));
+        assert!(s.add_hotbar("Home"));
+        assert!(!s.set_in_hotbar("Nope", "a", true));
+        assert!(s.set_in_hotbar("Work", "a", true));
+        assert!(!s.set_in_hotbar("Work", "a", true));
+        assert!(s.set_in_hotbar("Work", "b", true));
+        assert!(s.set_in_hotbar("Home", "a", true));
+        assert!(s.in_hotbar("Work", "a") && !s.in_hotbar("Home", "b"));
+        assert!(s.move_in_hotbar("Work", "b", "a"));
+        assert_eq!(s.custom_hotbars[0].contexts, ["b", "a"]);
+        assert!(!s.move_in_hotbar("Work", "b", "b"));
+        s.active_hotbar = Some("Work".into());
+        assert_eq!(s.active_custom_hotbar().unwrap().name, "Work");
+        assert!(s.rename_hotbar("Work", "Job"));
+        assert!(!s.rename_hotbar("Job", "Home"));
+        assert_eq!(s.active_hotbar.as_deref(), Some("Job"));
+        s.remove_from_hotbars("a");
+        assert!(!s.in_hotbar("Job", "a") && !s.in_hotbar("Home", "a"));
+        assert!(s.set_in_hotbar("Job", "a", true));
+        assert!(s.set_in_hotbar("Job", "a", false));
+        assert!(s.delete_hotbar("Job"));
+        assert_eq!(s.active_hotbar, None);
+        assert!(!s.delete_hotbar("Job"));
+    }
+
+    #[test]
+    fn custom_hotbars_round_trip() {
+        let mut s = Settings::default();
+        s.add_hotbar("Work");
+        s.set_in_hotbar("Work", "a", true);
+        s.active_hotbar = Some("Work".into());
+        let back = Settings::parse(&toml::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.custom_hotbars, s.custom_hotbars);
+        assert_eq!(back.active_hotbar.as_deref(), Some("Work"));
+        assert_eq!(
+            Settings::default().custom_hotbars,
+            Vec::<CustomHotbar>::new()
+        );
     }
 
     #[test]

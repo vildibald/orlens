@@ -21,21 +21,57 @@ use crate::settings::{ContextTab, TabCommand};
 const TIMEOUT: Duration = Duration::from_secs(120);
 
 /// What tab commands can use: `{name}` in the fetch command (the item),
-/// `{tab}` in both.
+/// `{tab}` in both. The help text must mention each.
+#[cfg(test)]
 pub const PLACEHOLDERS: &[(&str, &str)] = &[
     ("name", "The item to fetch (fetch command only)"),
     ("tab", "The tab's name"),
 ];
 
-/// How tab commands are run and read, for help text.
-pub const CONTRACT: &str = "Both run on this machine with /bin/sh -c, values shell-quoted. \
-     The list command prints one item per line (blank lines and # comments are skipped). \
-     The fetch command prints the path of a kubeconfig file (its last line), or \
-     kubeconfig YAML. Fetched names are scoped to the item: users and clusters become \
-     item/name; a context keeps its name if it contains the item, else becomes the \
-     item (or item/name when there are several). A context also loaded elsewhere \
-     becomes tab/name. A password asked for on the command's terminal is asked of you \
-     and typed in.";
+/// An example list command, shown in the help dialog and the docs.
+pub const EXAMPLE_LIST: &str = "my-tool clusters --team {tab}";
+/// An example fetch command, shown in the help dialog and the docs.
+pub const EXAMPLE_FETCH: &str = "my-tool kubeconfig {name}";
+
+/// The help dialog's sections (heading, text), also the outline of
+/// `docs/context-tabs.md`.
+pub const HELP: &[(&str, &str)] = &[
+    (
+        "List command",
+        "Prints the tab's items, one per line. Blank lines, lines starting with # and \
+         repeats are skipped. It may use {tab}, the tab's name.",
+    ),
+    (
+        "Fetch command",
+        "Runs for one item, which fills {name}; {tab} is the tab's name. Both are \
+         shell-quoted. It prints the path of a kubeconfig file (its last line), or the \
+         kubeconfig YAML itself, which orlens keeps in ~/.orlens/tabs/. Printing neither \
+         is an error. Both commands run on this machine with /bin/sh -c and may take up \
+         to two minutes.",
+    ),
+    (
+        "Names",
+        "Fetched kubeconfigs are scoped to their item: users and clusters become \
+         item/name, and a context keeps its name if it contains the item, else becomes the \
+         item (or item/name when there are several). A context whose name is already \
+         loaded elsewhere becomes tab/name.",
+    ),
+    (
+        "Fetch on connect",
+        "When on (the default), the kubeconfig is fetched again each time one of its \
+         contexts is opened, unless it was fetched in the last 30 seconds. Use it to renew \
+         short-lived credentials. When off, an item is fetched when first clicked, or by \
+         Fetch all again / Fetch kubeconfig again.",
+    ),
+    (
+        "Passwords",
+        "Each command has a terminal of its own. If a tool asks for a password there \
+         (ssh, sudo, git), orlens asks you, types it in and runs the command again. It is \
+         kept until orlens quits, or saved in settings.toml as list_password / \
+         fetch_password if you tick Save in settings or fill in the password field. Saved \
+         passwords are only base64-encoded, not encrypted.",
+    ),
+];
 
 /// A command tab's items and the kubeconfig fetched for each.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -516,5 +552,19 @@ mod tests {
         pool.set_tabs(vec![t.clone()]).await.unwrap();
         let e = pool.refetch_tab(t.name.clone()).await.unwrap_err();
         assert!(secret_request(&e).is_some_and(|r| r.rejected), "{e:#}");
+    }
+
+    #[test]
+    fn help_matches_the_docs() {
+        let docs = include_str!("../../docs/context-tabs.md");
+        for (heading, text) in HELP {
+            assert!(!heading.is_empty() && !text.is_empty());
+        }
+        for (name, _) in PLACEHOLDERS {
+            let p = format!("{{{name}}}");
+            assert!(HELP.iter().any(|(_, t)| t.contains(&p)), "{p}");
+        }
+        assert!(docs.contains(EXAMPLE_LIST) && docs.contains(EXAMPLE_FETCH));
+        validate(EXAMPLE_LIST, EXAMPLE_FETCH).unwrap();
     }
 }

@@ -12,6 +12,7 @@ pub mod filters_editor;
 pub mod fonts;
 pub mod guard;
 pub mod hotbar;
+pub mod hotbar_names;
 pub mod icons;
 #[cfg(test)]
 mod interaction_tests;

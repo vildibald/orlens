@@ -689,6 +689,9 @@ fn row(i: usize, c: &ContextInfo, shell: &AppShell, cx: &Context<AppShell>) -> i
                     .child(label),
             )
         })
+        .when_some(custom_hotbar_state(&c.name, cx), |d, (hotbar, in_it)| {
+            d.child(hotbar_button(i, &c.name, hotbar.as_deref(), in_it, cx))
+        })
         .child(pin_button(i, &c.name, pinned, cx))
         .tooltip(move |window, cx| {
             gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
@@ -744,15 +747,54 @@ fn pin_button(i: usize, context: &str, pinned: bool, cx: &Context<AppShell>) -> 
         .ghost()
         .with_size(ICON_BUTTON)
         .flex_shrink_0()
-        .icon(
-            Icon::new(icon)
-                .size(px(16.))
-                .when(pinned, |i| i.text_color(t.warning)),
-        )
+        .icon(Icon::new(icon).size(px(16.)).text_color(t.warning))
         .tooltip(tip)
         .on_click(cx.listener(move |_, _, window, cx| {
             cx.stop_propagation();
             AppShell::toggle_pinned(&context, window, cx);
+        }))
+}
+
+/// When custom hotbars exist: the selected one (if any) and whether
+/// `context` is in it.
+fn custom_hotbar_state(context: &str, cx: &App) -> Option<(Option<String>, bool)> {
+    let s = AppSettings::get(cx);
+    if s.custom_hotbars.is_empty() {
+        return None;
+    }
+    let active = s.active_custom_hotbar().map(|h| h.name.clone());
+    let in_it = active.as_deref().is_some_and(|h| s.in_hotbar(h, context));
+    Some((active, in_it))
+}
+
+/// Silver star that adds `context` to the selected custom hotbar or
+/// removes it, without opening the row's context.
+fn hotbar_button(
+    i: usize,
+    context: &str,
+    hotbar: Option<&str>,
+    in_it: bool,
+    cx: &Context<AppShell>,
+) -> Button {
+    let t = tokens(cx);
+    let context = context.to_owned();
+    let (icon, tip) = match (hotbar, in_it) {
+        (Some(h), true) => (IconName::StarFill, format!("Remove from {h}")),
+        (Some(h), false) => (IconName::Star, format!("Add to {h}")),
+        (None, _) => (
+            IconName::Star,
+            "Select a custom hotbar to add to".to_owned(),
+        ),
+    };
+    Button::new(("context-hotbar", i))
+        .ghost()
+        .with_size(ICON_BUTTON)
+        .flex_shrink_0()
+        .icon(Icon::new(icon).size(px(16.)).text_color(t.silver))
+        .tooltip(tip)
+        .on_click(cx.listener(move |_, _, window, cx| {
+            cx.stop_propagation();
+            AppShell::toggle_in_hotbar(&context, window, cx);
         }))
 }
 

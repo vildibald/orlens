@@ -8,7 +8,7 @@ use gpui_kit::component::{Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::ui::theme::ICON_BUTTON;
+use crate::ui::theme::{ICON_BUTTON, zpx};
 
 use super::{island::island, theme::tokens};
 use crate::app::{ApiResources, AppShell, Contexts};
@@ -978,9 +978,10 @@ fn context_header(shell: &AppShell, cx: &Context<AppShell>) -> Div {
         })
         .child(
             Button::new("reload-kubeconfig")
-                .small()
+                .with_size(ICON_BUTTON)
                 .ghost()
                 .label("⟳")
+                .text_size(zpx(20.))
                 .tooltip("Reload kubeconfig")
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.contexts = Contexts::Loading;
