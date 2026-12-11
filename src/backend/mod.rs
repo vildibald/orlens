@@ -22,6 +22,7 @@ pub mod metrics;
 pub mod namespaces;
 pub mod node_command;
 pub mod overview;
+pub mod path_pattern;
 pub mod portforward;
 pub mod prometheus;
 pub mod runtime;

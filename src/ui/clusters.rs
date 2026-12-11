@@ -260,7 +260,7 @@ pub fn view(shell: &AppShell, list: &[ContextInfo], cx: &Context<AppShell>) -> D
             _ if !query.trim().is_empty() => "No context matches the filter.",
             None => "No contexts loaded.",
             Some(tab) if tab.is_command() => "The list command printed no items yet.",
-            Some(_) => "No kubeconfig with contexts in the tab's folder.",
+            Some(_) => "No kubeconfig with contexts in the tab's folder or paths.",
         };
         v_flex()
             .flex_1()
