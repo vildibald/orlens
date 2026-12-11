@@ -85,8 +85,8 @@ pub fn bind(el: Div, cx: &Context<AppShell>) -> Div {
                 this.toggle_read_only(&context, window, cx);
             }
         }))
-        .on_action(cx.listener(|this, _: &ShowContexts, _, cx| {
-            this.open_clusters(cx);
+        .on_action(cx.listener(|this, _: &ShowContexts, window, cx| {
+            this.open_clusters(window, cx);
         }))
         .on_action(cx.listener(|_, _: &OpenSettings, window, cx| {
             AppShell::open_settings(window, cx);

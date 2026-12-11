@@ -337,7 +337,7 @@ fn clusters_button(shell: &AppShell, cx: &Context<AppShell>) -> impl IntoElement
                 .when(active, |b| b.selected(true))
                 .icon(Icon::new(IconName::LayoutDashboard).size(px(18.)))
                 .tooltip("All contexts")
-                .on_click(cx.listener(|this, _, _, cx| this.open_clusters(cx))),
+                .on_click(cx.listener(|this, _, window, cx| this.open_clusters(window, cx))),
         )
 }
 
