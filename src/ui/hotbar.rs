@@ -16,7 +16,7 @@ use super::{
 };
 use crate::app::{AppShell, ConnState, Contexts, KubeconfigUse};
 use crate::backend::kubeconfig::ContextInfo;
-use crate::settings::AppSettings;
+use crate::settings::{AppSettings, Settings};
 use crate::ui::clusters::{KUBECONFIGS_TAB, selected_tab};
 use crate::ui::guard;
 
@@ -442,7 +442,15 @@ pub fn render(shell: &AppShell, cx: &Context<AppShell>) -> Div {
         .py_2()
         .gap_2()
         .child(clusters_button(shell, cx))
-        .child(tab_switcher(cx))
+        .child(
+            v_flex()
+                .w_full()
+                .flex_shrink_0()
+                .items_center()
+                .gap_0p5()
+                .child(tab_switcher(cx))
+                .child(hotbar_caption(cx)),
+        )
         .child(div().flex_shrink_0().w(px(24.)).h(px(1.)).bg(t.separator))
         .child(avatars)
         .child(add_button(cx))
@@ -505,6 +513,34 @@ fn in_hotbar<'a>(
         .filter_map(move |p| list.iter().find(|c| &c.name == p))
 }
 
+/// The name of the hotbar shown: the custom hotbar's (`true`), or the
+/// selected tab's for the default one (`false`).
+fn shown_hotbar_name(settings: &Settings) -> (String, bool) {
+    settings.active_custom_hotbar().map_or_else(
+        || {
+            let tab = selected_tab(settings).map_or(KUBECONFIGS_TAB, |t| t.name.as_str());
+            (tab.to_owned(), false)
+        },
+        |h| (h.name.clone(), true),
+    )
+}
+
+/// The name of the hotbar shown, small, under the switcher button.
+fn hotbar_caption(cx: &Context<AppShell>) -> impl IntoElement {
+    let t = tokens(cx);
+    let (name, custom) = shown_hotbar_name(AppSettings::get(cx));
+    div()
+        .w_full()
+        .px_1()
+        .text_center()
+        .text_size(zpx(9.))
+        .line_height(zpx(11.))
+        .line_clamp(2)
+        .text_ellipsis()
+        .text_color(if custom { t.silver } else { t.text_muted })
+        .child(name)
+}
+
 /// Below "All contexts": which hotbar the column shows (the default one
 /// with the pins of the selected tab, or a custom one), with a menu to
 /// switch, to manage custom hotbars and to pick the tab.
@@ -512,17 +548,15 @@ fn tab_switcher(cx: &Context<AppShell>) -> impl IntoElement {
     let t = tokens(cx);
     let settings = AppSettings::get(cx);
     let current = selected_tab(settings).map(|t| t.name.clone());
-    let tab_name = current.as_deref().unwrap_or(KUBECONFIGS_TAB);
     let active = settings.active_custom_hotbar().map(|h| h.name.clone());
-    let (label, tip): (SharedString, SharedString) = active.as_ref().map_or_else(
-        || {
-            (
-                tab_label(tab_name).into(),
-                format!("Hotbar shows the {tab_name} tab").into(),
-            )
-        },
-        |h| (tab_label(h).into(), format!("Hotbar: {h}").into()),
-    );
+    let (shown, custom) = shown_hotbar_name(settings);
+    let label: SharedString = tab_label(&shown).into();
+    let tip: SharedString = if custom {
+        format!("Hotbar: {shown}")
+    } else {
+        format!("Hotbar shows the {shown} tab")
+    }
+    .into();
     let mut names: Vec<Option<String>> = vec![None];
     names.extend(settings.context_tabs.iter().map(|t| Some(t.name.clone())));
     let hotbars: Vec<String> = settings
@@ -625,8 +659,9 @@ fn tab_label(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{ContextInfo, in_hotbar, pinned, tab_label};
+    use super::{ContextInfo, in_hotbar, pinned, shown_hotbar_name, tab_label};
     use crate::backend::kubeconfig::TabOrigin;
+    use crate::settings::{ContextTab, Settings};
 
     fn ctx(name: &str) -> ContextInfo {
         ContextInfo {
@@ -670,6 +705,23 @@ mod tests {
             .map(|c| c.name.as_str())
             .collect();
         assert_eq!(names, ["c", "a"]);
+    }
+
+    #[test]
+    fn shown_hotbar_name_is_the_custom_hotbar_or_the_tab() {
+        let mut s = Settings::default();
+        assert_eq!(shown_hotbar_name(&s), ("Kubeconfigs".to_owned(), false));
+        s.context_tabs.push(ContextTab {
+            name: "team-a".into(),
+            ..ContextTab::default()
+        });
+        s.context_tab = Some("team-a".into());
+        assert_eq!(shown_hotbar_name(&s), ("team-a".to_owned(), false));
+        s.context_tab = Some("deleted".into());
+        assert_eq!(shown_hotbar_name(&s), ("Kubeconfigs".to_owned(), false));
+        assert!(s.add_hotbar("Work"));
+        s.active_hotbar = Some("Work".into());
+        assert_eq!(shown_hotbar_name(&s), ("Work".to_owned(), true));
     }
 
     #[test]

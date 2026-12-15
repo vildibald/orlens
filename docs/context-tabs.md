@@ -63,7 +63,7 @@ The node shell's `{kubeconfig_source}` and `{kubeconfig_dir}` point at the fetch
 
 ## Hotbar
 
-The hotbar shows the pinned contexts of the selected tab only. Once you have tabs of your own, the button under **All contexts** switches between them. It is the same selection as the contexts window's tabs, and orlens remembers it across restarts. Right-click a context (in the hotbar or the contexts window) and pick **Edit initials and color…** to choose its avatar's letters (up to three) and color. Leave a field blank to keep the default.
+The hotbar shows the pinned contexts of the selected tab only. Once you have tabs of your own, the button under **All contexts** switches between them. The name of the hotbar shown appears under that button: the tab's name for the default hotbar, or the custom hotbar's name in silver. It is the same selection as the contexts window's tabs, and orlens remembers it across restarts. Right-click a context (in the hotbar or the contexts window) and pick **Edit initials and color…** to choose its avatar's letters (up to three) and color. Leave a field blank to keep the default.
 
 ### Custom hotbars
 
