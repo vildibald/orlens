@@ -873,13 +873,35 @@ fn data_section(data: &Data, reveal: bool, cx: &Context<AppShell>) -> Div {
             .gap_1()
             .font_family(t.font_mono)
             .text_size(zpx(12.))
-            .children(data.entries.iter().map(|(k, v)| {
+            .children(data.entries.iter().enumerate().map(|(i, (k, v))| {
+                let value = v.clone();
                 v_flex()
                     .child(div().text_color(t.text_muted).child(sel(k.clone())))
                     .child(
-                        div()
+                        h_flex()
                             .pl_2()
-                            .child(sel(shown_value(data, v, reveal).to_owned())),
+                            .gap_1()
+                            .items_start()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(sel(shown_value(data, v, reveal).to_owned())),
+                            )
+                            .when(data.secret, |r| {
+                                r.child(
+                                    Button::new(("copy-secret", i))
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(Icon::new(IconName::Copy))
+                                        .tooltip("Copy value")
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                value.clone(),
+                                            ));
+                                        })),
+                                )
+                            }),
                     )
             }))
     };
