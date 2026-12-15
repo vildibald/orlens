@@ -8,10 +8,10 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::*;
 
 use super::keymap::{
-    self, CloseDockTab, EditSidebarSections, FindAction, FocusFilter, FocusOtherPane, GotoKind,
-    GotoObject, MoveTabToOtherPane, NextDockTab, OpenSettings, OpenSettingsFile, PrevDockTab,
-    ReloadSettings, SearchEverywhere, ShowContexts, ToggleDock, TogglePinned, ToggleReadOnly,
-    ZoomIn, ZoomOut, ZoomReset,
+    self, CloseDockTab, CloseSplit, EditSidebarSections, FindAction, FocusFilter, FocusOtherPane,
+    GotoKind, GotoObject, MoveTabToOtherPane, NextDockTab, OpenSettings, OpenSettingsFile,
+    PrevDockTab, ReloadSettings, SearchEverywhere, ShowContexts, SplitRight, ToggleDock,
+    TogglePinned, ToggleReadOnly, ZoomIn, ZoomOut, ZoomReset,
 };
 use super::palette::{self, Mode};
 use super::sections_editor::Start;
@@ -85,6 +85,12 @@ pub fn bind(el: Div, cx: &Context<AppShell>) -> Div {
                 this.toggle_read_only(&context, window, cx);
             }
         }))
+        .on_action(cx.listener(|this, _: &SplitRight, window, cx| {
+            this.open_split(None, window, cx);
+        }))
+        .on_action(cx.listener(|this, _: &CloseSplit, window, cx| {
+            this.close_split(window, cx);
+        }))
         .on_action(cx.listener(|this, _: &ShowContexts, window, cx| {
             this.open_clusters(window, cx);
         }))
@@ -108,23 +114,25 @@ pub fn bind(el: Div, cx: &Context<AppShell>) -> Div {
             set_zoom(zoom, done, cx);
             cx.stop_propagation();
         })
-        .child(
-            // Ctrl (Cmd on macOS) + wheel zooms. Caught in the capture
-            // phase so the scroll view under the pointer does not scroll.
-            canvas(
-                |_, _, _| (),
-                |_, (), window, _| {
-                    window.on_mouse_event(|ev: &ScrollEvent, phase, window, cx| {
-                        if phase == DispatchPhase::Capture && ev.modifiers.secondary(cx) {
-                            wheel_zoom(ev, window, cx);
-                            cx.stop_propagation();
-                        }
-                    });
-                },
-            )
-            .absolute()
-            .size_0(),
-        )
+}
+
+/// Ctrl (Cmd on macOS) + wheel zooms. Caught in the capture phase so the
+/// scroll view under the pointer does not scroll. Window-wide: the window's
+/// root adds it once, however many panes it shows.
+pub fn wheel_zoom_listener() -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        |_, (), window, _| {
+            window.on_mouse_event(|ev: &ScrollEvent, phase, window, cx| {
+                if phase == DispatchPhase::Capture && ev.modifiers.secondary(cx) {
+                    wheel_zoom(ev, window, cx);
+                    cx.stop_propagation();
+                }
+            });
+        },
+    )
+    .absolute()
+    .size_0()
 }
 
 /// Precise scrolling not yet turned into a zoom step.

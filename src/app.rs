@@ -5,7 +5,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
-use gpui_kit::base::TextSelectionLayer;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::dialog::{DialogAction, DialogClose, DialogFooter};
 use gpui_kit::component::input::{InputEvent, InputState, Textarea, TextareaState};
@@ -14,7 +13,7 @@ use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_pane
 use gpui_kit::component::searchable_list::SearchableVec;
 use gpui_kit::component::select::{SelectEvent, SelectState};
 use gpui_kit::component::table::TableEvent;
-use gpui_kit::component::{IndexPath, TitleBar, WindowExt as _};
+use gpui_kit::component::{IndexPath, WindowExt as _};
 #[allow(unused_imports)]
 use gpui_kit::component::{Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -35,12 +34,12 @@ use crate::backend::store::{Uid, demo};
 use crate::backend::trust::{self, TrustRequest, TrustScope};
 use crate::backend::volumes::{VolumeTarget, poll_volumes, volume_history};
 use crate::backend::{Backend, StreamGuard, bridge, stats};
-use crate::settings::{AppSettings, CustomNamespace, SidebarTab, WindowGeometry};
+use crate::settings::{AppSettings, CustomNamespace, SidebarTab};
 use crate::ui::clusters::ContextsList;
 use crate::ui::dock_layout::{DockLayout, Pane};
 use crate::ui::filters_editor::FilterHits;
 use crate::ui::guard;
-use crate::ui::keymap::{DoubleShift, KeymapErrors};
+use crate::ui::keymap::DoubleShift;
 use crate::ui::kubeconfig_manager::KubeconfigManager;
 use crate::ui::logs::LogTab;
 use crate::ui::overview::{OverviewEvent, OverviewPage};
@@ -55,11 +54,10 @@ use crate::ui::{
     actions, bottom_dock, commands, details, hotbar, main_area, sidebar, status_bar,
     theme::{dpx, tokens},
 };
+use crate::workspace::Workspace;
 
 /// How often the active context is re-probed to notice lost connections.
 const HEARTBEAT: Duration = Duration::from_secs(30);
-/// How long the window must stay put before its geometry is saved.
-const BOUNDS_SAVE_DELAY: Duration = Duration::from_millis(500);
 
 /// Connection state of a context, as last reported by the backend.
 #[derive(Clone)]
@@ -206,8 +204,6 @@ pub struct AppShell {
     /// An object an overview page asked to show, selected once its view
     /// has loaded.
     pending_reveal: Option<PendingReveal>,
-    /// Frame-time HUD, enabled with `ORLENS_FPS=1`.
-    show_fps: bool,
     pub full_object: FullObject,
     /// (namespace, name) of the drawer's object, to find it again when it is
     /// deleted and recreated under a new uid.
@@ -246,8 +242,6 @@ pub struct AppShell {
     pub drawer_split: Entity<ResizableState>,
     /// The divider between the dock's two panes.
     pub dock_panes: Entity<ResizableState>,
-    /// Saves the window geometry once it stops changing.
-    bounds_save: Task<()>,
     /// The root element's focus, so app shortcuts work before anything
     /// else is focused.
     focus: FocusHandle,
@@ -263,6 +257,11 @@ pub struct AppShell {
     pub status: StatusStats,
     /// Refreshes `status` every [`STATUS_REFRESH`].
     _status_task: Task<()>,
+    /// The window's split view this shell is a pane of; dangling when the
+    /// shell is the window's root (tests).
+    pub(crate) workspace: WeakEntity<Workspace>,
+    /// Whether the window shows another pane beside this one.
+    pub in_split: bool,
 }
 
 /// Process numbers for the status bar, sampled on a timer.
@@ -321,8 +320,44 @@ pub enum ApiResources {
 }
 
 impl AppShell {
-    #[allow(clippy::too_many_lines)]
+    /// The window's first pane: loads the kubeconfigs and opens the
+    /// default context.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut shell = Self::build(window, cx);
+        shell.reload_kubeconfig(window, cx);
+        shell
+    }
+
+    /// A pane opened beside another: it shares the loaded `contexts` (loading
+    /// the kubeconfigs again would rebuild every client the other pane uses)
+    /// and starts on the contexts list.
+    pub fn new_pane(
+        contexts: Vec<ContextInfo>,
+        workspace: WeakEntity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut shell = Self::build(window, cx);
+        shell.workspace = workspace;
+        let names: Vec<String> = contexts.iter().map(|c| c.name.clone()).collect();
+        shell.context_select.update(cx, |s, cx| {
+            s.set_items(SearchableVec::new(names), window, cx);
+        });
+        shell.contexts = Contexts::Loaded(contexts);
+        shell.contexts_list.open = true;
+        shell
+    }
+
+    /// The loaded contexts, empty while they load or failed to.
+    pub fn loaded_contexts(&self) -> &[ContextInfo] {
+        match &self.contexts {
+            Contexts::Loaded(list) => list,
+            _ => &[],
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn build(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search =
             cx.new(|cx| InputState::new(window, cx).placeholder(filter_placeholder("Pods")));
         let yaml = YamlTab::new(window, cx);
@@ -350,12 +385,12 @@ impl AppShell {
             }
         });
         let (context_select, ctx_sub) = Self::context_selector(window, cx);
-        let bounds_sub = Self::init_persistence(window, cx);
-        // "System" theme: follow the OS switching light/dark.
-        crate::ui::theme::sync(Some(window), cx);
-        let appearance_sub = cx.observe_window_appearance(window, |_, window, cx| {
-            crate::ui::theme::sync(Some(window), cx);
-        });
+        // Dividers save on mouse-up; the rest of the layout is saved here.
+        cx.on_app_quit(|this, cx| {
+            this.persist_layout(cx);
+            async {}
+        })
+        .detach();
         let layout = AppSettings::get(cx).layout.clone();
         let mut shell = Self {
             contexts: Contexts::Loading,
@@ -386,7 +421,7 @@ impl AppShell {
             namespace_select,
             namespaces: BTreeSet::new(),
             ns_watch: None,
-            _subscriptions: vec![ns_sub, ctx_sub, search_sub, bounds_sub, appearance_sub],
+            _subscriptions: vec![ns_sub, ctx_sub, search_sub],
             search,
             selected_row: None,
             view: ResourceView::None,
@@ -399,7 +434,6 @@ impl AppShell {
             overview_key: None,
             warm_overviews: WarmViews::default(),
             pending_reveal: None,
-            show_fps: std::env::var_os("ORLENS_FPS").is_some_and(|v| v != "0"),
             full_object: FullObject::Loading,
             drawer_ident: None,
             full_object_task: Task::ready(()),
@@ -419,7 +453,6 @@ impl AppShell {
             dock_split: cx.new(|_| ResizableState::default()),
             drawer_split: cx.new(|_| ResizableState::default()),
             dock_panes: cx.new(|_| ResizableState::default()),
-            bounds_save: Task::ready(()),
             focus: cx.focus_handle(),
             double_shift: DoubleShift::default(),
             kubeconfig_task: Task::ready(()),
@@ -429,12 +462,13 @@ impl AppShell {
             heartbeat: Task::ready(()),
             status: StatusStats::sample(),
             _status_task: status_refresh(cx),
+            workspace: WeakEntity::new_invalid(),
+            in_split: false,
         };
         shell.focus.focus(window, cx);
         shell.compile_sections(window, cx);
         shell.compile_filters(window, cx);
         shell.load_custom_namespaces(window, cx);
-        shell.reload_kubeconfig(window, cx);
         shell.restart_watch(window, cx);
         shell
     }
@@ -483,6 +517,27 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Loading rebuilt the clients the other pane uses too.
+        if let Ok(summary) = &res {
+            let summary = summary.clone();
+            self.for_other_panes(window, cx, move |this, window, cx| {
+                this.load_contexts(Ok(summary.clone()), false, window, cx);
+            });
+        }
+        self.load_contexts(res, true, window, cx);
+    }
+
+    /// Show the contexts of a kubeconfig load. `origin`: this pane asked
+    /// for the load, so it reports its warnings and opens the default
+    /// context when its own is gone; another pane shows the contexts list
+    /// instead.
+    fn load_contexts(
+        &mut self,
+        res: Result<KubeconfigSummary>,
+        origin: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let summary = match res {
             Ok(s) => s,
             Err(e) => {
@@ -490,7 +545,7 @@ impl AppShell {
                 return;
             }
         };
-        if !summary.warnings.is_empty() {
+        if origin && !summary.warnings.is_empty() {
             window.push_notification(
                 Notification::warning(summary.warnings.join("\n"))
                     .title("Some kubeconfigs were skipped"),
@@ -512,7 +567,7 @@ impl AppShell {
         // A reload (e.g. a kubeconfig loaded from the contexts list) leaves
         // the list open; the first load closes it on the current context.
         let list_open = self.contexts_list.open && keep.is_some();
-        let target = keep.or_else(|| summary.current.map(Into::into));
+        let target = keep.or_else(|| summary.current.filter(|_| origin).map(Into::into));
         // Clients were rebuilt, so every old status and watch is stale.
         self.conn.clear();
         self.forget_views(|_| false);
@@ -520,9 +575,11 @@ impl AppShell {
             s.set_items(SearchableVec::new(names), window, cx);
         });
         self.contexts = Contexts::Loaded(summary.contexts);
-        match target {
-            Some(name) => self.switch_context(name, window, cx),
-            None => self.clear_active_context(window, cx),
+        if let Some(name) = target {
+            self.switch_context(name, window, cx);
+        } else {
+            self.clear_active_context(window, cx);
+            self.contexts_list.open |= !origin;
         }
         self.contexts_list.open |= list_open;
     }
@@ -758,7 +815,7 @@ impl AppShell {
             if let Some(prev) = prev {
                 // A login nobody waits for any more would only time out.
                 if self.logins.contains_key(prev.as_ref()) {
-                    Self::cancel_login(&prev, cx);
+                    self.cancel_login_unless_shown(prev.clone(), window, cx);
                 }
                 let saved = self.save_view();
                 self.saved_views.insert(prev, saved);
@@ -894,6 +951,20 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let other = summary.clone();
+        self.for_other_panes(window, cx, move |this, window, cx| {
+            this.set_contexts(other.clone(), window, cx);
+        });
+        self.set_contexts(summary, window, cx);
+    }
+
+    /// Show `summary`'s contexts, keeping the active one.
+    fn set_contexts(
+        &mut self,
+        summary: KubeconfigSummary,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let names: Vec<String> = summary.contexts.iter().map(|c| c.name.clone()).collect();
         self.context_select.update(cx, |s, cx| {
             s.set_items(SearchableVec::new(names), window, cx);
@@ -964,6 +1035,14 @@ impl AppShell {
             let _ = invalidate.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 if this.active_context.as_ref() == Some(&name) {
+                    // Its client is gone for the other pane too.
+                    let n = name.clone();
+                    this.for_other_panes(window, cx, move |this, window, cx| {
+                        if this.active_context.as_ref() == Some(&n) {
+                            this.forget_views(|c| c != n.as_ref());
+                            this.switch_context(n.clone(), window, cx);
+                        }
+                    });
                     this.forget_views(|c| c != name.as_ref());
                     this.switch_context(name, window, cx);
                 }
@@ -1007,6 +1086,17 @@ impl AppShell {
                 let _ = disconnect.await;
             })
             .detach();
+        let other = name.clone();
+        self.for_other_panes(window, cx, move |this, window, cx| {
+            this.forget_context(&other, window, cx);
+        });
+        self.forget_context(name, window, cx);
+    }
+
+    /// Context `name` was disconnected: close its tabs and port forwards
+    /// and forget its status; the active context is left for the contexts
+    /// list.
+    fn forget_context(&mut self, name: &SharedString, window: &mut Window, cx: &mut Context<Self>) {
         let keep = |c: &str| c != name.as_ref();
         self.close_yaml_edits(keep, cx);
         self.close_logs(keep, cx);
@@ -2054,48 +2144,98 @@ fn heartbeat(name: SharedString, window: &Window, cx: &Context<AppShell>) -> Tas
 }
 
 impl AppShell {
-    /// Track the window geometry, save the layout on quit, and report a
-    /// settings file that did not parse. Returns the geometry subscription.
-    fn init_persistence(window: &mut Window, cx: &mut Context<Self>) -> Subscription {
-        let bounds_sub = cx.observe_window_bounds(window, |this, window, cx| {
-            this.on_window_bounds(window, cx);
+    /// Run `f` on the window's other pane, if split, once the current
+    /// update is over, so that no pane is borrowed meanwhile.
+    fn for_other_panes(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+        f: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        if !self.in_split {
+            return;
+        }
+        let (workspace, me) = (self.workspace.clone(), cx.entity_id());
+        window.defer(cx, move |window, cx| {
+            let Some(workspace) = workspace.upgrade() else {
+                return;
+            };
+            let others: Vec<Entity<Self>> = workspace
+                .read(cx)
+                .panes()
+                .iter()
+                .filter(|p| p.entity_id() != me)
+                .cloned()
+                .collect();
+            for pane in others {
+                pane.update(cx, |this, cx| f(this, window, cx));
+            }
         });
-        // Dividers save on mouse-up; the window geometry, kept in memory
-        // while it changes, is saved here too.
-        cx.on_app_quit(|this, cx| {
-            this.persist_layout(cx);
-            async {}
-        })
-        .detach();
-        let settings = cx.global::<AppSettings>();
-        if let Some(e) = settings.load_error.clone() {
-            let path = settings.path().map_or_default(|p| p.display().to_string());
-            cx.defer_in(window, move |_, window, cx| {
-                window.push_notification(
-                    Notification::warning(format!(
-                        "{e}\nUsing defaults; the file is left as it is until it parses."
-                    ))
-                    .title(format!("Cannot read {path}")),
-                    cx,
-                );
-            });
+    }
+
+    /// Cancel `name`'s login unless the other pane shows `name` (and so
+    /// still waits for it).
+    fn cancel_login_unless_shown(
+        &self,
+        name: SharedString,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.in_split {
+            Self::cancel_login(&name, cx);
+            return;
         }
-        let keymap_errors = cx.global::<KeymapErrors>().0.join("\n");
-        if !keymap_errors.is_empty() {
-            cx.defer_in(window, move |_, window, cx| {
-                window.push_notification(
-                    Notification::warning(keymap_errors)
-                        .title("Some [keymap] entries were skipped"),
-                    cx,
-                );
+        let workspace = self.workspace.clone();
+        window.defer(cx, move |_, cx| {
+            let shown = workspace.upgrade().is_some_and(|w| {
+                w.read(cx)
+                    .panes()
+                    .iter()
+                    .any(|p| p.read(cx).active_context.as_ref() == Some(&name))
             });
+            if !shown {
+                Self::cancel_login(&name, cx);
+            }
+        });
+    }
+
+    /// Show `context` (or, for `None`, the contexts list) in a pane beside
+    /// this one, splitting the window if it is not split yet.
+    pub fn open_split(
+        &self,
+        context: Option<SharedString>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (workspace, me) = (self.workspace.clone(), cx.entity_id());
+        window.defer(cx, move |window, cx| {
+            if let Some(w) = workspace.upgrade() {
+                w.update(cx, |w, cx| w.split(me, context, window, cx));
+            }
+        });
+    }
+
+    /// Close this pane of a split window; the other one fills the window.
+    pub fn close_split(&self, window: &Window, cx: &mut Context<Self>) {
+        let (workspace, me) = (self.workspace.clone(), cx.entity_id());
+        window.defer(cx, move |window, cx| {
+            if let Some(w) = workspace.upgrade() {
+                w.update(cx, |w, cx| w.close_pane(me, window, cx));
+            }
+        });
+    }
+
+    /// Give this pane the keyboard: its terminal if the dock shows a shell,
+    /// else its root.
+    pub fn focus_pane(&self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.dock.current() {
+            DockTab::Shell(id) if self.dock_open => self.focus_shell(id, window, cx),
+            _ => self.focus.focus(window, cx),
         }
-        bounds_sub
     }
 
     /// The active context's dock tabs: YAML, then editor, log and shell
-    /// tabs, each in opening order. Local terminals show in every context;
-    /// other contexts' tabs stay open, hidden.
+    /// tabs, each in opening order. Other contexts' tabs stay open, hidden.
     pub fn dock_tabs(&self, cx: &App) -> Vec<DockTab> {
         let active = self.active_context.as_deref();
         std::iter::once(DockTab::Yaml)
@@ -2114,10 +2254,7 @@ impl AppShell {
             .chain(
                 self.shells
                     .iter()
-                    .filter(|s| {
-                        let v = s.view.read(cx);
-                        v.is_local() || active == Some(v.context())
-                    })
+                    .filter(|s| active == Some(s.view.read(cx).context()))
                     .map(|s| DockTab::Shell(s.id)),
             )
             .collect()
@@ -2192,21 +2329,6 @@ impl AppShell {
             s.layout.sidebar_tab = sidebar_tab;
         });
         let _ = cx.global::<AppSettings>().save();
-    }
-
-    /// Track the window geometry; it is saved once the window stops
-    /// moving.
-    fn on_window_bounds(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let geometry = WindowGeometry::from_bounds(window.window_bounds());
-        if !AppSettings::set(cx, |s| s.layout.window = Some(geometry)) {
-            return;
-        }
-        self.bounds_save = cx.spawn(async move |_, cx| {
-            cx.background_executor().timer(BOUNDS_SAVE_DELAY).await;
-            cx.update(|cx| {
-                let _ = cx.global::<AppSettings>().save();
-            });
-        });
     }
 
     /// Whether the main pane shows the contexts list, which has no
@@ -2293,7 +2415,7 @@ impl AppShell {
 }
 
 impl Render for AppShell {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
         let right_column = self.right_column(cx);
         let sidebar_width = px(AppSettings::get(cx).layout.sidebar_width);
@@ -2353,35 +2475,27 @@ impl Render for AppShell {
             )
             .child(status_bar::render(self, cx));
 
-        let client_decorated = matches!(window.window_decorations(), Decorations::Client { .. });
-
         let root = v_flex()
             .size_full()
-            .child(TextSelectionLayer)
             // Lets app shortcuts work while nothing inside is focused.
-            .track_focus(&self.focus);
+            .track_focus(&self.focus)
+            // In a split window, a click anywhere in a pane sends shortcuts
+            // to it. Bubbling: a clicked input or terminal focuses first.
+            .when(self.in_split, |root| {
+                root.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        if !this.focus.contains_focused(window, cx) {
+                            this.focus.focus(window, cx);
+                        }
+                    }),
+                )
+            });
         commands::bind(root, cx)
-            .bg(t.window_bg)
             .text_color(t.text)
             .font_family(t.font_ui)
             .text_size(rems(1.))
-            .when(client_decorated, |this| {
-                this.child(
-                    TitleBar::new()
-                        .bg(t.window_bg)
-                        .border_color(t.window_bg)
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .child(crate::ui::logo::render().size(px(16.)))
-                                .child(div().text_color(t.text_muted).child("orlens")),
-                        ),
-                )
-            })
             .child(shell)
-            .when(self.show_fps, |this| {
-                this.relative().child(gpui_fps::fps_monitor(window, cx))
-            })
     }
 }
 

@@ -32,6 +32,8 @@ mod actions {
             ReloadSettings,
             ToggleReadOnly,
             ShowContexts,
+            SplitRight,
+            CloseSplit,
             TogglePinned,
             EditSidebarSections,
             ZoomIn,
@@ -91,6 +93,8 @@ pub const ACTIONS: &[ActionInfo] = &[
         "Toggle Read-Only for Current Context", false
     ),
     info!(ShowContexts, "Show All Contexts", false),
+    info!(SplitRight, "Open Split View", false),
+    info!(CloseSplit, "Close This Split Pane", false),
     info!(TogglePinned, "Pin/Unpin Current Context", false),
     info!(EditSidebarSections, "Edit Sidebar Sections…", false),
     info!(ZoomIn, "Zoom In", true),
@@ -118,6 +122,7 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("cmd-+", "ZoomIn"),
     ("cmd--", "ZoomOut"),
     ("cmd-0", "ZoomReset"),
+    ("cmd-\\", "SplitRight"),
 ];
 #[cfg(not(target_os = "macos"))]
 const DEFAULTS: &[(&str, &str)] = &[
@@ -134,6 +139,7 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("ctrl-+", "ZoomIn"),
     ("ctrl--", "ZoomOut"),
     ("ctrl-0", "ZoomReset"),
+    ("ctrl-\\", "SplitRight"),
 ];
 
 /// The defaults with `overrides` applied: an action name rebinds the

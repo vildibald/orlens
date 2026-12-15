@@ -43,15 +43,28 @@ pub fn init(cx: &mut App, pool: ClientPool, dir: PathBuf) {
 }
 
 /// Open the app window as the app does (inside gpui-kit's `Root`, which
-/// dialogs and notifications need) and return the shell.
+/// dialogs and notifications need) and return its first pane.
 pub fn open_app(
     cx: &mut gpui::TestAppContext,
 ) -> (
     gpui::WindowHandle<gpui_kit::base::Root>,
     gpui::Entity<crate::app::AppShell>,
 ) {
+    let (window, workspace) = open_workspace(cx);
+    let shell = cx.read(|cx| workspace.read(cx).panes()[0].clone());
+    (window, shell)
+}
+
+/// Open the app window as the app does and return its root, which holds
+/// the panes.
+pub fn open_workspace(
+    cx: &mut gpui::TestAppContext,
+) -> (
+    gpui::WindowHandle<gpui_kit::base::Root>,
+    gpui::Entity<crate::workspace::Workspace>,
+) {
     cx.update(|cx| {
-        let (window, shell) = gpui_kit::open_window(
+        let (window, workspace) = gpui_kit::open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
@@ -61,12 +74,12 @@ pub fn open_app(
                 ..Default::default()
             },
             cx,
-            |window, cx| cx.new(|cx| crate::app::AppShell::new(window, cx)),
+            |window, cx| cx.new(|cx| crate::workspace::Workspace::new(window, cx)),
         )
         .expect("open test window");
         (
             window.downcast::<gpui_kit::base::Root>().expect("Root"),
-            shell,
+            workspace,
         )
     })
 }

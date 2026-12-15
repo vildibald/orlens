@@ -97,6 +97,22 @@ pub fn render(shell: &AppShell, cx: &Context<AppShell>) -> Div {
                 .child(format!("watches: {}", shell.status.watches)),
         )
         .child(div().flex_shrink_0().child(format!("mem: {mem} MB")))
+        .when(shell.in_split, |r| r.child(close_pane_button(cx)))
+}
+
+/// Closes this pane of a split window.
+fn close_pane_button(cx: &Context<AppShell>) -> Stateful<Div> {
+    let t = tokens(cx);
+    div()
+        .id("status-close-pane")
+        .flex_shrink_0()
+        .p(px(2.))
+        .rounded(px(4.))
+        .cursor_pointer()
+        .hover(|s| s.bg(t.text_muted.opacity(0.15)).text_color(t.text))
+        .child(Icon::new(IconName::Close).size(px(12.)))
+        .tooltip(|window, cx| Tooltip::new("Close this split pane").build(window, cx))
+        .on_click(cx.listener(|this, _, window, cx| this.close_split(window, cx)))
 }
 
 /// A warning pill after the connection label, explained by `tip`.

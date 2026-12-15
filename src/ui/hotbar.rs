@@ -205,6 +205,19 @@ fn custom_hotbar_item(
     )
 }
 
+/// Shows `context` in the pane beside `shell`'s, splitting the window.
+fn split_item(menu: PopupMenu, shell: &WeakEntity<AppShell>, context: &str) -> PopupMenu {
+    let (weak, name) = (shell.clone(), SharedString::from(context.to_owned()));
+    menu.item(
+        PopupMenuItem::new("Open in split view").on_click(move |_, window, cx| {
+            weak.update(cx, |this, cx| {
+                this.open_split(Some(name.clone()), window, cx);
+            })
+            .ok();
+        }),
+    )
+}
+
 pub fn context_menu_items(
     menu: PopupMenu,
     shell: &WeakEntity<AppShell>,
@@ -223,6 +236,7 @@ pub fn context_menu_items(
             }),
     );
     let menu = custom_hotbar_item(menu, shell, context, cx);
+    let menu = split_item(menu, shell, context);
     let (weak, name) = (shell.clone(), context.to_owned());
     let menu = menu.item(PopupMenuItem::new("Edit initials and color…").on_click(
         move |_, window, cx| {

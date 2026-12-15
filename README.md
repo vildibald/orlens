@@ -10,7 +10,7 @@ Unlike Electron-based tools, orlens never keeps full API objects in memory. Watc
 
 ## Features
 
-- **All your contexts**, in tabs: kubeconfigs, folders, or contexts fetched by your own commands ([Context tabs](docs/context-tabs.md)). Exec and OIDC auth run only once trusted ([Auth](docs/auth.md)).
+- **All your contexts**, in tabs: kubeconfigs, folders, or contexts fetched by your own commands ([Context tabs](docs/context-tabs.md)), two side by side in a [split view](docs/split-view.md). Exec and OIDC auth run only once trusted ([Auth](docs/auth.md)).
 - **Resource views** for workloads, network, config, storage and cluster kinds, backed by watches: filter, sort, group, and a details drawer with labels, owners, events and YAML.
 - **Custom filters** by label and field selectors, namespaces and name ([docs](docs/custom-filters.md)), and **custom namespaces** that group objects by a label ([docs](docs/custom-namespaces.md)).
 - **YAML editing** with a server dry-run diff, and ConfigMap / Secret editors that mask values.

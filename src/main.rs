@@ -2,6 +2,7 @@ mod app;
 mod backend;
 mod settings;
 mod ui;
+mod workspace;
 
 use gpui_kit::*;
 
@@ -76,7 +77,7 @@ fn main() {
                 ..Default::default()
             };
             gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| app::AppShell::new(window, cx))
+                cx.new(|cx| workspace::Workspace::new(window, cx))
             })
             .expect("failed to open main window");
             cx.activate(true);
