@@ -276,6 +276,7 @@ fn namespace_select(shell: &AppShell, namespaced: bool, cx: &Context<AppShell>) 
                         // Cluster-scoped kinds have no namespace to pick.
                         .disabled(!enabled)
                         .search_placeholder("Filter namespaces…")
+                        .menu_width(px(360.))
                         .menu_max_h(px(320.)),
                 )
                 .into_any_element()
