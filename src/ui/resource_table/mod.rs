@@ -160,8 +160,8 @@ pub trait ObjectOps: Send + Sync {
         namespace: String,
         name: String,
     ) -> BoxFuture<'static, Result<Extra>>;
-    /// Server-side apply `body` to the object; resolves to the result.
-    fn apply(
+    /// Merge-patch the object with `body`; resolves to the result.
+    fn patch(
         &self,
         backend: &Backend,
         context: String,
@@ -239,7 +239,7 @@ impl<R: TypedRow> ObjectOps for TypedOps<R> {
         )
     }
 
-    fn apply(
+    fn patch(
         &self,
         backend: &Backend,
         context: String,
@@ -249,7 +249,7 @@ impl<R: TypedRow> ObjectOps for TypedOps<R> {
         opts: ApplyOpts,
     ) -> BoxFuture<'static, Result<serde_json::Value, ApplyError>> {
         let target = (context, namespace, name);
-        apply_with(backend, target, body, opts, |c, ns| {
+        patch_with(backend, target, body, opts, |c, ns| {
             rows::api::<R::Object>(c, Some(ns))
         })
     }
@@ -292,7 +292,7 @@ impl ObjectOps for DynamicOps {
         )
     }
 
-    fn apply(
+    fn patch(
         &self,
         backend: &Backend,
         context: String,
@@ -303,7 +303,7 @@ impl ObjectOps for DynamicOps {
     ) -> BoxFuture<'static, Result<serde_json::Value, ApplyError>> {
         let (ar, namespaced) = (self.ar.clone(), self.namespaced);
         let target = (context, namespace, name);
-        apply_with(backend, target, body, opts, move |c, ns| {
+        patch_with(backend, target, body, opts, move |c, ns| {
             dynamic_api(c, &ar, namespaced, Some(ns))
         })
     }
@@ -415,15 +415,15 @@ impl ApplyTarget {
         format!("{} {}", self.kind, qualified(&self.namespace, &self.name))
     }
 
-    /// Server-side apply `body` in `context`.
-    pub fn apply(
+    /// Merge-patch the object with `body` in `context`.
+    pub fn patch(
         &self,
         context: String,
         body: serde_json::Value,
         opts: ApplyOpts,
         cx: &App,
     ) -> BoxFuture<'static, Result<serde_json::Value, ApplyError>> {
-        self.ops.apply(
+        self.ops.patch(
             Backend::global(cx),
             context,
             self.namespace.clone(),
@@ -444,10 +444,10 @@ impl ApplyTarget {
     }
 }
 
-/// Server-side apply `body` to `(context, namespace, name)` through the
+/// JSON merge-patch `body` into `(context, namespace, name)` through the
 /// `Api` that `api(client, namespace)` builds, as [`FIELD_MANAGER`], with
 /// strict field validation.
-fn apply_with<K>(
+fn patch_with<K>(
     backend: &Backend,
     (context, namespace, name): (String, String, String),
     body: serde_json::Value,
@@ -459,15 +459,16 @@ where
 {
     let fut = backend.request(async move |pool| {
         let client = pool.client(Some(&context)).await?;
-        let mut pp = PatchParams::apply(FIELD_MANAGER).validation_strict();
+        let mut pp = PatchParams {
+            field_manager: Some(FIELD_MANAGER.to_owned()),
+            ..PatchParams::default()
+        }
+        .validation_strict();
         if opts.dry_run {
             pp = pp.dry_run();
         }
-        if opts.force {
-            pp = pp.force();
-        }
         let obj = api(client, &namespace)
-            .patch(&name, &pp, &Patch::Apply(body))
+            .patch(&name, &pp, &Patch::Merge(body))
             .await?;
         Ok(serde_json::to_value(&obj)?)
     });

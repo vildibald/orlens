@@ -1,12 +1,13 @@
-//! Editing an object's YAML and sending it back with server-side apply:
-//! turning the edited text into an apply body, classifying the API server's
-//! answer, placing its complaints on YAML lines, and diffing the result.
+//! Editing an object's YAML and sending it back as a JSON merge patch (as
+//! `kubectl edit` does): turning the edited text into the patch, classifying
+//! the API server's answer, placing its complaints on YAML lines, and
+//! diffing the result.
 
 use std::fmt;
 
-use k8s_openapi::serde_json::Value;
+use k8s_openapi::serde_json::{Map, Value};
 
-/// Field manager orlens applies as.
+/// Field manager orlens writes as.
 pub const FIELD_MANAGER: &str = "orlens";
 
 /// What an edit must keep: the object it started from.
@@ -70,6 +71,63 @@ pub fn apply_body(text: &str, expect: &ObjectRef) -> Result<Value, YamlError> {
     }
     strip_server_fields(&mut obj);
     Ok(obj)
+}
+
+/// The merge patch (RFC 7386) that turns `original` (the YAML the edit
+/// started from) into `edited`, both of the object `expect`. A field the
+/// edit deleted is `null` in it, so the server removes it whichever field
+/// manager owns it (server-side apply would keep it). The edited
+/// `metadata.resourceVersion` is always in it, so an edit of an object
+/// changed meanwhile fails instead of overwriting it.
+pub fn edit_patch(original: &str, edited: &str, expect: &ObjectRef) -> Result<Value, YamlError> {
+    let new = apply_body(edited, expect)?;
+    let mut old = parse_object(original)?;
+    strip_server_fields(&mut old);
+    let mut patch = merge_diff(&old, &new).unwrap_or_else(|| Value::Object(Map::new()));
+    let rv = new
+        .get("metadata")
+        .and_then(|m| m.get("resourceVersion"))
+        .cloned();
+    if let (Some(rv), Some(p)) = (rv, patch.as_object_mut()) {
+        let meta = p
+            .entry("metadata")
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Some(meta) = meta.as_object_mut() {
+            meta.insert("resourceVersion".into(), rv);
+        }
+    }
+    Ok(patch)
+}
+
+/// The merge patch from `old` to `new`; `None` if they are equal. Objects
+/// are diffed key by key (a removed key is `null`); anything else that
+/// differs, lists included, is replaced whole.
+fn merge_diff(old: &Value, new: &Value) -> Option<Value> {
+    if old == new {
+        return None;
+    }
+    let (Value::Object(o), Value::Object(n)) = (old, new) else {
+        return Some(new.clone());
+    };
+    let mut patch = Map::new();
+    for (k, ov) in o {
+        match n.get(k) {
+            None => {
+                patch.insert(k.clone(), Value::Null);
+            }
+            Some(nv) => {
+                if let Some(d) = merge_diff(ov, nv) {
+                    patch.insert(k.clone(), d);
+                }
+            }
+        }
+    }
+    for (k, nv) in n {
+        if !o.contains_key(k) {
+            patch.insert(k.clone(), nv.clone());
+        }
+    }
+    Some(Value::Object(patch))
 }
 
 /// The create body for `text`: its JSON form with empty values (as a
@@ -169,20 +227,16 @@ pub async fn create(
     }
 }
 
-/// How to send an apply.
+/// How to send an edit or create.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ApplyOpts {
     /// Validate and compute the result without persisting it.
     pub dry_run: bool,
-    /// Take over fields other managers own.
-    pub force: bool,
 }
 
-/// Why the API server refused an apply.
+/// Why the API server refused an edit or create.
 #[derive(Debug)]
 pub enum ApplyError {
-    /// Fields owned by other managers would change: `field: message` each.
-    Conflicts(Vec<String>),
     /// The object changed since the edit started.
     Stale(String),
     /// The object is invalid: the overall message and the causes, each with
@@ -197,9 +251,6 @@ pub enum ApplyError {
 impl fmt::Display for ApplyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Conflicts(c) => {
-                write!(f, "Conflicts with other field managers:\n{}", c.join("\n"))
-            }
             Self::Stale(m) | Self::Invalid { message: m, .. } => f.write_str(m),
             Self::Other(e) => write!(f, "{e:#}"),
         }
@@ -221,23 +272,14 @@ impl From<kube::Error> for ApplyError {
     }
 }
 
-/// Sort a failed apply into what the editor can act on.
+/// Sort a failed edit or create into what the editor can act on.
 pub fn classify(e: kube::Error) -> ApplyError {
     let kube::Error::Api(s) = e else {
         return ApplyError::Other(e.into());
     };
     let causes = s.details.as_ref().map_or_default(|d| d.causes.as_slice());
     if s.is_conflict() {
-        let conflicts: Vec<String> = causes
-            .iter()
-            .filter(|c| c.reason == "FieldManagerConflict")
-            .map(|c| format!("{}: {}", c.field, c.message))
-            .collect();
-        return if conflicts.is_empty() {
-            ApplyError::Stale(s.message.clone())
-        } else {
-            ApplyError::Conflicts(conflicts)
-        };
+        return ApplyError::Stale(s.message.clone());
     }
     if s.is_invalid() || s.code == 400 {
         return ApplyError::Invalid {
@@ -455,6 +497,54 @@ status:
     }
 
     #[test]
+    fn patch_nulls_deleted_fields() {
+        let original = DEPLOY.replace(
+            "  resourceVersion: '7'\n",
+            "  resourceVersion: '7'\n  finalizers:\n  - example.com/keep\n  labels:\n    app: web\n    tier: front\n",
+        );
+        let edited = DEPLOY.replace(
+            "  resourceVersion: '7'\n",
+            "  resourceVersion: '7'\n  labels:\n    app: web\n",
+        );
+        let p = edit_patch(&original, &edited, &deploy_ref()).unwrap();
+        assert_eq!(
+            p,
+            json!({"metadata": {
+                "finalizers": null,
+                "labels": {"tier": null},
+                "resourceVersion": "7",
+            }})
+        );
+    }
+
+    #[test]
+    fn patch_sends_changed_leaves_and_whole_lists() {
+        let edited = DEPLOY
+            .replace("replicas: 2\n  template", "replicas: 3\n  template")
+            .replace("      - name: side\n        image: envoy\n", "");
+        let p = edit_patch(DEPLOY, &edited, &deploy_ref()).unwrap();
+        assert_eq!(p["spec"]["replicas"], json!(3));
+        let containers = &p["spec"]["template"]["spec"]["containers"];
+        assert_eq!(containers.as_array().map(Vec::len), Some(1));
+        assert_eq!(containers[0]["image"], json!("nginx:1"));
+        // `status` and `managedFields` are not the edit's to change.
+        assert_eq!(p.get("status"), None);
+        assert_eq!(p["metadata"].get("managedFields"), None);
+    }
+
+    #[test]
+    fn unchanged_patch_only_pins_the_version() {
+        let p = edit_patch(DEPLOY, DEPLOY, &deploy_ref()).unwrap();
+        assert_eq!(p, json!({"metadata": {"resourceVersion": "7"}}));
+        let e = edit_patch(
+            DEPLOY,
+            &DEPLOY.replace("name: web", "name: x"),
+            &deploy_ref(),
+        );
+        assert!(matches!(e, Err(YamlError::Mismatch(_))), "{e:?}");
+    }
+
+    #[test]
     fn parse_error_has_location() {
         let text = "kind: Deployment\nmetadata:\n  name: web\n   bad: indent\n";
         let Err(YamlError::Parse { line, .. }) = apply_body(text, &deploy_ref()) else {
@@ -529,20 +619,6 @@ status:
 
     #[test]
     fn classifies_api_errors() {
-        let e = classify(api_error(
-            409,
-            "Conflict",
-            &[(
-                "FieldManagerConflict",
-                ".spec.replicas",
-                "conflict with \"kubectl\"",
-            )],
-        ));
-        let ApplyError::Conflicts(c) = e else {
-            panic!("{e:?}")
-        };
-        assert_eq!(c, [".spec.replicas: conflict with \"kubectl\""]);
-
         let e = classify(api_error(409, "Conflict", &[]));
         assert!(matches!(e, ApplyError::Stale(_)), "{e:?}");
 

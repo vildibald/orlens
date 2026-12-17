@@ -1,7 +1,8 @@
 //! The dock's YAML tabs: the fixed YAML tab shows the drawer's object
 //! read-only; Edit opens the object in an editor tab of its own, where it is
-//! edited and applied: Edit → Review (a server-side dry-run apply, shown as
-//! a diff) → Apply.
+//! edited and applied: Edit → Review (a dry-run merge patch of what the
+//! edit changed, shown as a diff) → Apply. Fields deleted in the editor are
+//! deleted on the server, whichever field manager owns them.
 //!
 //! Each editor tab is pinned to its object, not to the table cursor, so
 //! several objects can be edited at once while the drawer follows the
@@ -11,7 +12,6 @@
 //! dock's New resource button) or a template of the page's kind (the page's
 //! + button). Review dry-runs the create; Create sends it.
 
-use std::fmt::Write as _;
 use std::rc::Rc;
 
 use futures::FutureExt as _;
@@ -30,7 +30,7 @@ use super::theme::{Tokens, tokens, zpx};
 use crate::app::{AppShell, DockTab, FullObject};
 use crate::backend::Backend;
 use crate::backend::apply::{
-    self, ApplyError, ApplyOpts, ObjectRef, YamlError, apply_body, create_body, field_line,
+    self, ApplyError, ApplyOpts, ObjectRef, YamlError, create_body, edit_patch, field_line,
 };
 use crate::backend::discovery::ApiResourceInfo;
 use crate::backend::store::{Uid, details};
@@ -275,8 +275,6 @@ enum Stage {
     Reviewing {
         diff: Entity<DiffState>,
         body: Value,
-        /// Take over fields other managers own.
-        force: bool,
         additions: usize,
         deletions: usize,
     },
@@ -438,7 +436,7 @@ impl YamlEditor {
     ) -> BoxFuture<'static, Result<Value, ApplyError>> {
         let default_ns = match &self.mode {
             Mode::Edit { target, .. } => {
-                return target.apply(self.context.clone(), body, opts, cx);
+                return target.patch(self.context.clone(), body, opts, cx);
             }
             Mode::Create { default_ns, .. } => default_ns.clone(),
         };
@@ -510,7 +508,7 @@ impl YamlEditor {
     }
 
     /// Check the edited YAML, then dry-run apply it and show what changes.
-    fn review(&mut self, force: bool, window: &Window, cx: &mut Context<Self>) {
+    fn review(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.refused(cx) {
             return;
         }
@@ -518,15 +516,12 @@ impl YamlEditor {
             return;
         };
         self.busy = true;
-        let opts = ApplyOpts {
-            dry_run: true,
-            force,
-        };
+        let opts = ApplyOpts { dry_run: true };
         let fut = self.send(body.clone(), opts, cx);
         self.task = cx.spawn_in(window, async move |this, cx| {
             let res = fut.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.on_dry_run(res, body, force, &text, window, cx);
+                this.on_dry_run(res, body, &text, window, cx);
             });
         });
         cx.notify();
@@ -550,7 +545,7 @@ impl YamlEditor {
         self.errors.clear();
         self.stale = false;
         let res = match &self.mode {
-            Mode::Edit { live, .. } => apply_body(&text, live),
+            Mode::Edit { live, .. } => edit_patch(&self.original, &text, live),
             Mode::Create { .. } => create_body(&text),
         };
         let diags = match &res {
@@ -572,38 +567,10 @@ impl YamlEditor {
         res.ok().map(|body| (body, text))
     }
 
-    /// Apply the editor's text right away, taking over fields other
-    /// managers own, once the user confirms: no dry run, no diff.
-    fn force_apply(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let label = self.label();
-        let this = cx.entity().downgrade();
-        window.open_alert_dialog(cx, move |alert, _, _| {
-            let this = this.clone();
-            alert
-                .title(format!("Force apply {label}?"))
-                .description(
-                    "The YAML in the editor is applied as is, without a review. \
-                     Fields other managers own are taken over by orlens.",
-                )
-                .ok_text("Force apply")
-                .ok_variant(ButtonVariant::Danger)
-                .show_cancel(true)
-                .on_ok(move |_, window, cx| {
-                    let _ = this.update(cx, |this, cx| {
-                        if let Some((body, text)) = this.checked_body(cx) {
-                            this.run_apply(body, true, text, window, cx);
-                        }
-                    });
-                    true
-                })
-        });
-    }
-
     fn on_dry_run(
         &mut self,
         res: Result<Value, ApplyError>,
         body: Value,
-        force: bool,
         text: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -612,12 +579,17 @@ impl YamlEditor {
         let result = match res {
             Ok(r) => r,
             Err(e) => {
-                self.on_apply_error(e, text, window, cx);
+                self.on_apply_error(e, text, cx);
                 return;
             }
         };
         let after = details::yaml(result, false);
-        let name = format!("{}.yaml", ObjectRef::from_value(&body).name);
+        // An edit's patch has no name; the object's is in `live`.
+        let name = match &self.mode {
+            Mode::Edit { live, .. } => &live.name,
+            Mode::Create { .. } => &ObjectRef::from_value(&body).name,
+        };
+        let name = format!("{name}.yaml");
         let patch = apply::unified_diff(&self.original, &after, &name);
         let files: Vec<DiffFile> = DiffFile::parse(&patch)
             .unwrap_or_default()
@@ -637,7 +609,6 @@ impl YamlEditor {
         self.stage = Stage::Reviewing {
             diff,
             body,
-            force,
             additions,
             deletions,
         };
@@ -647,29 +618,19 @@ impl YamlEditor {
     /// Apply the reviewed change for real.
     fn apply(&mut self, window: &Window, cx: &mut Context<Self>) {
         let text = self.editor.read(cx).value().to_string();
-        let Stage::Reviewing { body, force, .. } = &self.stage else {
+        let Stage::Reviewing { body, .. } = &self.stage else {
             return;
         };
-        let (body, force) = (body.clone(), *force);
-        self.run_apply(body, force, text, window, cx);
+        let body = body.clone();
+        self.run_apply(body, text, window, cx);
     }
 
     /// Apply `body` (from editor text `text`) for real.
-    fn run_apply(
-        &mut self,
-        body: Value,
-        force: bool,
-        text: String,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn run_apply(&mut self, body: Value, text: String, window: &Window, cx: &mut Context<Self>) {
         if self.refused(cx) {
             return;
         }
-        let opts = ApplyOpts {
-            dry_run: false,
-            force,
-        };
+        let opts = ApplyOpts { dry_run: false };
         let fut = self.send(body, opts, cx);
         self.busy = true;
         self.task = cx.spawn_in(window, async move |this, cx| {
@@ -692,7 +653,7 @@ impl YamlEditor {
         let obj = match res {
             Ok(obj) => obj,
             Err(e) => {
-                self.on_apply_error(e, text, window, cx);
+                self.on_apply_error(e, text, cx);
                 return;
             }
         };
@@ -717,22 +678,11 @@ impl YamlEditor {
     }
 
     /// Show why a dry run or apply failed, back in the editor.
-    fn on_apply_error(
-        &mut self,
-        e: ApplyError,
-        text: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn on_apply_error(&mut self, e: ApplyError, text: &str, cx: &mut Context<Self>) {
         self.stage = Stage::Editing;
         self.diff_sub = None;
         let mut diags = Vec::new();
         match e {
-            ApplyError::Conflicts(conflicts) => {
-                self.errors
-                    .push("Fields owned by other managers would change.".into());
-                Self::confirm_force(&conflicts, window, cx);
-            }
             ApplyError::Stale(msg) => {
                 self.stale = true;
                 self.errors.push(format!(
@@ -753,36 +703,6 @@ impl YamlEditor {
         }
         self.set_diagnostics(diags, cx);
         cx.notify();
-    }
-
-    /// Ask whether to take over the conflicting fields, and review again
-    /// with force if so.
-    fn confirm_force(conflicts: &[String], window: &mut Window, cx: &mut Context<Self>) {
-        const SHOWN: usize = 8;
-        let mut description = conflicts
-            .iter()
-            .take(SHOWN)
-            .cloned()
-            .collect::<Vec<_>>()
-            .join("\n");
-        if conflicts.len() > SHOWN {
-            let _ = write!(description, "\n…and {} more", conflicts.len() - SHOWN);
-        }
-        description.push_str("\n\nForce apply makes orlens the owner of these fields.");
-        let this = cx.entity().downgrade();
-        window.open_alert_dialog(cx, move |alert, _, _| {
-            let this = this.clone();
-            alert
-                .title("Fields owned by other managers")
-                .description(description.clone())
-                .ok_text("Force apply")
-                .ok_variant(ButtonVariant::Danger)
-                .show_cancel(true)
-                .on_ok(move |_, window, cx| {
-                    let _ = this.update(cx, |this, cx| this.review(true, window, cx));
-                    true
-                })
-        });
     }
 
     /// Restart the edit from the object's current state on the server.
@@ -840,7 +760,7 @@ impl YamlEditor {
         });
     }
 
-    /// Title and buttons: editing (Reload, Cancel, Force apply, Review) or
+    /// Title and buttons: editing (Reload, Cancel, Review) or
     /// reviewing (Back, Apply).
     /// The toolbar's title, and why nothing can be applied if so.
     fn title_row(&self, t: &Tokens, blocked: Option<&'static str>) -> Div {
@@ -855,13 +775,8 @@ impl YamlEditor {
             Stage::Reviewing {
                 additions,
                 deletions,
-                force,
                 ..
-            } => format!(
-                "Review {}: +{additions} −{deletions}{}",
-                self.label(),
-                if *force { " (force)" } else { "" }
-            ),
+            } => format!("Review {}: +{additions} −{deletions}", self.label()),
         };
         h_flex()
             .flex_shrink_0()
@@ -908,22 +823,6 @@ impl YamlEditor {
                         .label("Cancel")
                         .on_click(cx.listener(|this, _, window, cx| this.cancel(window, cx))),
                 )
-                .when(!self.is_create(), |r| {
-                    r.child(
-                        Button::new("force-apply-yaml")
-                            .small()
-                            .ghost()
-                            .label("Force apply")
-                            .disabled(self.busy || blocked.is_some())
-                            .tooltip(
-                                "Apply the editor's YAML now, without a review, taking over \
-                             conflicting fields",
-                            )
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.force_apply(window, cx)),
-                            ),
-                    )
-                })
                 .child(
                     Button::new("review-yaml")
                         .small()
@@ -940,10 +839,10 @@ impl YamlEditor {
                             "Dry-run the change on the server and show the diff"
                         })
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.review(false, window, cx);
+                            this.review(window, cx);
                         })),
                 ),
-            Stage::Reviewing { force, .. } => row
+            Stage::Reviewing { .. } => row
                 .child(
                     Button::new("back-yaml")
                         .small()
@@ -955,15 +854,15 @@ impl YamlEditor {
                 .child(
                     Button::new("apply-yaml")
                         .small()
-                        .when_else(*force, ButtonVariants::danger, ButtonVariants::primary)
+                        .primary()
                         .label(if self.is_create() { "Create" } else { "Apply" })
                         .loading(self.busy)
                         .disabled(blocked.is_some())
                         .tooltip(if self.is_create() {
                             "Create the object, as field manager \"orlens\""
                         } else {
-                            "Server-side apply as field manager \"orlens\". Removing a field \
-                             another manager owns does not delete it."
+                            "Patch the object with the reviewed change, as field manager \
+                             \"orlens\""
                         })
                         .on_click(cx.listener(|this, _, window, cx| this.apply(window, cx))),
                 ),
@@ -1044,6 +943,11 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn deletes_fields_other_managers_own(cx: &mut gpui::TestAppContext) {
+        delete_fields_other_managers_own(cx).await;
+    }
+
+    #[gpui::test]
     async fn creates_a_config_map_from_yaml(cx: &mut gpui::TestAppContext) {
         create_a_config_map(cx).await;
     }
@@ -1063,7 +967,7 @@ mod tests {
             });
             editor.update_in(vcx, |e, window, cx| {
                 e.editor.update(cx, |s, cx| s.set_value(yaml, window, cx));
-                e.review(false, window, cx);
+                e.review(window, cx);
             });
             editor
         };
@@ -1121,7 +1025,7 @@ mod tests {
         editor.update_in(&mut vcx, |e, window, cx| {
             e.editor
                 .update(cx, |s, cx| s.set_value("a: [unclosed", window, cx));
-            e.review(false, window, cx);
+            e.review(window, cx);
         });
         settle(&mut vcx, 500).await;
         editor.read_with(&vcx, |e, _| assert!(matches!(e.stage, Stage::Editing)));
@@ -1134,7 +1038,7 @@ mod tests {
             );
             assert_ne!(edited, e.original);
             e.editor.update(cx, |s, cx| s.set_value(edited, window, cx));
-            e.review(false, window, cx);
+            e.review(window, cx);
         });
         settle(&mut vcx, 3000).await;
         editor.read_with(&vcx, |e, _| {
@@ -1158,5 +1062,65 @@ mod tests {
         app.read_with(&vcx, |shell, _| {
             assert!(shell.yaml_edits.is_empty(), "applied edits close their tab")
         });
+    }
+
+    /// The bug report: deleting `metadata.finalizers` (owned by a
+    /// controller) reviewed as "no changes" and applying kept them.
+    async fn delete_fields_other_managers_own(cx: &mut gpui::TestAppContext) {
+        use kube::api::{Patch, PatchParams};
+        let Some((mut vcx, app, _uid)) =
+            shell_on_pod(cx, "yaml-finalizer", "yaml-fin-pod", "sleep 3600").await
+        else {
+            return;
+        };
+        // A controller owns a finalizer; the pod's creator owns its label.
+        let client = cluster::block_on(cluster::client()).unwrap();
+        let pods = kube::Api::<Pod>::namespaced(client, "default");
+        let owned = k8s_openapi::serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": "yaml-fin-pod", "finalizers": ["example.com/keep"]},
+        });
+        cluster::block_on(pods.patch(
+            "yaml-fin-pod",
+            &PatchParams::apply("other-controller"),
+            &Patch::Apply(owned),
+        ))
+        .unwrap();
+
+        app.update_in(&mut vcx, |shell, window, cx| shell.yaml_edit(window, cx));
+        settle(&mut vcx, 500).await;
+        let editor = app.read_with(&vcx, |shell, _| shell.yaml_edits[0].view.clone());
+        // Start from the live object, finalizer included.
+        editor.update_in(&mut vcx, |e, window, cx| e.reload(window, cx));
+        settle(&mut vcx, 2000).await;
+
+        editor.update_in(&mut vcx, |e, window, cx| {
+            assert!(e.original.contains("example.com/keep"), "{}", e.original);
+            let edited = e
+                .original
+                .replace("  finalizers:\n  - example.com/keep\n", "")
+                .replace("    app: yaml-fin-pod\n", "");
+            assert!(!edited.contains("example.com/keep") && !edited.contains("app: yaml-fin-pod"));
+            e.editor.update(cx, |s, cx| s.set_value(edited, window, cx));
+            e.review(window, cx);
+        });
+        settle(&mut vcx, 3000).await;
+        editor.read_with(&vcx, |e, _| {
+            assert!(
+                matches!(&e.stage, Stage::Reviewing { deletions, .. } if *deletions >= 2),
+                "errors: {:?}",
+                e.errors
+            );
+        });
+        editor.update_in(&mut vcx, |e, window, cx| e.apply(window, cx));
+        settle(&mut vcx, 3000).await;
+
+        let pod = cluster::block_on(pods.get("yaml-fin-pod")).unwrap();
+        assert_eq!(pod.metadata.finalizers, None);
+        assert!(
+            !pod.metadata.labels.unwrap_or_default().contains_key("app"),
+            "the deleted label is gone"
+        );
     }
 }
